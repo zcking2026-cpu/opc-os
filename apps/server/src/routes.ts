@@ -69,6 +69,7 @@ import {
   orgId,
   principalId,
   runId,
+  sanitizeEventPayloadForPublicView,
   stepId,
   taskId,
   type ActionId,
@@ -204,22 +205,24 @@ export interface RegisterOpcRoutesOptions {
   readonly coordinatorPrincipalId?: PrincipalId;
 }
 
-const CREATE_TASK_STEP_SCHEMA = z.object({
-  stepId: z.string().uuid().optional(),
-  stepKey: z.string().trim().min(1),
-  title: z.string().optional(),
-  executionTier: z.enum(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']).optional(),
-  capabilityRef: z.string().trim().min(1).nullable().optional(),
-  input: z.record(z.unknown()).optional(),
-  maxRetries: z.number().int().nonnegative().optional(),
-  assignedPrincipalId: z.string().uuid().nullable().optional(),
-  envelopeId: z.string().uuid().nullable().optional(),
-  dependsOnStepKeys: z.array(z.string().trim().min(1)).optional(),
-  requiredCapabilities: z.array(z.string().trim().min(1)).max(24).optional(),
-  requiredRoleRef: z.string().trim().min(1).max(200).nullable().optional(),
-  fallbackPolicy: z.enum(['BLOCK', 'REASSIGN_QUALIFIED']).optional(),
-  acceptanceCriteria: z.array(z.string().trim().min(1)).max(24).optional(),
-});
+const CREATE_TASK_STEP_SCHEMA = z
+  .object({
+    stepId: z.string().uuid().optional(),
+    stepKey: z.string().trim().min(1),
+    title: z.string().optional(),
+    executionTier: z.enum(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']).optional(),
+    capabilityRef: z.string().trim().min(1).nullable().optional(),
+    input: z.record(z.unknown()).optional(),
+    maxRetries: z.number().int().nonnegative().optional(),
+    assignedPrincipalId: z.string().uuid().nullable().optional(),
+    envelopeId: z.string().uuid().nullable().optional(),
+    dependsOnStepKeys: z.array(z.string().trim().min(1)).optional(),
+    requiredCapabilities: z.array(z.string().trim().min(1)).max(24).optional(),
+    requiredRoleRef: z.string().trim().min(1).max(200).nullable().optional(),
+    fallbackPolicy: z.enum(['BLOCK', 'REASSIGN_QUALIFIED']).optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1)).max(24).optional(),
+  })
+  .strict();
 
 const CREATE_TASK_BODY_SCHEMA = z
   .object({
@@ -241,6 +244,9 @@ const CREATE_TASK_BODY_SCHEMA = z
   })
   .strict();
 
+// Intentionally uses Zod default strip mode (non-.strict()): m1-server-and-cli contract tests
+// verify forged body `companyId`/`actorPrincipalId` claims are ignored in favor of bearer identity
+// and reach opaque 404 NOT_FOUND_OR_FORBIDDEN rather than 400.
 const TRANSITION_TASK_BODY_SCHEMA = z.object({
   targetStatus: z.enum(TASK_STATUSES),
   expectedVersion: z.number().int().positive(),
@@ -248,19 +254,23 @@ const TRANSITION_TASK_BODY_SCHEMA = z.object({
   idempotencyKey: z.string().trim().min(1).optional(),
 });
 
-const VERIFY_STEP_BODY_SCHEMA = z.object({
-  verdict: z.enum(STEP_VERIFICATION_VERDICTS),
-  evidenceRef: z.string().trim().min(1),
-  notes: z.string().trim().min(1).optional(),
-  expectedResultId: z.string().uuid().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const VERIFY_STEP_BODY_SCHEMA = z
+  .object({
+    verdict: z.enum(STEP_VERIFICATION_VERDICTS),
+    evidenceRef: z.string().trim().min(1),
+    notes: z.string().trim().min(1).optional(),
+    expectedResultId: z.string().uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const LIST_APPROVALS_QUERY_SCHEMA = z.object({
-  taskId: z.string().uuid().optional(),
-  includeExpired: z.enum(['true', 'false', '1', '0']).optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
-});
+const LIST_APPROVALS_QUERY_SCHEMA = z
+  .object({
+    taskId: z.string().uuid().optional(),
+    includeExpired: z.enum(['true', 'false', '1', '0']).optional(),
+    limit: z.coerce.number().int().positive().max(1000).optional(),
+  })
+  .strict();
 
 export type ApprovalHistoryCategory = 'action' | 'verification' | 'clarification';
 
@@ -346,6 +356,7 @@ const APPROVE_ACTION_BODY_SCHEMA = z
     reason: z.string().trim().min(1).optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
+  .strict()
   .refine((data) => data.expectedParamsHash !== undefined || data.reviewRef !== undefined, {
     message: 'Either expectedParamsHash or reviewRef is required',
     path: ['expectedParamsHash'],
@@ -516,21 +527,24 @@ function attachEmailSubjectToBusinessSummary(
   return `${baseSummary}（主题：${safeSubject}）`;
 }
 
-const SET_QUOTA_BODY_SCHEMA = z.object({
-  expectedVersion: z.number().int().positive(),
-  maxAgents: z.number().int().nonnegative(),
-  maxRequests: z.number().int().nonnegative(),
-  maxQueued: z.number().int().nonnegative(),
-  maxWaitMs: z.number().int().nonnegative(),
-  approvalRef: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const SET_QUOTA_BODY_SCHEMA = z
+  .object({
+    expectedVersion: z.number().int().positive(),
+    maxAgents: z.number().int().nonnegative(),
+    maxRequests: z.number().int().nonnegative(),
+    maxQueued: z.number().int().nonnegative(),
+    maxWaitMs: z.number().int().nonnegative(),
+    approvalRef: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
 const STOP_COMPANY_BODY_SCHEMA = z
   .object({
     reason: z.string().trim().min(1).optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
+  .strict()
   .default({});
 
 const REARM_COMPANY_BODY_SCHEMA = z
@@ -544,14 +558,16 @@ const REARM_COMPANY_BODY_SCHEMA = z
   })
   .strict();
 
-const EVENT_STREAM_QUERY_SCHEMA = z.object({
-  once: z.enum(['1', 'true', '0', 'false']).optional(),
-  afterSeq: z.string().regex(/^\d+$/).optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  scopeRef: z.string().trim().min(1).optional(),
-  pollIntervalMs: z.coerce.number().int().min(50).max(30_000).optional(),
-});
+const EVENT_STREAM_QUERY_SCHEMA = z
+  .object({
+    once: z.enum(['1', 'true', '0', 'false']).optional(),
+    afterSeq: z.string().regex(/^\d+$/).optional(),
+    limit: z.coerce.number().int().positive().max(1000).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    scopeRef: z.string().trim().min(1).optional(),
+    pollIntervalMs: z.coerce.number().int().min(50).max(30_000).optional(),
+  })
+  .strict();
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -569,7 +585,11 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 };
 
 function formatSseFrame(event: OutboxEventRecord): string {
-  return `id: ${event.streamSequence}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`;
+  const sanitizedEvent: OutboxEventRecord = {
+    ...event,
+    payload: sanitizeEventPayloadForPublicView(event.payload),
+  };
+  return `id: ${sanitizedEvent.streamSequence}\nevent: ${sanitizedEvent.eventType}\ndata: ${JSON.stringify(sanitizedEvent)}\n\n`;
 }
 
 function getContentTypeForFile(filePath: string): string {
@@ -1207,6 +1227,19 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const hasT0Step = body.steps.some((step) => resolveStepEffectiveTier(step) === 'T0');
     let extraT0ToolValidators: ReadonlyMap<string, T0ToolArgValidator> | undefined;
     if (hasT0Step) {
+      await bus.preflightAuthorizeAndCheckReceipt<void>({
+        command: 'CreateTask',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        skipReceiptCheck: true,
+        payload: {
+          preflight: 'create_task_t0_tools',
+          title: body.title,
+        },
+        resolveAuthContext: async (tx) => ({
+          resource: { companyId: tx.companyId },
+        }),
+      });
       const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
         pool,
         artifactStore,

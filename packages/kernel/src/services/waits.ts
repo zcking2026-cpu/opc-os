@@ -590,6 +590,32 @@ export async function wakeDueWaits(
       };
     }
 
+    const continuityRegRes = await client.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+    );
+    if (
+      continuityRegRes.rows[0]?.exists !== null &&
+      continuityRegRes.rows[0]?.exists !== undefined
+    ) {
+      const continuityTierRes = await client.query<{ readonly degradation_tier: string }>(
+        `SELECT degradation_tier
+         FROM opc.provider_continuity_plan
+         WHERE company_id = $1
+           AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+         LIMIT 1`,
+        [validCompanyId],
+      );
+      if (continuityTierRes.rows.length > 0) {
+        return {
+          companyId: validCompanyId,
+          woken: [],
+          expired: [],
+          wokenCount: 0,
+          expiredCount: 0,
+        };
+      }
+    }
+
     const pendingRes = await client.query<RawPendingWaitRow>(
       `SELECT
          id,

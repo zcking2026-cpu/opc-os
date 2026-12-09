@@ -23,7 +23,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
-  wasDeniedAuditRecorded,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -466,27 +466,6 @@ function reviveInventoryHealthReport(
       ),
     },
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = wasDeniedAuditRecorded(error)
-      ? null
-      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 interface ParsedAssetRef {

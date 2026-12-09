@@ -847,34 +847,23 @@ interface TenantRefCheck {
   readonly id: string | null | undefined;
 }
 
-async function collectNestedCompanyContext(
+async function assertNoCrossTenantRefsInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   refs: readonly TenantRefCheck[],
-): Promise<PartialAuthContextOverrides> {
-  const nestedCompanyIds: CompanyId[] = [];
+): Promise<void> {
   for (const ref of refs) {
     if (ref.id === undefined || ref.id === null) {
       continue;
     }
-    const res = await client.query<{ readonly company_id: string }>(
-      `SELECT company_id FROM ${ref.table} WHERE id = $1`,
-      [ref.id],
+    const res = await client.query<Record<string, unknown>>(
+      `SELECT 1 FROM ${ref.table} WHERE company_id = $1 AND id = $2`,
+      [targetCompanyId, ref.id],
     );
-    const found = res.rows[0];
-    if (found !== undefined) {
-      nestedCompanyIds.push(companyId(found.company_id));
+    if (res.rows.length === 0) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Referenced asset not found or access denied');
     }
   }
-  if (nestedCompanyIds.length === 0) {
-    return {};
-  }
-  return {
-    resource: {
-      companyId: targetCompanyId,
-      nestedCompanyIds,
-    },
-  };
 }
 
 function parsePrefixedAssetRefForTenantCheck(ref: string): TenantRefCheck | null {
@@ -1186,6 +1175,9 @@ async function validateProposeMemoryInTx(
       [tx.companyId, requestedMemoryId],
     );
     existingIdentity = existingIdentityRes.rows[0];
+    if (existingIdentity === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
+    }
   }
 
   let nextVersion = 1;
@@ -1442,11 +1434,11 @@ export async function proposeMemory(
     validUntilIso: validUntil?.iso ?? null,
     indexVersion,
   };
-  const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> =>
-    await collectNestedCompanyContext(tx.client, tx.companyId, [
-      { table: 'opc.organization', id: requestedOrgId ?? null },
-      { table: 'opc.memory_identity', id: requestedMemoryId },
-    ]);
+  const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> => ({
+    resource: {
+      companyId: tx.companyId,
+    },
+  });
 
   // F-001: Authorize, check stop/continuity/fencing/receipt, and verify ownership/cross-org BEFORE
   // invoking external embeddingProvider.embed(...) outside any open PostgreSQL transaction.
@@ -1510,7 +1502,8 @@ export async function proposeMemory(
         existingRevocationEpoch,
         existingCasVersion,
       } = validated;
-      const targetMemoryId = requestedMemoryId ?? memoryId(randomUUID());
+      const targetMemoryId =
+        existingIdentity !== undefined ? memoryId(existingIdentity.id) : memoryId(randomUUID());
 
       let createdNewIdentity = false;
       if (existingIdentity === undefined) {
@@ -1697,22 +1690,10 @@ export async function verifyMemory(
       notes,
     },
     resolveAuthContext: async (tx) => {
-      const identityRes = await tx.client.query<{ readonly company_id: string }>(
-        'SELECT company_id FROM opc.memory_identity WHERE id = $1',
-        [targetMemoryId],
-      );
-      const identityRow = identityRes.rows[0];
-      if (identityRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
-      }
-      if (identityRow.company_id !== tx.companyId) {
-        return {
-          resource: {
-            companyId: tx.companyId,
-            nestedCompanyIds: [companyId(identityRow.company_id)],
-          },
-        };
-      }
+      const primarySentinel = principalId('00000000-0000-0000-0000-000000000000');
+      const altSentinel = principalId('00000000-0000-0000-0000-000000000001');
+      const sentinelProducerId =
+        tx.actor.principalId === primarySentinel ? altSentinel : primarySentinel;
 
       let targetVersion = requestedVersion;
       if (targetVersion === null) {
@@ -1722,7 +1703,12 @@ export async function verifyMemory(
         );
         const headRow = headRes.rows[0];
         if (headRow === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
+          return {
+            resource: {
+              companyId: tx.companyId,
+              producerPrincipalId: sentinelProducerId,
+            },
+          };
         }
         targetVersion = parseSafeIntColumn(
           headRow.current_version,
@@ -1738,7 +1724,12 @@ export async function verifyMemory(
       );
       const revRow = revRes.rows[0];
       if (revRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory revision not found or access denied');
+        return {
+          resource: {
+            companyId: tx.companyId,
+            producerPrincipalId: sentinelProducerId,
+          },
+        };
       }
 
       return {
@@ -1905,10 +1896,9 @@ export async function promoteMemory(
       memoryId: targetMemoryId,
       expectedVersion,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.memory_identity', id: targetMemoryId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const identityRes = await tx.client.query<RawMemoryIdentityRow>(
         `SELECT company_id, id, owner_principal_id, org_id, scope_ref, fact_key, purpose, rights_ref
@@ -2179,11 +2169,9 @@ export async function resolveMemoryConflict(
       supersedeLosing,
       losingStatus: supersedeLosing ? losingStatus : null,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.memory_conflict', id: targetConflictId },
-        { table: 'opc.memory_identity', id: winningMemoryId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const preConflictRes = await tx.client.query<{
         readonly memory_id_a: string;
@@ -2462,11 +2450,13 @@ export async function addLineageEdge(
       relation,
       metadata: input.metadata ?? {},
     },
-    resolveAuthContext: async (tx) =>
-      tenantChecks.length > 0
-        ? await collectNestedCompanyContext(tx.client, tx.companyId, tenantChecks)
-        : {},
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
+      if (tenantChecks.length > 0) {
+        await assertNoCrossTenantRefsInTx(tx.client, tx.companyId, tenantChecks);
+      }
       const existingRes = await tx.client.query<{
         readonly source_ref: string;
         readonly target_ref: string;
@@ -2722,31 +2712,19 @@ export async function revokeMemoryOrSource(
       reason,
       maxLineageNodes,
     },
-    resolveAuthContext: async (tx) => {
-      if (targetMemoryId === null) {
-        return {};
-      }
-      const identityRes = await tx.client.query<{ readonly company_id: string }>(
-        'SELECT company_id FROM opc.memory_identity WHERE id = $1',
-        [targetMemoryId],
-      );
-      const identityRow = identityRes.rows[0];
-      if (identityRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
-      }
-      if (identityRow.company_id !== tx.companyId) {
-        return {
-          resource: {
-            companyId: tx.companyId,
-            nestedCompanyIds: [companyId(identityRow.company_id)],
-          },
-        };
-      }
-      return {};
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const directMemoryIds = new Set<MemoryId>();
       if (targetMemoryId !== null) {
+        const identityRes = await tx.client.query<{ readonly id: string }>(
+          'SELECT id FROM opc.memory_identity WHERE company_id = $1 AND id = $2',
+          [tx.companyId, targetMemoryId],
+        );
+        if (identityRes.rows[0] === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
+        }
         directMemoryIds.add(targetMemoryId);
       }
       if (targetSourceRef !== null) {

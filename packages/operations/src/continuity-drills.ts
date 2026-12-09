@@ -41,6 +41,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   wasDeniedAuditRecorded,
   withTransaction,
   type CommandExecutionResult,
@@ -824,27 +825,6 @@ async function collectContinuityNestedCompanyContext(
       nestedCompanyIds,
     },
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = wasDeniedAuditRecorded(error)
-      ? null
-      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 async function checkSiblingCommandReceiptInTx<TResult>(params: {

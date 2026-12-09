@@ -23,7 +23,7 @@ import {
 import type { LocalArtifactStore, SandboxRunRequest, SandboxRunResult, SandboxRunnerPort } from '@opc/gateway';
 import {
   CommandBus,
-  wasDeniedAuditRecorded,
+  executeWithDeniedAudit,
   assertNonEmptyText,
   assertNonNegativePgInt32,
   assertNonNegativeSafeInt,
@@ -1248,23 +1248,6 @@ function assertSafeRelativeSandboxPath(rawPath: unknown, fieldName: string): str
 
 function sha256BytesHex(data: Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex');
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 // ============================================================================

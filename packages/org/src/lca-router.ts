@@ -20,10 +20,8 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
-  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
-  type DeniedAuditEntry,
   type PartialAuthContextOverrides,
 } from '@opc/kernel';
 import {
@@ -1997,9 +1995,7 @@ export async function releaseCrossOrgResult(
       ? assertPositiveSafeInt(input.messageTtlMs, 'messageTtlMs')
       : DEFAULT_MESSAGE_TTL_MS;
 
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await bus.execute<ReleaseCrossOrgResultOutput>({
+  return await bus.execute<ReleaseCrossOrgResultOutput>({
       command: 'RouteOrgRequest',
       companyId: input.companyId,
       actorPrincipalId: input.actorPrincipalId,
@@ -2124,7 +2120,7 @@ export async function releaseCrossOrgResult(
         if (!isActorBoundToTargetOrg) {
           const bindReason =
             'Authenticated sender is not bound to routed target organization or its owner';
-          deniedAuditEntry = {
+          tx.recordPostRollbackDeniedAudit?.({
             companyId: tx.companyId,
             principalId: tx.actor.principalId,
             operation: 'RouteOrgRequest',
@@ -2139,7 +2135,7 @@ export async function releaseCrossOrgResult(
               actorOrgId: tx.actor.orgId,
               targetOwnerPrincipalId: targetOrgNode.ownerPrincipalId,
             },
-          };
+          });
           throw new OpcError('FORBIDDEN', bindReason, {
             orgRouteId: latestRow.id,
             taskId: targetTaskId,
@@ -2209,7 +2205,7 @@ export async function releaseCrossOrgResult(
         });
 
         if (!gateDecision.allowed) {
-          deniedAuditEntry = {
+          tx.recordPostRollbackDeniedAudit?.({
             companyId: tx.companyId,
             principalId: tx.actor.principalId,
             operation: 'RouteOrgRequest',
@@ -2230,7 +2226,7 @@ export async function releaseCrossOrgResult(
                 ? { deniedScopes: gateDecision.deniedScopes }
                 : {}),
             },
-          };
+          });
           throw new OpcError(gateDecision.code, gateDecision.reason, {
             orgRouteId: latestRow.id,
             taskId: targetTaskId,
@@ -2400,12 +2396,6 @@ export async function releaseCrossOrgResult(
         };
       },
     });
-  } catch (error) {
-    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 /**

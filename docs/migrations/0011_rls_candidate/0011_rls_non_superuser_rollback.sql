@@ -77,6 +77,18 @@ BEGIN
 END
 $$;
 
+-- Symmetric rollback of owner-wide default function ACL from `0011` Section 3 (CrossVerify F-006):
+-- Restores PostgreSQL's built-in global default `EXECUTE` privilege to `PUBLIC` for functions
+-- subsequently created by `CURRENT_USER` (matching the `CURRENT_USER`-scoped `ALTER DEFAULT
+-- PRIVILEGES` symmetry above).
+-- OWNER-MATCHING CAVEAT: PostgreSQL keys `pg_default_acl` entries by owner role (`defaclrole`),
+-- so this rollback MUST be executed as the exact same role that applied `0011` (e.g., `opc_migrator`).
+-- If an administrator executes rollback under a different DBA role, they MUST additionally run
+-- `ALTER DEFAULT PRIVILEGES FOR ROLE <0011_applier_role> GRANT EXECUTE ON FUNCTIONS TO PUBLIC;`
+-- (and `FOR ROLE <0011_applier_role> IN SCHEMA opc REVOKE ALL ON TABLES/SEQUENCES FROM opc_app, opc_runtime`)
+-- so the original applier role's `pg_default_acl` entries are cleanly reverted.
+ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
+
 -- ============================================================================
 -- 5. Atomically Remove 0011 Migration Ledger Row(s) From `public.opc_schema_migrations`
 -- ============================================================================

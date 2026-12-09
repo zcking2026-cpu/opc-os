@@ -19,6 +19,7 @@ import {
   microUsd,
   nonNegativeMicroUsd,
   principalId,
+  redactSensitiveDestinationText,
   runId,
   stepId,
   taskId,
@@ -1383,12 +1384,13 @@ export async function prepareAction(
       }
 
       const result = mapPrepareActionResult(intentRow, approvalSummary);
+      const sanitizedBusinessKeyForOutbox = redactSensitiveDestinationText(businessKey);
 
       return {
         result,
         targetType: 'action_intent',
         targetId: newActionId,
-        auditSummary: `Prepared action ${newActionId} (${capabilityRef}:${businessKey})`,
+        auditSummary: `Prepared action ${newActionId} (${capabilityRef}:${sanitizedBusinessKeyForOutbox})`,
         events: [
           {
             eventType: 'action.prepared',
@@ -1403,7 +1405,7 @@ export async function prepareAction(
               runId: targetRunId,
               requesterPrincipalId: tx.actor.principalId,
               capabilityRef,
-              businessKey,
+              businessKey: sanitizedBusinessKeyForOutbox,
               paramsHash,
               requiresApproval,
               estimatedCostMicroUsd: estimatedCost.toString(),
@@ -2511,7 +2513,7 @@ export async function markAttemptHandoff(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (attemptRow.lease_id !== validLeaseId) {
         throw new OpcError('FENCING_EPOCH_STALE', 'Dispatch attempt lease changed concurrently');
@@ -2835,7 +2837,7 @@ export async function recordAttemptOutcome(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (intentRow.reservation_id !== preLookup.reservation_id) {
         throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');
@@ -3316,35 +3318,31 @@ export async function reconcileFact(
     resolveAuthContext: async (tx) => {
       const row = (
         await tx.client.query<{
-          readonly company_id: string;
           readonly producer_principal_id: string;
           readonly requester_principal_id: string;
         }>(
-          `SELECT da.company_id, da.producer_principal_id, ai.requester_principal_id
+          `SELECT da.producer_principal_id, ai.requester_principal_id
            FROM opc.dispatch_attempt da
            JOIN opc.action_intent ai
              ON ai.company_id = da.company_id
             AND ai.id = da.action_intent_id
-           WHERE da.id = $1`,
-          [validAttemptId],
+           WHERE da.company_id = $1 AND da.id = $2`,
+          [tx.companyId, validAttemptId],
         )
       ).rows[0];
 
+      const sentinelProducerId =
+        tx.actor.principalId === DUMMY_PRINCIPAL_ID
+          ? ALT_DUMMY_PRINCIPAL_ID
+          : DUMMY_PRINCIPAL_ID;
+
       if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'ReconcileFact',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
+        return {
           resource: {
             companyId: tx.companyId,
-            producerPrincipalId: DUMMY_PRINCIPAL_ID,
+            producerPrincipalId: sentinelProducerId,
           },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
+        };
       }
 
       const effectiveProducerId =
@@ -3355,7 +3353,7 @@ export async function reconcileFact(
 
       return {
         resource: {
-          companyId: companyId(row.company_id),
+          companyId: tx.companyId,
           producerPrincipalId: effectiveProducerId,
         },
       };
@@ -3404,7 +3402,7 @@ export async function reconcileFact(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (intentRow.reservation_id !== preLookup.reservation_id) {
         throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');

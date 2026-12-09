@@ -325,6 +325,7 @@ jobs:
             "tests/integration/batch4-ci-firewall-hardening.test.ts"
             "tests/integration/batch5-rls-migration-readiness.test.ts"
             "tests/integration/batch5-api-auth-matrix.test.ts"
+            "tests/integration/approval-history-api.test.ts"
             "tests/integration/batch5-multi-instance-fairness.test.ts"
             "tests/integration/batch5-embedding-mcp-hardening.test.ts"
           )

@@ -3061,7 +3061,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     });
   });
 
-  it('7. Governance Matrix Embedded Snapshot Integrity & Internal Consistency Check (F-006): verifies embedded v4.0.0 YAML digest, pinned external provenance tuple, 44/44 operation parity, 12/29/0/3 status rollups, and 12-for-12 Section 6.1 reconciliation', () => {
+  it('7. Governance Matrix Embedded Snapshot Integrity & Internal Consistency Check (F-006): verifies embedded v4.0.0 YAML digest, pinned external provenance tuple, 44/44 operation parity, 14/27/0/3 status rollups, and 14-for-14 Section 6.1 reconciliation', () => {
     // Scope boundary: this offline workspace check verifies the integrity of the embedded YAML
     // snapshot in Section 7 and its internal consistency with Sections 1, 4, 5, and 6.1. It does
     // NOT authenticate the external out-of-repo Founder design archive (.zip) or FILE_MANIFEST.json
@@ -3149,8 +3149,8 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
       BLOCKED: section5Rows.filter((r) => r.status === 'BLOCKED').map((r) => r.op),
       NOT_STARTED: section5Rows.filter((r) => r.status === 'NOT_STARTED').map((r) => r.op),
     };
-    expect(byStatus.VERIFIED).toHaveLength(12);
-    expect(byStatus.PARTIAL).toHaveLength(29);
+    expect(byStatus.VERIFIED).toHaveLength(14);
+    expect(byStatus.PARTIAL).toHaveLength(27);
     expect(byStatus.BLOCKED).toHaveLength(0);
     expect(byStatus.NOT_STARTED).toHaveLength(3);
     expect(byStatus.PARTIAL).toContain('RearmCompany');
@@ -3193,7 +3193,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     expect(totalMatch).not.toBeNull();
     expect(Number.parseInt(totalMatch![1]!, 10)).toBe(44);
 
-    // 6. Parse Section 6.1 VERIFIED reconciliation table and assert exact 12-for-12 match & valid test line ranges
+    // 6. Parse Section 6.1 VERIFIED reconciliation table and assert exact 14-for-14 match & valid test line ranges
     const sec61Start = doc.indexOf('### 6.1');
     expect(sec61Start).toBeGreaterThan(sec6Start);
     const sec61 = doc.slice(sec61Start, sec7Start);
@@ -3217,7 +3217,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
         );
       }
     }
-    expect(reconciledIndices).toEqual(Array.from({ length: 12 }, (_, idx) => idx + 1));
+    expect(reconciledIndices).toEqual(Array.from({ length: 14 }, (_, idx) => idx + 1));
     expect(reconciledOps).toHaveLength(byStatus.VERIFIED.length);
     expect([...reconciledOps].sort()).toEqual([...byStatus.VERIFIED].sort());
   });
@@ -3551,6 +3551,3223 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
         });
         expect(approveConflict.statusCode).toBe(409);
         expect(approveConflict.json()).toMatchObject({ error: { code: 'IDEMPOTENCY_CONFLICT' } });
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('10. Matrix #36 TransitionManifest Full Live HTTP Proof (all 6 routes: evaluate, trial, activate, deprecate, retire, revoke — 401, .strict() 400, 403+DENY, 2/3-domain SoD, foreign==absent 404 parity, apiToken receipt redaction, revoke fencing)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const {
+        compileManifest,
+        installInitialOrgBlueprint,
+        proposeBlueprint,
+        reviewBlueprint,
+      } = await import('../../packages/org/src/index.js');
+      const bus = new CommandBus(pool);
+
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'Manifest Matrix Alpha',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t10-boot-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'Manifest Matrix Beta',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t10-boot-b',
+      });
+
+      const orgA = await installInitialOrgBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-org-a',
+      });
+      const mediaOrgA = orgA.result.orgs.media.id;
+
+      const orgB = await installInitialOrgBlueprint(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t10-org-b',
+      });
+      const mediaOrgB = orgB.result.orgs.media.id;
+
+      // Distinct principals for 3-domain SoD (author != compiler != evaluator != releaseApprover)
+      const hrAuthor = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-author',
+        kind: 'human',
+        name: 'HR Author A',
+        permissions: ['agent.lifecycle.manage', 'view.query', 'step.claim', 'step.result.submit'],
+        issueApiToken: true,
+      });
+      const hrCompiler = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-compiler',
+        kind: 'human',
+        name: 'HR Compiler A',
+        permissions: ['agent.lifecycle.manage', 'view.query', 'step.claim', 'step.result.submit'],
+        issueApiToken: true,
+      });
+      const hrEvaluator = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-evaluator',
+        kind: 'human',
+        name: 'HR Evaluator A',
+        permissions: ['agent.lifecycle.manage', 'view.query', 'step.claim', 'step.result.submit'],
+        issueApiToken: true,
+      });
+      const hrApprover = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-approver',
+        kind: 'human',
+        name: 'HR Release Approver A',
+        permissions: ['agent.lifecycle.manage', 'view.query', 'step.claim', 'step.result.submit'],
+        issueApiToken: true,
+      });
+      const noGrantHuman = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-no-grant',
+        kind: 'human',
+        name: 'Human Without HR Grant',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+      const activeAgent = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t10-agent',
+        kind: 'agent',
+        name: 'Unprivileged Agent A',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+
+      // Seed Company B foreign manifest for cross-tenant foreign == absent 404 parity checks
+      const compilerB = await createPrincipal(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t10-compiler-b',
+        kind: 'human',
+        name: 'HR Compiler B',
+        permissions: ['agent.lifecycle.manage', 'view.query', 'step.claim'],
+        issueApiToken: true,
+      });
+      const bpB = await proposeBlueprint(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t10-bp-b',
+        blueprintKey: 'beta.worker',
+        homeOrgId: mediaOrgB,
+        roleRef: 'role://beta/worker',
+        missionRef: 'mission://beta/worker',
+        gapRationale: 'Foreign tenant worker',
+        costComparison: '0',
+        requestedGrants: ['step.claim'],
+        allowedOperations: ['ClaimStep'],
+        touchedDomains: ['media'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: compilerB.result.principalId,
+        idempotencyKey: 'b54-t10-rev-b',
+        blueprintId: bpB.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+      const manifestB = await compileManifest(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: compilerB.result.principalId,
+        idempotencyKey: 'b54-t10-comp-b',
+        blueprintId: bpB.result.blueprintId,
+      });
+
+      // Seed two COMPILED manifests in Company A:
+      // manifest1 -> full evaluate -> trial -> activate -> deprecate -> retire
+      // manifest2 -> evaluate -> trial -> activate -> revoke (with live token + active lease fencing)
+      const seedCompiledManifest = async (tag: string) => {
+        const bp = await proposeBlueprint(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrAuthor.result.principalId,
+          idempotencyKey: `b54-t10-bp-${tag}`,
+          blueprintKey: `media.worker.${tag}`,
+          homeOrgId: mediaOrgA,
+          roleRef: `role://media/worker-${tag}`,
+          missionRef: `mission://media/worker-${tag}`,
+          gapRationale: `Need worker ${tag}`,
+          costComparison: '100',
+          requestedGrants: ['step.claim', 'step.result.submit', 'view.query'],
+          allowedOperations: ['ClaimStep', 'SubmitStepOutcome', 'QueryAuthorizedView'],
+          touchedDomains: ['media'],
+          trialBudgetCapMicroUsd: microUsd(500_000n),
+        });
+        await reviewBlueprint(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrCompiler.result.principalId,
+          idempotencyKey: `b54-t10-rev-${tag}`,
+          blueprintId: bp.result.blueprintId,
+          decision: 'APPROVE',
+          expectedStateVersion: 1,
+        });
+        const compiled = await compileManifest(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrCompiler.result.principalId,
+          idempotencyKey: `b54-t10-comp-${tag}`,
+          blueprintId: bp.result.blueprintId,
+        });
+        return compiled.result;
+      };
+
+      const manifest1 = await seedCompiledManifest('m1');
+      const manifest2 = await seedCompiledManifest('m2');
+      const absentManifestId = randomUUID();
+
+      const app = createOpcServer({ pool, bus });
+      await app.ready();
+      try {
+        const sixRoutes: ReadonlyArray<{
+          readonly action: 'evaluate' | 'trial' | 'activate' | 'deprecate' | 'retire' | 'revoke';
+          readonly validBody: Record<string, unknown>;
+        }> = [
+          {
+            action: 'evaluate',
+            validBody: {
+              decision: 'PASS_TO_TRIAL',
+              expectedStateVersion: 1,
+              rubricRef: 'rubric://b54-t10',
+            },
+          },
+          {
+            action: 'trial',
+            validBody: {
+              agentName: 'Probe Trial Agent',
+              issueApiToken: true,
+            },
+          },
+          {
+            action: 'activate',
+            validBody: {
+              expectedStateVersion: 2,
+            },
+          },
+          {
+            action: 'deprecate',
+            validBody: {
+              expectedStateVersion: 3,
+              reason: 'Planned deprecation',
+            },
+          },
+          {
+            action: 'retire',
+            validBody: {
+              expectedStateVersion: 4,
+              reason: 'Planned retirement',
+            },
+          },
+          {
+            action: 'revoke',
+            validBody: {
+              expectedStateVersion: 3,
+              reason: 'Emergency revocation',
+            },
+          },
+        ];
+
+        // A. All 6 live routes: 401 UNAUTHORIZED, .strict() 400 VALIDATION_ERROR,
+        //    Agent & Human-no-grant 403+DENY across same/foreign/absent,
+        //    and Authorized foreign==absent byte-identical 404 parity!
+        for (const rt of sixRoutes) {
+          // 1) Unauthenticated -> 401 UNAUTHORIZED
+          const unauthRes = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${manifest1.manifestId}/${rt.action}`,
+            payload: { ...rt.validBody, idempotencyKey: `b54-t10-401-${rt.action}` },
+          });
+          expect(unauthRes.statusCode, `401 ${rt.action}`).toBe(401);
+          expect(unauthRes.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+
+          // 2) .strict() unknown field -> 400 VALIDATION_ERROR
+          const strictRes = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${manifest1.manifestId}/${rt.action}`,
+            headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+            payload: {
+              ...rt.validBody,
+              forgedExtraField: 'must-reject',
+              idempotencyKey: `b54-t10-strict-${rt.action}`,
+            },
+          });
+          expect(strictRes.statusCode, `.strict() ${rt.action}`).toBe(400);
+          expect(strictRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+          // 3) Agent & Human-no-grant -> 403 FORBIDDEN + exact +1 DENY audit across same/foreign/absent
+          for (const unauthActor of [
+            { label: 'agent', principal: activeAgent.result },
+            { label: 'human-no-grant', principal: noGrantHuman.result },
+          ] as const) {
+            const deniesBefore = await countDeniedAudits(pool, companyA.companyId, {
+              principalId: unauthActor.principal.principalId,
+              operation: 'ManageAgentLifecycle',
+            });
+            const sameRes = await app.inject({
+              method: 'POST',
+              url: `/api/hr/manifests/${manifest1.manifestId}/${rt.action}`,
+              headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+              payload: {
+                ...rt.validBody,
+                idempotencyKey: `b54-t10-403-same-${unauthActor.label}-${rt.action}`,
+              },
+            });
+            const foreignRes = await app.inject({
+              method: 'POST',
+              url: `/api/hr/manifests/${manifestB.result.manifestId}/${rt.action}`,
+              headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+              payload: {
+                ...rt.validBody,
+                idempotencyKey: `b54-t10-403-foreign-${unauthActor.label}-${rt.action}`,
+              },
+            });
+            const absentRes = await app.inject({
+              method: 'POST',
+              url: `/api/hr/manifests/${absentManifestId}/${rt.action}`,
+              headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+              payload: {
+                ...rt.validBody,
+                idempotencyKey: `b54-t10-403-absent-${unauthActor.label}-${rt.action}`,
+              },
+            });
+            expect(sameRes.statusCode, `403 same ${unauthActor.label} ${rt.action}`).toBe(403);
+            expect(foreignRes.statusCode, `403 foreign ${unauthActor.label} ${rt.action}`).toBe(403);
+            expect(absentRes.statusCode, `403 absent ${unauthActor.label} ${rt.action}`).toBe(403);
+            expect(sameRes.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+            expect(foreignRes.json()).toEqual(sameRes.json());
+            expect(absentRes.json()).toEqual(sameRes.json());
+            expect(
+              await countDeniedAudits(pool, companyA.companyId, {
+                principalId: unauthActor.principal.principalId,
+                operation: 'ManageAgentLifecycle',
+              }),
+              `DENY count ${unauthActor.label} ${rt.action}`,
+            ).toBe(deniesBefore + 3);
+          }
+
+          // 4) Authorized caller: foreign vs absent -> byte-identical 404 NOT_FOUND_OR_FORBIDDEN
+          const authForeign = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${manifestB.result.manifestId}/${rt.action}`,
+            headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+            payload: { ...rt.validBody, idempotencyKey: `b54-t10-404-foreign-${rt.action}` },
+          });
+          const authAbsent = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${absentManifestId}/${rt.action}`,
+            headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+            payload: { ...rt.validBody, idempotencyKey: `b54-t10-404-absent-${rt.action}` },
+          });
+          expect(authForeign.statusCode, `404 foreign ${rt.action}`).toBe(404);
+          expect(authAbsent.statusCode, `404 absent ${rt.action}`).toBe(404);
+          expect(authForeign.json()).toMatchObject({ error: { code: 'NOT_FOUND_OR_FORBIDDEN' } });
+          expect(authForeign.json(), `404 parity ${rt.action}`).toEqual(authAbsent.json());
+        }
+
+        // B. 2-domain SoD on /evaluate (author AND compiler rejected 403 SEPARATION_OF_DUTIES_VIOLATION + DENY)
+        for (const [label, colluder] of [
+          ['author', hrAuthor.result],
+          ['compiler', hrCompiler.result],
+        ] as const) {
+          const deniesBefore = await countDeniedAudits(pool, companyA.companyId, {
+            principalId: colluder.principalId,
+            operation: 'ManageAgentLifecycle',
+          });
+          const sodEvalRes = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${manifest1.manifestId}/evaluate`,
+            headers: { authorization: `Bearer ${colluder.apiToken!}` },
+            payload: {
+              decision: 'PASS_TO_TRIAL',
+              expectedStateVersion: 1,
+              rubricRef: `rubric://collude-${label}`,
+              idempotencyKey: `b54-t10-sod-eval-${label}`,
+            },
+          });
+          expect(sodEvalRes.statusCode, `2-domain SoD ${label}`).toBe(403);
+          expect(sodEvalRes.json()).toMatchObject({
+            error: { code: 'SEPARATION_OF_DUTIES_VIOLATION' },
+          });
+          expect(
+            await countDeniedAudits(pool, companyA.companyId, {
+              principalId: colluder.principalId,
+              operation: 'ManageAgentLifecycle',
+            }),
+          ).toBe(deniesBefore + 1);
+        }
+
+        // Independent evaluator passes manifest1 COMPILED -> TRIAL
+        const evalOk1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/evaluate`,
+          headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+          payload: {
+            decision: 'PASS_TO_TRIAL',
+            expectedStateVersion: 1,
+            rubricRef: 'rubric://independent-pass-1',
+            idempotencyKey: 'b54-t10-eval-ok-1',
+          },
+        });
+        expect(evalOk1.statusCode).toBe(200);
+        expect(evalOk1.json()).toMatchObject({ state: 'TRIAL', stateVersion: 2 });
+
+        // C. /trial returns one-time apiToken, while opc.command_receipt & getCommandResult redact apiToken: null
+        const trialKey1 = 'b54-t10-trial-ok-1';
+        const trialRes1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/trial`,
+          headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+          payload: {
+            agentName: 'Trial Worker M1',
+            issueApiToken: true,
+            tokenLabel: 'trial-m1',
+            idempotencyKey: trialKey1,
+          },
+        });
+        expect(trialRes1.statusCode).toBe(201);
+        const trialBody1 = trialRes1.json() as {
+          agentPrincipalId: string;
+          apiToken: string | null;
+        };
+        expect(typeof trialBody1.apiToken).toBe('string');
+        expect(trialBody1.apiToken!.startsWith('opc_tok_')).toBe(true);
+
+        const trialReceipt1 = await getCommandResult(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrEvaluator.result.principalId,
+          operation: 'ManageAgentLifecycle',
+          idempotencyKey: trialKey1,
+        });
+        expect(trialReceipt1.result.result).toMatchObject({
+          agentPrincipalId: trialBody1.agentPrincipalId,
+          apiToken: null,
+        });
+        expect(JSON.stringify(trialReceipt1.result.result)).not.toContain(trialBody1.apiToken!);
+
+        const trialReplay1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/trial`,
+          headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+          payload: {
+            agentName: 'Trial Worker M1',
+            issueApiToken: true,
+            tokenLabel: 'trial-m1',
+            idempotencyKey: trialKey1,
+          },
+        });
+        expect(trialReplay1.statusCode).toBe(200);
+        expect(trialReplay1.json()).toMatchObject({ replayed: true, apiToken: null });
+
+        // D. 3-domain SoD on /activate (author, compiler, AND evaluator all rejected 403 + exact +1 DENY)
+        for (const [label, colluder] of [
+          ['author', hrAuthor.result],
+          ['compiler', hrCompiler.result],
+          ['evaluator', hrEvaluator.result],
+        ] as const) {
+          const deniesBefore = await countDeniedAudits(pool, companyA.companyId, {
+            principalId: colluder.principalId,
+            operation: 'ManageAgentLifecycle',
+          });
+          const sodActRes = await app.inject({
+            method: 'POST',
+            url: `/api/hr/manifests/${manifest1.manifestId}/activate`,
+            headers: { authorization: `Bearer ${colluder.apiToken!}` },
+            payload: {
+              expectedStateVersion: 2,
+              idempotencyKey: `b54-t10-sod-act-${label}`,
+            },
+          });
+          expect(sodActRes.statusCode, `3-domain SoD ${label}`).toBe(403);
+          expect(sodActRes.json()).toMatchObject({
+            error: { code: 'SEPARATION_OF_DUTIES_VIOLATION' },
+          });
+          expect(
+            await countDeniedAudits(pool, companyA.companyId, {
+              principalId: colluder.principalId,
+              operation: 'ManageAgentLifecycle',
+            }),
+          ).toBe(deniesBefore + 1);
+        }
+
+        // Independent 4th principal activates manifest1 -> ACTIVE, then /deprecate -> DEPRECATED, /retire -> RETIRED
+        const actOk1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/activate`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 2,
+            idempotencyKey: 'b54-t10-act-ok-1',
+          },
+        });
+        expect(actOk1.statusCode).toBe(200);
+        expect(actOk1.json()).toMatchObject({
+          manifest: { state: 'ACTIVE', stateVersion: 3 },
+        });
+
+        const depOk1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/deprecate`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 3,
+            reason: 'Superseded by v2',
+            idempotencyKey: 'b54-t10-dep-ok-1',
+          },
+        });
+        expect(depOk1.statusCode).toBe(200);
+        expect(depOk1.json()).toMatchObject({ state: 'DEPRECATED', stateVersion: 4 });
+
+        // While bound agent still holds an active binding, /retire fails closed with 409 CONFLICT_CAS.
+        const retBlocked1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/retire`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 4,
+            reason: 'Premature retire while agent bound',
+            idempotencyKey: 'b54-t10-ret-blocked-1',
+          },
+        });
+        expect(retBlocked1.statusCode).toBe(409);
+        expect(retBlocked1.json()).toMatchObject({ error: { code: 'CONFLICT_CAS' } });
+
+        // Drain and retire the bound trial agent (ACTIVE -> SUSPENDED -> RETIRED) to revoke its binding.
+        const suspBound1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${trialBody1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'SUSPENDED',
+            reason: 'Preparing manifest retirement',
+            idempotencyKey: 'b54-t10-susp-bound-1',
+          },
+        });
+        expect(suspBound1.statusCode).toBe(200);
+        const retireBound1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${trialBody1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'RETIRED',
+            reason: 'Retiring bound agent before manifest sunset',
+            idempotencyKey: 'b54-t10-ret-bound-1',
+          },
+        });
+        expect(retireBound1.statusCode).toBe(200);
+
+        const retOk1 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest1.manifestId}/retire`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 4,
+            reason: 'Graceful sunset',
+            idempotencyKey: 'b54-t10-ret-ok-1',
+          },
+        });
+        expect(retOk1.statusCode).toBe(200);
+        expect(retOk1.json()).toMatchObject({ state: 'RETIRED', stateVersion: 5 });
+
+        // E. /revoke on manifest2 fences active lease, revokes token + binding, and quarantines bound agent
+        const evalOk2 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest2.manifestId}/evaluate`,
+          headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+          payload: {
+            decision: 'PASS_TO_TRIAL',
+            expectedStateVersion: 1,
+            rubricRef: 'rubric://independent-pass-2',
+            idempotencyKey: 'b54-t10-eval-ok-2',
+          },
+        });
+        expect(evalOk2.statusCode).toBe(200);
+
+        const trialRes2 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest2.manifestId}/trial`,
+          headers: { authorization: `Bearer ${hrEvaluator.result.apiToken!}` },
+          payload: {
+            agentName: 'Revokable Worker M2',
+            issueApiToken: true,
+            tokenLabel: 'trial-m2',
+            idempotencyKey: 'b54-t10-trial-ok-2',
+          },
+        });
+        expect(trialRes2.statusCode).toBe(201);
+        const trialBody2 = trialRes2.json() as {
+          agentPrincipalId: string;
+          apiToken: string;
+        };
+
+        const actOk2 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest2.manifestId}/activate`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 2,
+            idempotencyKey: 'b54-t10-act-ok-2',
+          },
+        });
+        expect(actOk2.statusCode).toBe(200);
+
+        // Verify agent M2 bearer works and holds an active lease before revoke
+        const preRevokeSession = await app.inject({
+          method: 'GET',
+          url: '/api/session',
+          headers: { authorization: `Bearer ${trialBody2.apiToken}` },
+        });
+        expect(preRevokeSession.statusCode).toBe(200);
+
+        const leaseTask = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t10-lease-task',
+          title: 'Manifest Revoke Fence Task',
+          steps: [{ stepKey: 's1', title: 'Fenced Step', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: leaseTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: 'b54-t10-lease-ready',
+        });
+        const m2Claim = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: trialBody2.agentPrincipalId as PrincipalId,
+          stepId: leaseTask.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t10-m2-claim',
+        });
+
+        const revokeRes2 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/manifests/${manifest2.manifestId}/revoke`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            expectedStateVersion: 3,
+            reason: 'Incident containment revoke',
+            idempotencyKey: 'b54-t10-revoke-ok-2',
+          },
+        });
+        expect(revokeRes2.statusCode).toBe(200);
+        expect(revokeRes2.json()).toMatchObject({
+          manifest: { state: 'REVOKED', stateVersion: 4 },
+          revokedTokenCount: 1,
+          quarantinedPrincipalIds: [trialBody2.agentPrincipalId],
+          revokedLeaseIds: [m2Claim.result.leaseId],
+        });
+        expect((revokeRes2.json() as { revokedBindingIds: string[] }).revokedBindingIds.length).toBeGreaterThanOrEqual(1);
+
+        // Post-revoke: bearer token immediately rejected 401, lease deactivated+revoked, heartbeat FORBIDDEN
+        const postRevokeSession = await app.inject({
+          method: 'GET',
+          url: '/api/session',
+          headers: { authorization: `Bearer ${trialBody2.apiToken}` },
+        });
+        expect(postRevokeSession.statusCode).toBe(401);
+
+        const leaseStateRes = await pool.query<{ readonly active: boolean; readonly revoked: boolean }>(
+          'SELECT active, revoked FROM opc.lease WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, m2Claim.result.leaseId],
+        );
+        expect(leaseStateRes.rows[0]).toEqual({ active: false, revoked: true });
+
+        await expectOpcErrorCode(
+          submitStepOutcome(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: trialBody2.agentPrincipalId as PrincipalId,
+            stepId: leaseTask.result.steps[0]!.stepId,
+            runId: m2Claim.result.runId,
+            leaseId: m2Claim.result.leaseId,
+            fencingEpoch: m2Claim.result.fencingEpoch,
+            kind: 'heartbeat',
+            leaseTtlMs: 30_000,
+            idempotencyKey: 'b54-t10-post-revoke-hb',
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('11. Matrix #37 TransitionIdentity Full Live HTTP Proof (POST /api/hr/agents/:id/lifecycle — 401, .strict() 400, non-agent 400, 403+DENY, foreign==absent 404 parity, CREATED->ACTIVE SoD bypass 409, SUSPENDED temp bearer denial + lease fencing + resume, QUARANTINED token revoke, 7-blocker RETIRED 409->200)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const {
+        activateManifest,
+        compileManifest,
+        detachConsumer,
+        evaluateManifest,
+        installInitialOrgBlueprint,
+        prepareHandoff,
+        proposeBlueprint,
+        rejectHandoff,
+        reviewBlueprint,
+        startManifestTrial,
+        subscribeConsumer,
+      } = await import('../../packages/org/src/index.js');
+      const {
+        cancelQueuedTicket,
+        reconcileFact,
+        requestGatewaySlot,
+      } = await import('../../packages/kernel/src/index.js');
+      const bus = new CommandBus(pool);
+
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'Identity Matrix Alpha',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t11-boot-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'Identity Matrix Beta',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t11-boot-b',
+      });
+
+      const orgA = await installInitialOrgBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-org-a',
+      });
+      const engOrgA = orgA.result.orgs.engineering.id;
+
+      const hrAuthor = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-author',
+        kind: 'human',
+        name: 'HR Author',
+        permissions: [
+          'agent.lifecycle.manage',
+          'view.query',
+          'task.create',
+          'step.claim',
+          'step.result.submit',
+          'action.prepare',
+          'action.commit',
+          'org.request.route',
+        ],
+        issueApiToken: true,
+      });
+      const hrCompiler = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-compiler',
+        kind: 'human',
+        name: 'HR Compiler',
+        permissions: [
+          'agent.lifecycle.manage',
+          'view.query',
+          'task.create',
+          'step.claim',
+          'step.result.submit',
+          'action.prepare',
+          'action.commit',
+          'org.request.route',
+        ],
+        issueApiToken: true,
+      });
+      const hrEvaluator = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-evaluator',
+        kind: 'human',
+        name: 'HR Evaluator',
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+        issueApiToken: true,
+      });
+      const hrApprover = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-approver',
+        kind: 'human',
+        name: 'HR Approver',
+        permissions: [
+          'agent.lifecycle.manage',
+          'view.query',
+          'task.create',
+          'step.claim',
+          'step.result.submit',
+          'action.prepare',
+          'action.commit',
+          'org.request.route',
+          'action.reconcile',
+        ],
+        issueApiToken: true,
+      });
+      const noGrantHuman = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-no-grant',
+        kind: 'human',
+        name: 'Viewer Human',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+      const callerAgent = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t11-caller-agent',
+        kind: 'agent',
+        name: 'Caller Agent',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+      const foreignAgentB = await createPrincipal(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t11-foreign-agent',
+        kind: 'agent',
+        name: 'Foreign Agent B',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+
+      const provisionTrialAgent = async (tag: string) => {
+        const bp = await proposeBlueprint(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrAuthor.result.principalId,
+          idempotencyKey: `b54-t11-bp-${tag}`,
+          blueprintKey: `eng.agent.${tag}`,
+          homeOrgId: engOrgA,
+          roleRef: `role://eng/${tag}`,
+          missionRef: `mission://eng/${tag}`,
+          gapRationale: `Provision ${tag}`,
+          costComparison: '100',
+          requestedGrants: [
+            'view.query',
+            'task.create',
+            'step.claim',
+            'step.result.submit',
+            'action.prepare',
+            'action.commit',
+            'org.request.route',
+          ],
+          allowedOperations: [
+            'QueryAuthorizedView',
+            'CreateTask',
+            'ClaimStep',
+            'SubmitStepOutcome',
+            'PrepareAction',
+            'CommitAction',
+            'RouteOrgRequest',
+          ],
+          touchedDomains: ['engineering'],
+          trialBudgetCapMicroUsd: microUsd(2_000_000n),
+        });
+        await reviewBlueprint(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrCompiler.result.principalId,
+          idempotencyKey: `b54-t11-rev-${tag}`,
+          blueprintId: bp.result.blueprintId,
+          decision: 'APPROVE',
+          expectedStateVersion: 1,
+        });
+        const compiled = await compileManifest(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrCompiler.result.principalId,
+          idempotencyKey: `b54-t11-comp-${tag}`,
+          blueprintId: bp.result.blueprintId,
+        });
+        const evaluated = await evaluateManifest(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrEvaluator.result.principalId,
+          idempotencyKey: `b54-t11-eval-${tag}`,
+          manifestId: compiled.result.manifestId,
+          decision: 'PASS_TO_TRIAL',
+          expectedStateVersion: 1,
+          rubricRef: `rubric://${tag}`,
+        });
+        const trial = await startManifestTrial(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrEvaluator.result.principalId,
+          idempotencyKey: `b54-t11-trial-${tag}`,
+          manifestId: evaluated.result.manifestId,
+          agentName: `Agent ${tag}`,
+          issueApiToken: true,
+          tokenLabel: `tok-${tag}`,
+        });
+        const tokRow = await pool.query<{ readonly id: string }>(
+          'SELECT id FROM opc.api_token WHERE company_id = $1 AND principal_id = $2 AND token_hash = $3',
+          [companyA.companyId, trial.result.agentPrincipalId, hashApiToken(trial.result.apiToken!)],
+        );
+        expect(tokRow.rows).toHaveLength(1);
+        return {
+          bindingId: trial.result.bindingId,
+          tokenId: tokRow.rows[0]!.id,
+          manifestId: evaluated.result.manifestId,
+          agentPrincipalId: trial.result.agentPrincipalId,
+          apiToken: trial.result.apiToken!,
+        };
+      };
+
+      const agent1 = await provisionTrialAgent('id1');
+      const agent2 = await provisionTrialAgent('id2');
+      const absentAgentId = randomUUID();
+
+      const app = createOpcServer({ pool, bus });
+      await app.ready();
+      try {
+        // A. 401 UNAUTHORIZED
+        const unauthRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: 'b54-t11-401' },
+        });
+        expect(unauthRes.statusCode).toBe(401);
+        expect(unauthRes.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+
+        // B. .strict() 400 VALIDATION_ERROR
+        const strictRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'SUSPENDED',
+            injectedExtra: true,
+            idempotencyKey: 'b54-t11-strict',
+          },
+        });
+        expect(strictRes.statusCode).toBe(400);
+        expect(strictRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        // C. Non-agent target -> 400 VALIDATION_ERROR
+        const nonAgentRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${noGrantHuman.result.principalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: 'b54-t11-non-agent' },
+        });
+        expect(nonAgentRes.statusCode).toBe(400);
+        expect(nonAgentRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        // D. Agent & Human-no-grant -> 403 FORBIDDEN + DENY across same/foreign/absent
+        for (const unauthActor of [
+          { label: 'agent', principal: callerAgent.result },
+          { label: 'human-no-grant', principal: noGrantHuman.result },
+        ] as const) {
+          const deniesBefore = await countDeniedAudits(pool, companyA.companyId, {
+            principalId: unauthActor.principal.principalId,
+            operation: 'ManageAgentLifecycle',
+          });
+          const same403 = await app.inject({
+            method: 'POST',
+            url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+            headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+            payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: `b54-t11-403-same-${unauthActor.label}` },
+          });
+          const foreign403 = await app.inject({
+            method: 'POST',
+            url: `/api/hr/agents/${foreignAgentB.result.principalId}/lifecycle`,
+            headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+            payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: `b54-t11-403-foreign-${unauthActor.label}` },
+          });
+          const absent403 = await app.inject({
+            method: 'POST',
+            url: `/api/hr/agents/${absentAgentId}/lifecycle`,
+            headers: { authorization: `Bearer ${unauthActor.principal.apiToken!}` },
+            payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: `b54-t11-403-absent-${unauthActor.label}` },
+          });
+          expect(same403.statusCode).toBe(403);
+          expect(foreign403.statusCode).toBe(403);
+          expect(absent403.statusCode).toBe(403);
+          expect(same403.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+          expect(foreign403.json()).toEqual(same403.json());
+          expect(absent403.json()).toEqual(same403.json());
+          expect(
+            await countDeniedAudits(pool, companyA.companyId, {
+              principalId: unauthActor.principal.principalId,
+              operation: 'ManageAgentLifecycle',
+            }),
+          ).toBe(deniesBefore + 3);
+        }
+
+        // E. Foreign == Absent byte-identical 404 NOT_FOUND_OR_FORBIDDEN parity
+        const foreign404 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${foreignAgentB.result.principalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: 'b54-t11-404-foreign' },
+        });
+        const absent404 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${absentAgentId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: { targetLifecycle: 'SUSPENDED', idempotencyKey: 'b54-t11-404-absent' },
+        });
+        expect(foreign404.statusCode).toBe(404);
+        expect(absent404.statusCode).toBe(404);
+        expect(foreign404.json()).toEqual({
+          error: {
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+            message: 'Agent principal not found or access denied',
+          },
+        });
+        expect(foreign404.json()).toEqual(absent404.json());
+
+        // F. Manifest-bound CREATED -> ACTIVE direct bypass blocked 409 INVALID_STATE_TRANSITION
+        const bypass409 = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: { targetLifecycle: 'ACTIVE', idempotencyKey: 'b54-t11-bypass-409' },
+        });
+        expect(bypass409.statusCode).toBe(409);
+        expect(bypass409.json()).toMatchObject({ error: { code: 'INVALID_STATE_TRANSITION' } });
+
+        // Properly activate agent1 via 3-domain SoD activateManifest
+        await activateManifest(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrApprover.result.principalId,
+          idempotencyKey: 'b54-t11-act-1',
+          manifestId: agent1.manifestId,
+          expectedStateVersion: 2,
+        });
+
+        // G. SUSPENDED: temporary bearer denial + lease fencing while PRESERVING token row for resume (F-005 contract)
+        const task1 = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-task-1',
+          title: 'Suspend Fence Task',
+          steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: task1.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: 'b54-t11-task-1-ready',
+        });
+        const claim1 = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent1.agentPrincipalId,
+          stepId: task1.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t11-claim-1',
+        });
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/session',
+              headers: { authorization: `Bearer ${agent1.apiToken}` },
+            })
+          ).statusCode,
+        ).toBe(200);
+
+        const suspendRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'SUSPENDED',
+            reason: 'Temporary pause for review',
+            idempotencyKey: 'b54-t11-suspend-1',
+          },
+        });
+        expect(suspendRes.statusCode).toBe(200);
+        expect(suspendRes.json()).toMatchObject({
+          agentLifecycle: 'SUSPENDED',
+          active: false,
+          revokedTokenCount: 0,
+          revokedLeaseIds: [claim1.result.leaseId],
+        });
+
+        // Bearer temporarily denied (401 because principal.active = false), token row NOT revoked in DB!
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/session',
+              headers: { authorization: `Bearer ${agent1.apiToken}` },
+            })
+          ).statusCode,
+        ).toBe(401);
+        const suspendedTokenRow = await pool.query<{ readonly revoked_at: Date | null }>(
+          'SELECT revoked_at FROM opc.api_token WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, agent1.tokenId],
+        );
+        expect(suspendedTokenRow.rows).toHaveLength(1);
+        expect(suspendedTokenRow.rows[0]!.revoked_at).toBeNull();
+
+        // Resume SUSPENDED -> ACTIVE restores bearer access using the preserved token!
+        const resumeRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'ACTIVE',
+            reason: 'Resume after review',
+            idempotencyKey: 'b54-t11-resume-1',
+          },
+        });
+        expect(resumeRes.statusCode).toBe(200);
+        expect(resumeRes.json()).toMatchObject({ agentLifecycle: 'ACTIVE', active: true });
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/session',
+              headers: { authorization: `Bearer ${agent1.apiToken}` },
+            })
+          ).statusCode,
+        ).toBe(200);
+
+        // H. QUARANTINED: persisted token revocation + active lease fencing
+        const claim1b = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent1.agentPrincipalId,
+          stepId: task1.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t11-claim-1b',
+        });
+        const quarantineRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent1.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'QUARANTINED',
+            reason: 'Security anomaly',
+            idempotencyKey: 'b54-t11-quarantine-1',
+          },
+        });
+        expect(quarantineRes.statusCode).toBe(200);
+        expect(quarantineRes.json()).toMatchObject({
+          agentLifecycle: 'QUARANTINED',
+          active: false,
+          revokedTokenCount: 1,
+          revokedLeaseIds: [claim1b.result.leaseId],
+        });
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/session',
+              headers: { authorization: `Bearer ${agent1.apiToken}` },
+            })
+          ).statusCode,
+        ).toBe(401);
+        const quarantinedTokenRow = await pool.query<{ readonly revoked_at: Date | null }>(
+          'SELECT revoked_at FROM opc.api_token WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, agent1.tokenId],
+        );
+        expect(quarantinedTokenRow.rows).toHaveLength(1);
+        expect(quarantinedTokenRow.rows[0]!.revoked_at).not.toBeNull();
+
+        // I. 7-blocker RETIRED: 409 CONFLICT_CAS with all 7 categories -> clear all 7 -> 200 RETIRED + token & binding revocation
+        await activateManifest(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrApprover.result.principalId,
+          idempotencyKey: 'b54-t11-act-2',
+          manifestId: agent2.manifestId,
+          expectedStateVersion: 2,
+        });
+
+        const env2 = await openEnvelope(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-env-2',
+          accountId: companyA.budgetAccountId,
+          ownerPrincipalId: agent2.agentPrincipalId,
+          capMicroUsd: microUsd(1_000_000n),
+        });
+        const prodTask = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-prod-task',
+          title: 'Agent2 Producer Task',
+          envelopeId: env2.result.envelopeId,
+          steps: [{ stepKey: 's1', title: 'Action Step', executionTier: 'T2' }],
+        });
+        const consTask = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-cons-task',
+          title: 'Downstream Consumer Task',
+          steps: [{ stepKey: 'c1', title: 'Consume', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: prodTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: 'b54-t11-prod-ready',
+        });
+        const claim2 = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          stepId: prodTask.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t11-claim-2',
+        });
+        const ticket2 = await requestGatewaySlot(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          taskId: prodTask.result.taskId,
+          stepId: prodTask.result.steps[0]!.stepId,
+          runId: claim2.result.runId,
+          leaseId: claim2.result.leaseId,
+          requestKind: 'http.post',
+          requestKey: 'b54-t11-req-2',
+          idempotencyKey: 'b54-t11-ticket-2',
+        });
+        const resv2 = await reserveBudget(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-resv-2',
+          envelopeId: env2.result.envelopeId,
+          taskId: prodTask.result.taskId,
+          stepId: prodTask.result.steps[0]!.stepId,
+          amountMicroUsd: microUsd(50_000n),
+        });
+        const prep2 = await prepareAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-prep-2',
+          taskId: prodTask.result.taskId,
+          stepId: prodTask.result.steps[0]!.stepId,
+          runId: claim2.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey: 'b54-t11-biz',
+          params: { url: 'https://hooks.example.test/retire' },
+          requiresApproval: false,
+          reservationId: resv2.result.reservationId,
+          estimatedCostMicroUsd: microUsd(50_000n),
+        });
+        const commit2 = await commitAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-commit-2',
+          actionIntentId: prep2.result.actionIntentId,
+          leaseId: claim2.result.leaseId,
+          fencingEpoch: claim2.result.fencingEpoch,
+        });
+        await markAttemptHandoff(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-handoff-mark',
+          dispatchAttemptId: commit2.result.dispatchAttemptId,
+          leaseId: claim2.result.leaseId,
+          fencingEpoch: claim2.result.fencingEpoch,
+        });
+        await recordHandedOffAttemptUnknown(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-unknown',
+          dispatchAttemptId: commit2.result.dispatchAttemptId,
+          errorDetail: 'Timeout awaiting webhook response',
+        });
+        const sub2 = await subscribeConsumer(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-sub-2',
+          producerTaskId: prodTask.result.taskId,
+          consumerTaskId: consTask.result.taskId,
+          consumerPrincipalId: agent2.agentPrincipalId,
+        });
+        const handoff2 = await prepareHandoff(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agent2.agentPrincipalId,
+          idempotencyKey: 'b54-t11-hoff-2',
+          taskId: prodTask.result.taskId,
+          newOwnerId: companyA.founderPrincipalId,
+          packageRef: 'pkg://b54-t11',
+          packagePayload: { state: 'handover' },
+        });
+
+        // Direct ACTIVE -> RETIRED jump blocked 409 INVALID_STATE_TRANSITION; must suspend first
+        const activeToRetireRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent2.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'RETIRED',
+            unknownDependencies: 1,
+            idempotencyKey: 'b54-t11-active-retire-blocked',
+          },
+        });
+        expect(activeToRetireRes.statusCode).toBe(409);
+        expect(activeToRetireRes.json()).toMatchObject({
+          error: { code: 'INVALID_STATE_TRANSITION' },
+        });
+
+        const suspend2Res = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent2.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'SUSPENDED',
+            reason: 'Draining for retirement',
+            idempotencyKey: 'b54-t11-suspend-2',
+          },
+        });
+        expect(suspend2Res.statusCode).toBe(200);
+
+        // Attempt SUSPENDED -> RETIRED with all 7 blockers active -> 409 CONFLICT_CAS listing all 7 categories!
+        const retireBlockedRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent2.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'RETIRED',
+            unknownDependencies: 1,
+            idempotencyKey: 'b54-t11-retire-blocked',
+          },
+        });
+        expect(retireBlockedRes.statusCode).toBe(409);
+        const blockedBody = retireBlockedRes.json() as {
+          error: {
+            code: string;
+            details: {
+              blocked: boolean;
+              blockingCategories: string[];
+              counts: Record<string, number>;
+            };
+          };
+        };
+        expect(blockedBody.error.code).toBe('CONFLICT_CAS');
+        expect(blockedBody.error.details.blocked).toBe(true);
+        expect(blockedBody.error.details.blockingCategories).toHaveLength(7);
+        expect([...blockedBody.error.details.blockingCategories].sort()).toEqual([
+          'activeConsumers',
+          'openObligations',
+          'unknownDependencies',
+          'unreleasedResources',
+          'unresolvedEffects',
+          'unsettledCosts',
+          'untransferredResponsibilities',
+        ]);
+
+        // Clear all 7 blockers cleanly
+        await rejectHandoff(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-hoff-rej',
+          handoffId: handoff2.result.handoffId,
+          reason: 'Clearing before retirement',
+        });
+        await detachConsumer(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-sub-detach',
+          subscriptionId: sub2.result.subscriptionId,
+        });
+        await cancelQueuedTicket(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t11-ticket-cancel',
+          ticketId: ticket2.result.ticketId,
+          reason: 'Clearing unreleased ticket before agent retirement',
+        });
+        await reconcileFact(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: hrApprover.result.principalId,
+          idempotencyKey: 'b54-t11-reconcile-2',
+          dispatchAttemptId: commit2.result.dispatchAttemptId,
+          resolvedAttemptStatus: 'NO_EFFECT',
+          evidenceRef: 'ev://no-effect-retire',
+          releaseReservationOnNoEffect: true,
+        });
+        const prodTaskVersionRes = await pool.query<{ readonly version: string | number }>(
+          'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, prodTask.result.taskId],
+        );
+        const prodTaskVersion = Number(prodTaskVersionRes.rows[0]!.version);
+        const cancelProdTaskRes = await app.inject({
+          method: 'POST',
+          url: `/api/tasks/${prodTask.result.taskId}/transition`,
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            targetStatus: 'CANCELLED',
+            expectedVersion: prodTaskVersion,
+            reason: 'Clearing obligations for agent retirement',
+            idempotencyKey: 'b54-t11-cancel-prod-task',
+          },
+        });
+        expect(cancelProdTaskRes.statusCode).toBe(200);
+
+        const readyCheck = await app.inject({
+          method: 'GET',
+          url: `/api/hr/agents/${agent2.agentPrincipalId}/retirement-check`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+        });
+        expect(readyCheck.statusCode).toBe(200);
+        expect(readyCheck.json()).toMatchObject({ ready: true, totalBlockers: 0 });
+
+        // Now RETIRED succeeds 200 and revokes both API token and manifest binding!
+        const retireOkRes = await app.inject({
+          method: 'POST',
+          url: `/api/hr/agents/${agent2.agentPrincipalId}/lifecycle`,
+          headers: { authorization: `Bearer ${hrApprover.result.apiToken!}` },
+          payload: {
+            targetLifecycle: 'RETIRED',
+            reason: 'Clean retirement after draining all 7 blockers',
+            idempotencyKey: 'b54-t11-retire-ok',
+          },
+        });
+        expect(retireOkRes.statusCode).toBe(200);
+        expect(retireOkRes.json()).toMatchObject({
+          agentLifecycle: 'RETIRED',
+          active: false,
+          revokedTokenCount: 1,
+          revokedBindingCount: 1,
+        });
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/session',
+              headers: { authorization: `Bearer ${agent2.apiToken}` },
+            })
+          ).statusCode,
+        ).toBe(401);
+        const retiredTokenRes = await pool.query<{ readonly revoked_at: Date | null }>(
+          'SELECT revoked_at FROM opc.api_token WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, agent2.tokenId],
+        );
+        expect(retiredTokenRes.rows).toHaveLength(1);
+        expect(retiredTokenRes.rows[0]!.revoked_at).not.toBeNull();
+        const retiredBindingRes = await pool.query<{ readonly revoked_at: Date | null }>(
+          'SELECT revoked_at FROM opc.agent_instance_binding WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, agent2.bindingId],
+        );
+        expect(retiredBindingRes.rows).toHaveLength(1);
+        expect(retiredBindingRes.rows[0]!.revoked_at).not.toBeNull();
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('12. Batch 5.4 Security Hardening Regressions (auto handler DENY + ClaimStep 1-row dedupe, CreateTask T0 pre-auth, VerifyStep pre-auth ordering, foreign==absent 404 parity across ReconcileAction/VerifyStep/ProposeMemory/MemoryLineage/RecordCapabilityEvaluation/Events/ArtifactOwnership, HR creation ID rejection, ReadEvents SSE dual-hex redaction on new & historical outbox rows, WakeStep READ_ONLY freeze, and .strict() HTTP schemas)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const {
+        DeterministicEmbeddingProvider,
+      } = await import('../../packages/gateway/src/index.js');
+      const {
+        promoteMemory,
+        proposeMemory,
+        registerCapabilityVersion,
+        verifyMemory,
+      } = await import('../../packages/evolution/src/index.js');
+      const {
+        pauseTask,
+        rearmCompany,
+        registerProviderAccount,
+        replanTask,
+        stopCompany,
+        wakeDueWaits,
+      } = await import('../../packages/kernel/src/index.js');
+      const {
+        compileManifest,
+        evaluateManifest,
+        proposeBlueprint,
+        reviewBlueprint,
+      } = await import('../../packages/org/src/index.js');
+      const {
+        registerContinuityPlan,
+        transitionDegradationTier,
+      } = await import('../../packages/operations/src/index.js');
+
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'Hardening Regressions Alpha',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t12-boot-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'Hardening Regressions Beta',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b54-t12-boot-b',
+      });
+
+      const noGrantHuman = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-no-grant',
+        kind: 'human',
+        name: 'No Grant Human',
+        permissions: [],
+        issueApiToken: true,
+      });
+      const viewerOnlyHuman = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-viewer',
+        kind: 'human',
+        name: 'Viewer Only Human',
+        permissions: ['view.query'],
+        issueApiToken: true,
+      });
+      const createdAgentWithVerifyAndCreate = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-created-agent',
+        kind: 'agent',
+        name: 'Created Agent',
+        agentLifecycle: 'CREATED',
+        permissions: ['task.create', 'step.verify', 'view.query'],
+        issueApiToken: true,
+      });
+      // Activate principal.active=true while keeping agent_lifecycle='CREATED' so bearer auth succeeds and CommandBus executionRevoked check is exercised!
+      await pool.query(
+        `UPDATE opc.principal SET active = true WHERE company_id = $1 AND id = $2`,
+        [companyA.companyId, createdAgentWithVerifyAndCreate.result.principalId],
+      );
+
+      const activeWorkerA = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-worker-a',
+        kind: 'agent',
+        name: 'Active Worker A',
+        agentLifecycle: 'ACTIVE',
+        permissions: [
+          'step.claim',
+          'step.result.submit',
+          'action.prepare',
+          'action.commit',
+          'org.request.route',
+          'view.query',
+        ],
+        issueApiToken: true,
+      });
+      const drainedWorkerA = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-drained-a',
+        kind: 'agent',
+        name: 'Drained Worker A',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['step.claim', 'view.query'],
+        issueApiToken: true,
+      });
+      await pool.query(
+        `UPDATE opc.principal SET claims_blocked = true WHERE company_id = $1 AND id = $2`,
+        [companyA.companyId, drainedWorkerA.result.principalId],
+      );
+
+      const independentReviewerA = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-rev-a',
+        kind: 'human',
+        name: 'Independent Reviewer A',
+        permissions: ['step.verify', 'action.reconcile', 'org.request.route', 'view.query'],
+        issueApiToken: true,
+      });
+
+      // Seed Company B foreign resources (step, dispatchAttempt, capabilityVersion, eventSubscription)
+      const workerB = await createPrincipal(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t12-worker-b',
+        kind: 'agent',
+        name: 'Worker B',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['step.claim', 'step.result.submit', 'action.prepare', 'action.commit', 'org.request.route', 'view.query'],
+        issueApiToken: true,
+      });
+      const taskB = await createTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t12-task-b',
+        title: 'Foreign Task B',
+        steps: [{ stepKey: 's1', title: 'Foreign Step B', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        taskId: taskB.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'b54-t12-task-b-ready',
+      });
+      const claimB = await claimStep(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        stepId: taskB.result.steps[0]!.stepId,
+        idempotencyKey: 'b54-t12-claim-b',
+      });
+      const prepB = await prepareAction(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        idempotencyKey: 'b54-t12-prep-b',
+        taskId: taskB.result.taskId,
+        stepId: taskB.result.steps[0]!.stepId,
+        runId: claimB.result.runId,
+        capabilityRef: 'webhook.post',
+        businessKey: 'b54-t12-biz-b',
+        params: { url: 'https://hooks.beta.test/run' },
+        requiresApproval: false,
+      });
+      const commitB = await commitAction(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        idempotencyKey: 'b54-t12-commit-b',
+        actionIntentId: prepB.result.actionIntentId,
+        leaseId: claimB.result.leaseId,
+        fencingEpoch: claimB.result.fencingEpoch,
+      });
+      const capB = await registerCapabilityVersion(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        idempotencyKey: 'b54-t12-cap-b',
+        slug: 'beta.private.tool',
+        kind: 'Tool',
+        contentHash: sha256Hex('beta-tool-v1'),
+      });
+      const subB = await configureEventSubscription(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        purpose: 'beta.private.stream',
+      });
+      // Seed additional Company B foreign assets (artifact, memory, HR blueprint & manifest) before companyB is stopped in 1d
+      const artifactB = await registerArtifact(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        taskId: taskB.result.taskId,
+        stepId: taskB.result.steps[0]!.stepId,
+        runId: claimB.result.runId,
+        leaseId: claimB.result.leaseId,
+        fencingEpoch: claimB.result.fencingEpoch,
+        logicalId: 'beta-private-artifact',
+        contentHash: sha256Hex('beta-private-artifact-bytes'),
+        storageRef: 'artifacts/beta-private-artifact.txt',
+        byteLength: 27,
+        mediaType: 'text/plain',
+        idempotencyKey: 'b54-t12-art-b',
+      });
+      const memB = await proposeMemory(bus, embedder, {
+        companyId: companyB.companyId,
+        actorPrincipalId: workerB.result.principalId,
+        idempotencyKey: 'b54-t12-mem-b',
+        scopeRef: 'org:beta',
+        factKey: 'beta.private.fact',
+        purpose: 'ops',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Beta Private Memory',
+        contentText: 'Private tenant B memory content',
+        sourceRef: 'doc:beta-mem-1',
+      });
+      const hrReviewerB = await createPrincipal(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t12-hr-rev-b',
+        kind: 'human',
+        name: 'HR Reviewer B',
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+      });
+      const bpB = await proposeBlueprint(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t12-bp-b',
+        blueprintKey: 'beta.private.bp',
+        homeOrgId: companyB.rootOrgId,
+        roleRef: 'role://beta/agent',
+        missionRef: 'mission://beta/agent',
+        gapRationale: 'Foreign tenant blueprint fixture',
+        costComparison: '100',
+        requestedGrants: ['view.query'],
+        allowedOperations: ['QueryAuthorizedView'],
+        touchedDomains: ['engineering'],
+        trialBudgetCapMicroUsd: microUsd(100_000n),
+      });
+      await reviewBlueprint(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: hrReviewerB.result.principalId,
+        idempotencyKey: 'b54-t12-bp-b-rev',
+        blueprintId: bpB.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+      const manifestB = await compileManifest(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: hrReviewerB.result.principalId,
+        idempotencyKey: 'b54-t12-man-b',
+        blueprintId: bpB.result.blueprintId,
+      });
+
+      // Seed Company A HR fixtures (approved blueprint + evaluated manifest) for F-003 creation-ID HTTP probes
+      const hrReviewerA = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-hr-rev-a',
+        kind: 'human',
+        name: 'HR Reviewer A',
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+        issueApiToken: true,
+      });
+      const hrEvaluatorA = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-hr-eval-a',
+        kind: 'human',
+        name: 'HR Evaluator A',
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+        issueApiToken: true,
+      });
+      const bpForCompileA = await proposeBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-bp-a-compile',
+        blueprintKey: 'alpha.f003.compile',
+        homeOrgId: companyA.rootOrgId,
+        roleRef: 'role://alpha/compile',
+        missionRef: 'mission://alpha/compile',
+        gapRationale: 'F-003 compile route target fixture',
+        costComparison: '100',
+        requestedGrants: ['view.query'],
+        allowedOperations: ['QueryAuthorizedView'],
+        touchedDomains: ['engineering'],
+        trialBudgetCapMicroUsd: microUsd(100_000n),
+      });
+      await reviewBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: hrReviewerA.result.principalId,
+        idempotencyKey: 'b54-t12-bp-a-compile-rev',
+        blueprintId: bpForCompileA.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+      const bpForTrialA = await proposeBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-bp-a-trial',
+        blueprintKey: 'alpha.f003.trial',
+        homeOrgId: companyA.rootOrgId,
+        roleRef: 'role://alpha/trial',
+        missionRef: 'mission://alpha/trial',
+        gapRationale: 'F-003 trial route target fixture',
+        costComparison: '100',
+        requestedGrants: ['view.query'],
+        allowedOperations: ['QueryAuthorizedView'],
+        touchedDomains: ['engineering'],
+        trialBudgetCapMicroUsd: microUsd(100_000n),
+      });
+      await reviewBlueprint(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: hrReviewerA.result.principalId,
+        idempotencyKey: 'b54-t12-bp-a-trial-rev',
+        blueprintId: bpForTrialA.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+      const compiledForTrialA = await compileManifest(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: hrReviewerA.result.principalId,
+        idempotencyKey: 'b54-t12-man-a-trial',
+        blueprintId: bpForTrialA.result.blueprintId,
+      });
+      const manifestForTrialA = await evaluateManifest(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: hrEvaluatorA.result.principalId,
+        idempotencyKey: 'b54-t12-man-a-trial-eval',
+        manifestId: compiledForTrialA.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: 1,
+        rubricRef: 'rubric://f003-trial',
+      });
+
+      // Seed Company A task (with NO step_result yet!)
+      const taskNoResultA = await createTask(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-task-a',
+        title: 'Task Without Result A',
+        steps: [{ stepKey: 's1', title: 'Pending Step A', executionTier: 'T1' }],
+      });
+
+      // 1. CommandBus automatic handler DENY audit proofs:
+      // 1a. ValidatePlan & ActivatePlanRevision SoD (lca-router.ts) -> exact +1 DENY each
+      const draftPlan = await proposePlan(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: activeWorkerA.result.principalId,
+        taskId: taskNoResultA.result.taskId,
+        steps: [{ stepKey: 's1' }],
+        idempotencyKey: 'b54-t12-plan-prop',
+      });
+      const deniesBeforePlanVal = await countDeniedAudits(pool, companyA.companyId, {
+        principalId: activeWorkerA.result.principalId,
+        operation: 'RouteOrgRequest',
+      });
+      await expectOpcErrorCode(
+        validatePlan(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          planVersionId: draftPlan.result.planVersionId,
+          decision: 'VALIDATE',
+          expectedVersion: draftPlan.result.version,
+          idempotencyKey: 'b54-t12-plan-self-val',
+        }),
+        'SEPARATION_OF_DUTIES_VIOLATION',
+      );
+      expect(
+        await countDeniedAudits(pool, companyA.companyId, {
+          principalId: activeWorkerA.result.principalId,
+          operation: 'RouteOrgRequest',
+        }),
+      ).toBe(deniesBeforePlanVal + 1);
+
+      // Exercise replanTask handler SoD (proposer === actor) and pauseTask human-only handler FORBIDDEN -> exact +1 DENY each
+      const deniesBeforeReplanSod = await countDeniedAudits(pool, companyA.companyId, {
+        principalId: companyA.founderPrincipalId,
+        operation: 'RouteOrgRequest',
+      });
+      await expectOpcErrorCode(
+        replanTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: taskNoResultA.result.taskId,
+          expectedVersion: 1,
+          expectedPlanVersion: 1,
+          proposerPrincipalId: companyA.founderPrincipalId,
+          changeSummary: 'Self-proposed replan should fail SoD',
+          reuseStepKeys: ['s1'],
+          idempotencyKey: 'b54-t12-replan-sod',
+        }),
+        'SEPARATION_OF_DUTIES_VIOLATION',
+      );
+      expect(
+        await countDeniedAudits(pool, companyA.companyId, {
+          principalId: companyA.founderPrincipalId,
+          operation: 'RouteOrgRequest',
+        }),
+      ).toBe(deniesBeforeReplanSod + 1);
+
+      const agentWithTransition = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'b54-t12-agent-trans',
+        kind: 'agent',
+        name: 'Agent With Transition Grant',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['task.transition'],
+      });
+      const deniesBeforeAgentPause = await countDeniedAudits(pool, companyA.companyId, {
+        principalId: agentWithTransition.result.principalId,
+        operation: 'TransitionTask',
+      });
+      await expectOpcErrorCode(
+        pauseTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: agentWithTransition.result.principalId,
+          taskId: taskNoResultA.result.taskId,
+          expectedVersion: 1,
+          reason: 'Agents cannot pause tasks',
+          idempotencyKey: 'b54-t12-agent-pause-deny',
+        }),
+        'FORBIDDEN',
+      );
+      expect(
+        await countDeniedAudits(pool, companyA.companyId, {
+          principalId: agentWithTransition.result.principalId,
+          operation: 'TransitionTask',
+        }),
+      ).toBe(deniesBeforeAgentPause + 1);
+
+      // 1b. PromoteMemory Policy epistemic type (memory-rag.ts) -> exact +1 DENY
+      const policyMem = await proposeMemory(bus, embedder, {
+        companyId: companyA.companyId,
+        actorPrincipalId: activeWorkerA.result.principalId,
+        idempotencyKey: 'b54-t12-policy-prop',
+        scopeRef: 'org:root',
+        factKey: 'policy.immutable',
+        purpose: 'governance',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Policy',
+        title: 'Immutable Policy',
+        contentText: 'Cannot be promoted directly',
+        sourceRef: 'doc:policy-1',
+      });
+      await verifyMemory(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: independentReviewerA.result.principalId,
+        idempotencyKey: 'b54-t12-policy-verif',
+        memoryId: policyMem.result.memory.memoryId,
+        verdict: 'PASS',
+      });
+      const deniesBeforePolicyProm = await countDeniedAudits(pool, companyA.companyId, {
+        principalId: companyA.founderPrincipalId,
+        operation: 'PublishCapability',
+      });
+      await expectOpcErrorCode(
+        promoteMemory(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-policy-prom',
+          memoryId: policyMem.result.memory.memoryId,
+        }),
+        'FORBIDDEN',
+      );
+      expect(
+        await countDeniedAudits(pool, companyA.companyId, {
+          principalId: companyA.founderPrincipalId,
+          operation: 'PublishCapability',
+        }),
+      ).toBe(deniesBeforePolicyProm + 1);
+
+      // 1c. ClaimStep claims_blocked (tasks.ts) -> STRICTLY 1 DENY row with exact targetType/targetId/metadata!
+      await transitionTask(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        taskId: taskNoResultA.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'b54-t12-task-a-ready',
+      });
+      const totalDeniesBeforeDrainClaim = await countDeniedAudits(pool, companyA.companyId);
+      await expectOpcErrorCode(
+        claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: drainedWorkerA.result.principalId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t12-drained-claim',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, companyA.companyId)).toBe(totalDeniesBeforeDrainClaim + 1);
+      const drainAuditRes = await pool.query<{
+        readonly target_type: string;
+        readonly target_id: string | null;
+        readonly metadata_json: Record<string, unknown>;
+      }>(
+        `SELECT target_type, target_id, metadata_json
+         FROM opc.audit_log
+         WHERE company_id = $1 AND principal_id = $2 AND operation = 'ClaimStep' AND decision = 'DENY'`,
+        [companyA.companyId, drainedWorkerA.result.principalId],
+      );
+      expect(drainAuditRes.rows).toHaveLength(1);
+      expect(drainAuditRes.rows[0]).toEqual({
+        target_type: 'step',
+        target_id: taskNoResultA.result.steps[0]!.stepId,
+        metadata_json: {
+          principalId: drainedWorkerA.result.principalId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          claimsBlocked: true,
+        },
+      });
+
+      // 1d. RearmCompany fenced source (governance.ts) -> exact +1 DENY (run on isolated companyB so companyA stays running)
+      const stoppedB = await stopCompany(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'b54-t12-stop-b',
+        reason: 'Fence drill',
+      });
+      await pool.query(
+        `UPDATE opc.company_guard SET fenced_source_permanently = true WHERE company_id = $1`,
+        [companyB.companyId],
+      );
+      const deniesBeforeRearm = await countDeniedAudits(pool, companyB.companyId, {
+        principalId: companyB.founderPrincipalId,
+        operation: 'RearmCompany',
+      });
+      await expectOpcErrorCode(
+        rearmCompany(bus, {
+          companyId: companyB.companyId,
+          actorPrincipalId: companyB.founderPrincipalId,
+          idempotencyKey: 'b54-t12-rearm-fenced',
+          expectedStopEpoch: stoppedB.result.stopEpoch,
+          approvalRef: 'approval://rearm-fenced',
+        }),
+        'FORBIDDEN',
+      );
+      expect(
+        await countDeniedAudits(pool, companyB.companyId, {
+          principalId: companyB.founderPrincipalId,
+          operation: 'RearmCompany',
+        }),
+      ).toBe(deniesBeforeRearm + 1);
+
+      const app = createOpcServer({ pool, bus, embeddingProvider: embedder });
+      await app.ready();
+      try {
+        // 2. CreateTask T0 Pre-Auth: unauthorized viewer AND CREATED agent get 403+DENY BEFORE T0 tool validation (NOT 400!)
+        for (const [label, actor] of [
+          ['viewer-no-grant', viewerOnlyHuman.result],
+          ['created-agent', createdAgentWithVerifyAndCreate.result],
+        ] as const) {
+          const deniesBefore = await countDeniedAudits(pool, companyA.companyId, {
+            principalId: actor.principalId,
+            operation: 'CreateTask',
+          });
+          const res = await app.inject({
+            method: 'POST',
+            url: '/api/tasks',
+            headers: { authorization: `Bearer ${actor.apiToken!}` },
+            payload: {
+              title: `Pre-auth T0 probe ${label}`,
+              steps: [
+                {
+                  stepKey: 's-t0',
+                  title: 'Unavailable T0 tool',
+                  executionTier: 'T0',
+                  capabilityRef: 'nonexistent.secret.t0.tool',
+                },
+              ],
+              idempotencyKey: `b54-t12-t0-preauth-${label}`,
+            },
+          });
+          expect(res.statusCode, `CreateTask T0 pre-auth ${label}`).toBe(403);
+          expect(res.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+          expect(
+            await countDeniedAudits(pool, companyA.companyId, {
+              principalId: actor.principalId,
+              operation: 'CreateTask',
+            }),
+          ).toBe(deniesBefore + 1);
+        }
+
+        // 3. VerifyStep pre-auth ordering (CREATED agent WITH step.verify on step with NO step_result -> 403+DENY, NOT 409!)
+        const deniesBeforeCreatedVer = await countDeniedAudits(pool, companyA.companyId, {
+          principalId: createdAgentWithVerifyAndCreate.result.principalId,
+          operation: 'VerifyStep',
+        });
+        const createdVerRes = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${taskNoResultA.result.steps[0]!.stepId}/verify`,
+          headers: { authorization: `Bearer ${createdAgentWithVerifyAndCreate.result.apiToken!}` },
+          payload: {
+            verdict: 'PASS',
+            evidenceRef: 'ev://revoked-agent',
+            idempotencyKey: 'b54-t12-created-verify',
+          },
+        });
+        expect(createdVerRes.statusCode).toBe(403);
+        expect(createdVerRes.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, {
+            principalId: createdAgentWithVerifyAndCreate.result.principalId,
+            operation: 'VerifyStep',
+          }),
+        ).toBe(deniesBeforeCreatedVer + 1);
+
+        // 4. Foreign == Absent byte-identical 404 parity & zero 403-vs-404 oracle on:
+        //    VerifyStep, ReconcileAction, ProposeMemory, RecordCapabilityEvaluation, and Events!
+        const absentUuid = randomUUID();
+
+        // 4a. VerifyStep
+        const verForeign = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${taskB.result.steps[0]!.stepId}/verify`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: { verdict: 'PASS', evidenceRef: 'ev://f', idempotencyKey: 'b54-t12-ver-f' },
+        });
+        const verAbsent = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${absentUuid}/verify`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: { verdict: 'PASS', evidenceRef: 'ev://a', idempotencyKey: 'b54-t12-ver-a' },
+        });
+        expect(verForeign.statusCode).toBe(404);
+        expect(verAbsent.statusCode).toBe(404);
+        expect(verForeign.json()).toEqual({
+          error: { code: 'NOT_FOUND_OR_FORBIDDEN', message: 'Step not found or access denied' },
+        });
+        expect(verForeign.json()).toEqual(verAbsent.json());
+
+        const verUnauthForeign = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${taskB.result.steps[0]!.stepId}/verify`,
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: { verdict: 'PASS', evidenceRef: 'ev://uf', idempotencyKey: 'b54-t12-ver-uf' },
+        });
+        const verUnauthAbsent = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${absentUuid}/verify`,
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: { verdict: 'PASS', evidenceRef: 'ev://ua', idempotencyKey: 'b54-t12-ver-ua' },
+        });
+        expect(verUnauthForeign.statusCode).toBe(403);
+        expect(verUnauthAbsent.statusCode).toBe(403);
+        expect(verUnauthForeign.json()).toEqual(verUnauthAbsent.json());
+
+        // 4b. ReconcileAction
+        const recForeign = await app.inject({
+          method: 'POST',
+          url: `/api/actions/attempts/${commitB.result.dispatchAttemptId}/reconcile`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: {
+            resolvedAttemptStatus: 'NO_EFFECT',
+            evidenceRef: 'ev://rf',
+            idempotencyKey: 'b54-t12-rec-f',
+          },
+        });
+        const recAbsent = await app.inject({
+          method: 'POST',
+          url: `/api/actions/attempts/${absentUuid}/reconcile`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: {
+            resolvedAttemptStatus: 'NO_EFFECT',
+            evidenceRef: 'ev://ra',
+            idempotencyKey: 'b54-t12-rec-a',
+          },
+        });
+        expect(recForeign.statusCode).toBe(404);
+        expect(recAbsent.statusCode).toBe(404);
+        expect(recForeign.json()).toEqual({
+          error: {
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+            message: 'Dispatch attempt not found or access denied',
+          },
+        });
+        expect(recForeign.json()).toEqual(recAbsent.json());
+
+        const recUnauthForeign = await app.inject({
+          method: 'POST',
+          url: `/api/actions/attempts/${commitB.result.dispatchAttemptId}/reconcile`,
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: {
+            resolvedAttemptStatus: 'NO_EFFECT',
+            evidenceRef: 'ev://ruf',
+            idempotencyKey: 'b54-t12-rec-uf',
+          },
+        });
+        const recUnauthAbsent = await app.inject({
+          method: 'POST',
+          url: `/api/actions/attempts/${absentUuid}/reconcile`,
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: {
+            resolvedAttemptStatus: 'NO_EFFECT',
+            evidenceRef: 'ev://rua',
+            idempotencyKey: 'b54-t12-rec-ua',
+          },
+        });
+        expect(recUnauthForeign.statusCode).toBe(403);
+        expect(recUnauthAbsent.statusCode).toBe(403);
+        expect(recUnauthForeign.json()).toEqual(recUnauthAbsent.json());
+
+        // 4c. ProposeMemory foreign vs absent orgId
+        const memForeign = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            orgId: companyB.rootOrgId,
+            scopeRef: 'org:foreign',
+            factKey: 'parity.check',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Foreign Org Probe',
+            contentText: 'Should return opaque 404',
+            sourceRef: 'doc:parity',
+            idempotencyKey: 'b54-t12-mem-f',
+          },
+        });
+        const memAbsent = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            orgId: absentUuid,
+            scopeRef: 'org:absent',
+            factKey: 'parity.check',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Absent Org Probe',
+            contentText: 'Should return opaque 404',
+            sourceRef: 'doc:parity',
+            idempotencyKey: 'b54-t12-mem-a',
+          },
+        });
+        expect(memForeign.statusCode).toBe(404);
+        expect(memAbsent.statusCode).toBe(404);
+        expect(memForeign.json()).toEqual({
+          error: {
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+            message: 'Organization not found or access denied',
+          },
+        });
+        expect(memForeign.json()).toEqual(memAbsent.json());
+
+        const memUnauthForeign = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: {
+            orgId: companyB.rootOrgId,
+            scopeRef: 'org:foreign',
+            factKey: 'parity.unauth',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Unauth Foreign Org Probe',
+            contentText: 'Must be 403 not 404',
+            sourceRef: 'doc:parity-unauth',
+            idempotencyKey: 'b54-t12-mem-uf',
+          },
+        });
+        expect(memUnauthForeign.statusCode).toBe(403);
+        expect(memUnauthForeign.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+
+        // 4d. RecordCapabilityEvaluation foreign vs absent capabilityVersionId
+        const capEvalForeign = await app.inject({
+          method: 'POST',
+          url: `/api/capabilities/versions/${capB.result.version.versionId}/evaluate`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: {
+            datasetRef: 'ds://parity',
+            datasetHash: sha256Hex('ds'),
+            rubricHash: sha256Hex('rubric'),
+            verdict: 'PASS',
+            evidenceRef: 'ev://cap-f',
+            idempotencyKey: 'b54-t12-cap-f',
+          },
+        });
+        const capEvalAbsent = await app.inject({
+          method: 'POST',
+          url: `/api/capabilities/versions/${absentUuid}/evaluate`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: {
+            datasetRef: 'ds://parity',
+            datasetHash: sha256Hex('ds'),
+            rubricHash: sha256Hex('rubric'),
+            verdict: 'PASS',
+            evidenceRef: 'ev://cap-a',
+            idempotencyKey: 'b54-t12-cap-a',
+          },
+        });
+        expect(capEvalForeign.statusCode).toBe(404);
+        expect(capEvalAbsent.statusCode).toBe(404);
+        expect(capEvalForeign.json()).toEqual({
+          error: {
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+            message: 'Capability version not found or access denied',
+          },
+        });
+        expect(capEvalForeign.json()).toEqual(capEvalAbsent.json());
+
+        const capEvalUnauthForeign = await app.inject({
+          method: 'POST',
+          url: `/api/capabilities/versions/${capB.result.version.versionId}/evaluate`,
+          headers: { authorization: `Bearer ${viewerOnlyHuman.result.apiToken!}` },
+          payload: {
+            datasetRef: 'ds://parity',
+            datasetHash: sha256Hex('ds'),
+            rubricHash: sha256Hex('rubric'),
+            verdict: 'PASS',
+            evidenceRef: 'ev://cap-uf',
+            idempotencyKey: 'b54-t12-cap-uf',
+          },
+        });
+        expect(capEvalUnauthForeign.statusCode).toBe(403);
+        expect(capEvalUnauthForeign.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+
+        // 4e. ReadEvents / AckEvents foreign vs absent subscriptionId parity + unauthorized 403
+        const evForeignErr = await expectOpcErrorCode(
+          readEvents(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            subscriptionId: subB.result.subscriptionId,
+            generation: 1,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        const evAbsentErr = await expectOpcErrorCode(
+          readEvents(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            subscriptionId: absentUuid,
+            generation: 1,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expect(evForeignErr.message).toBe('Event subscription not found or access denied');
+        expect({
+          code: evForeignErr.code,
+          message: evForeignErr.message,
+          details: evForeignErr.details,
+        }).toEqual({
+          code: evAbsentErr.code,
+          message: evAbsentErr.message,
+          details: evAbsentErr.details,
+        });
+
+        const ackForeignErr = await expectOpcErrorCode(
+          ackEvents(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            subscriptionId: subB.result.subscriptionId,
+            generation: 1,
+            ackedSeq: 0n,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        const ackAbsentErr = await expectOpcErrorCode(
+          ackEvents(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            subscriptionId: absentUuid,
+            generation: 1,
+            ackedSeq: 0n,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expect(ackForeignErr.message).toBe('Event subscription not found or access denied');
+        expect({
+          code: ackForeignErr.code,
+          message: ackForeignErr.message,
+          details: ackForeignErr.details,
+        }).toEqual({
+          code: ackAbsentErr.code,
+          message: ackAbsentErr.message,
+          details: ackAbsentErr.details,
+        });
+
+        await expectOpcErrorCode(
+          ackEvents(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: noGrantHuman.result.principalId,
+            subscriptionId: subB.result.subscriptionId,
+            generation: 1,
+            ackedSeq: 0n,
+          }),
+          'FORBIDDEN',
+        );
+
+        // 4f. F-002 Regression: POST /api/memory/propose explicit memoryId foreign==absent 404 parity + server-minted 201,
+        //     and POST /api/memory/lineage prefixed asset ref foreign==absent 404 parity + symbolic positive control!
+        const memIdForeign = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            memoryId: memB.result.memory.memoryId,
+            scopeRef: 'org:alpha',
+            factKey: 'f002.memid.check',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Foreign MemoryId Probe',
+            contentText: 'Must return opaque 404 matching absent UUID',
+            sourceRef: 'doc:f002-memid',
+            idempotencyKey: 'b54-t12-f002-memid-f',
+          },
+        });
+        const memIdAbsent = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            memoryId: absentUuid,
+            scopeRef: 'org:alpha',
+            factKey: 'f002.memid.check',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Absent MemoryId Probe',
+            contentText: 'Must return opaque 404 matching foreign UUID',
+            sourceRef: 'doc:f002-memid',
+            idempotencyKey: 'b54-t12-f002-memid-a',
+          },
+        });
+        expect(memIdForeign.statusCode).toBe(404);
+        expect(memIdAbsent.statusCode).toBe(404);
+        expect(memIdForeign.body).toBe(memIdAbsent.body);
+        expect(memIdForeign.json()).toEqual({
+          error: {
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+            message: 'Memory not found or access denied',
+          },
+        });
+
+        const memOmittedIdRes = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            scopeRef: 'org:alpha',
+            factKey: 'f002.memid.server-minted',
+            purpose: 'ops',
+            rightsRef: 'rights:internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Server Minted Memory',
+            contentText: 'Omitting memoryId succeeds 201 with server-minted UUID',
+            sourceRef: 'doc:f002-minted',
+            idempotencyKey: 'b54-t12-f002-memid-ok',
+          },
+        });
+        expect(memOmittedIdRes.statusCode).toBe(201);
+        const memOmittedBody = memOmittedIdRes.json() as {
+          readonly memory: { readonly memoryId: string };
+        };
+        expect(memOmittedBody.memory.memoryId).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        );
+
+        const lineagePairs: ReadonlyArray<{
+          readonly label: string;
+          readonly foreignPayload: Record<string, unknown>;
+          readonly absentPayload: Record<string, unknown>;
+        }> = [
+          {
+            label: 'memory:<uuid>',
+            foreignPayload: {
+              sourceRef: `memory:${memB.result.memory.memoryId}`,
+              targetRef: 'capability:downstream',
+              relation: 'USES',
+              idempotencyKey: 'b54-t12-f002-lin-mem-f',
+            },
+            absentPayload: {
+              sourceRef: `memory:${absentUuid}`,
+              targetRef: 'capability:downstream',
+              relation: 'USES',
+              idempotencyKey: 'b54-t12-f002-lin-mem-a',
+            },
+          },
+          {
+            label: 'capability:<uuid>',
+            foreignPayload: {
+              sourceRef: `capability:${capB.result.capability.capabilityId}`,
+              targetRef: 'capability:downstream',
+              relation: 'USES',
+              idempotencyKey: 'b54-t12-f002-lin-cap-f',
+            },
+            absentPayload: {
+              sourceRef: `capability:${absentUuid}`,
+              targetRef: 'capability:downstream',
+              relation: 'USES',
+              idempotencyKey: 'b54-t12-f002-lin-cap-a',
+            },
+          },
+          {
+            label: 'capability_version:<uuid>',
+            foreignPayload: {
+              sourceRef: 'capability:upstream',
+              targetRef: `capability_version:${capB.result.version.versionId}`,
+              relation: 'DERIVED_FROM',
+              idempotencyKey: 'b54-t12-f002-lin-capver-f',
+            },
+            absentPayload: {
+              sourceRef: 'capability:upstream',
+              targetRef: `capability_version:${absentUuid}`,
+              relation: 'DERIVED_FROM',
+              idempotencyKey: 'b54-t12-f002-lin-capver-a',
+            },
+          },
+        ];
+        for (const pair of lineagePairs) {
+          const linForeign = await app.inject({
+            method: 'POST',
+            url: '/api/memory/lineage',
+            headers: { authorization: `Bearer ${companyA.founderToken!}` },
+            payload: pair.foreignPayload,
+          });
+          const linAbsent = await app.inject({
+            method: 'POST',
+            url: '/api/memory/lineage',
+            headers: { authorization: `Bearer ${companyA.founderToken!}` },
+            payload: pair.absentPayload,
+          });
+          expect(linForeign.statusCode, `POST /api/memory/lineage ${pair.label} foreign`).toBe(404);
+          expect(linAbsent.statusCode, `POST /api/memory/lineage ${pair.label} absent`).toBe(404);
+          expect(linForeign.body, `POST /api/memory/lineage ${pair.label} byte parity`).toBe(
+            linAbsent.body,
+          );
+          expect(linForeign.json()).toEqual({
+            error: {
+              code: 'NOT_FOUND_OR_FORBIDDEN',
+              message: 'Referenced asset not found or access denied',
+            },
+          });
+        }
+
+        // Positive control: symbolic non-UUID lineage ref still succeeds 201
+        const linSymbolicRes = await app.inject({
+          method: 'POST',
+          url: '/api/memory/lineage',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            sourceRef: 'capability:upstream',
+            targetRef: 'capability:downstream',
+            relation: 'USES',
+            idempotencyKey: 'b54-t12-f002-lin-symbolic-ok',
+          },
+        });
+        expect(linSymbolicRes.statusCode).toBe(201);
+
+        // 4g. F-003 Regression: all 3 HR creation HTTP routes reject client-supplied foreign AND absent creation IDs identically with 400 VALIDATION_ERROR!
+        const bpCreateBase = {
+          blueprintKey: 'alpha.f003.forged-id',
+          homeOrgId: companyA.rootOrgId,
+          roleRef: 'role://alpha/forged',
+          missionRef: 'mission://alpha/forged',
+          gapRationale: 'Creation ID injection probe',
+          costComparison: '100',
+          requestedGrants: ['view.query'],
+          allowedOperations: ['QueryAuthorizedView'],
+          touchedDomains: ['engineering'],
+        };
+        const hrCreationIdPairs: ReadonlyArray<{
+          readonly label: string;
+          readonly url: string;
+          readonly token: string;
+          readonly foreignPayload: Record<string, unknown>;
+          readonly absentPayload: Record<string, unknown>;
+        }> = [
+          {
+            label: 'POST /api/hr/blueprints blueprintId',
+            url: '/api/hr/blueprints',
+            token: companyA.founderToken!,
+            foreignPayload: {
+              ...bpCreateBase,
+              blueprintId: bpB.result.blueprintId,
+              idempotencyKey: 'b54-t12-f003-bp-f',
+            },
+            absentPayload: {
+              ...bpCreateBase,
+              blueprintId: absentUuid,
+              idempotencyKey: 'b54-t12-f003-bp-a',
+            },
+          },
+          {
+            label: 'POST /api/hr/blueprints/:id/compile manifestId',
+            url: `/api/hr/blueprints/${bpForCompileA.result.blueprintId}/compile`,
+            token: hrReviewerA.result.apiToken!,
+            foreignPayload: {
+              manifestId: manifestB.result.manifestId,
+              idempotencyKey: 'b54-t12-f003-comp-f',
+            },
+            absentPayload: {
+              manifestId: absentUuid,
+              idempotencyKey: 'b54-t12-f003-comp-a',
+            },
+          },
+          {
+            label: 'POST /api/hr/manifests/:id/trial agentPrincipalId',
+            url: `/api/hr/manifests/${manifestForTrialA.result.manifestId}/trial`,
+            token: hrEvaluatorA.result.apiToken!,
+            foreignPayload: {
+              agentName: 'Forged Trial Agent',
+              agentPrincipalId: workerB.result.principalId,
+              idempotencyKey: 'b54-t12-f003-trial-f',
+            },
+            absentPayload: {
+              agentName: 'Forged Trial Agent',
+              agentPrincipalId: absentUuid,
+              idempotencyKey: 'b54-t12-f003-trial-a',
+            },
+          },
+        ];
+        for (const pair of hrCreationIdPairs) {
+          const foreignRes = await app.inject({
+            method: 'POST',
+            url: pair.url,
+            headers: { authorization: `Bearer ${pair.token}` },
+            payload: pair.foreignPayload,
+          });
+          const absentRes = await app.inject({
+            method: 'POST',
+            url: pair.url,
+            headers: { authorization: `Bearer ${pair.token}` },
+            payload: pair.absentPayload,
+          });
+          expect(foreignRes.statusCode, `${pair.label} foreign`).toBe(400);
+          expect(absentRes.statusCode, `${pair.label} absent`).toBe(400);
+          expect(foreignRes.json(), `${pair.label} code`).toMatchObject({
+            error: { code: 'VALIDATION_ERROR' },
+          });
+          expect(foreignRes.body, `${pair.label} byte parity`).toBe(absentRes.body);
+          expect(foreignRes.json()).toEqual(absentRes.json());
+        }
+
+        // 5. .strict() HTTP schemas reject unknown fields on live core routes
+        //    (Note: TRANSITION_TASK_BODY_SCHEMA intentionally strips unknown fields to preserve
+        //    m1-server-and-cli forged-body-claim -> opaque 404 contract; verified below.)
+        const strictProbes: ReadonlyArray<{
+          readonly method: 'GET' | 'POST' | 'PUT';
+          readonly url: string;
+          readonly payload?: Record<string, unknown>;
+        }> = [
+          {
+            method: 'POST',
+            url: '/api/tasks',
+            payload: {
+              title: 'Strict Step Test',
+              steps: [{ stepKey: 's1', extraStepKey: 'nope' }],
+              idempotencyKey: 'b54-t12-strict-step',
+            },
+          },
+          {
+            method: 'POST',
+            url: `/api/steps/${taskNoResultA.result.steps[0]!.stepId}/verify`,
+            payload: {
+              verdict: 'PASS',
+              evidenceRef: 'ev://strict',
+              extraVerifyKey: 'nope',
+              idempotencyKey: 'b54-t12-strict-verify',
+            },
+          },
+          {
+            method: 'GET',
+            url: '/api/approvals?forgedQueryParam=1',
+          },
+          {
+            method: 'POST',
+            url: `/api/approvals/${absentUuid}/approve`,
+            payload: {
+              expectedParamsHash: sha256Hex('x'),
+              extraApproveKey: 'nope',
+              idempotencyKey: 'b54-t12-strict-approve',
+            },
+          },
+          {
+            method: 'PUT',
+            url: '/api/quota',
+            payload: {
+              expectedVersion: 1,
+              maxAgents: 10,
+              maxRequests: 10,
+              maxQueued: 20,
+              maxWaitMs: 5_000,
+              extraQuotaKey: 'nope',
+              idempotencyKey: 'b54-t12-strict-quota',
+            },
+          },
+          {
+            method: 'POST',
+            url: '/api/company/stop',
+            payload: {
+              reason: 'Strict test',
+              extraStopKey: 'nope',
+              idempotencyKey: 'b54-t12-strict-stop',
+            },
+          },
+          {
+            method: 'GET',
+            url: '/api/events/stream?once=1&forgedStreamParam=1',
+          },
+        ];
+        for (const probe of strictProbes) {
+          const res = await app.inject({
+            method: probe.method,
+            url: probe.url,
+            headers: { authorization: `Bearer ${companyA.founderToken!}` },
+            ...(probe.payload !== undefined ? { payload: probe.payload } : {}),
+          });
+          expect(res.statusCode, `.strict() ${probe.method} ${probe.url}`).toBe(400);
+          expect(res.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        }
+
+        // 6. ReadEvents SSE Outbox Redaction on BOTH new AND historical action.prepared rows!
+        const claimA = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t12-claim-a-sse',
+        });
+        const newPrep = await prepareAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          idempotencyKey: 'b54-t12-prep-secret',
+          taskId: taskNoResultA.result.taskId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          runId: claimA.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey:
+            'https://ops:SuperSecretPass99@hooks.example.test/v1/notify?api_key=sk-secret-key-99999&token=tok_leak_777#frag',
+          params: { url: 'https://hooks.example.test/v1/notify', ok: true },
+          requiresApproval: true,
+        });
+
+        // Verify persisted outbox_event row for new action.prepared already redacted businessKey while keeping envelope intact
+        const outboxNewRes = await pool.query<{ readonly payload_json: Record<string, unknown> }>(
+          `SELECT payload_json
+           FROM opc.outbox_event
+           WHERE company_id = $1 AND event_type = 'action.prepared' AND aggregate_id = $2`,
+          [companyA.companyId, newPrep.result.actionIntentId],
+        );
+        expect(outboxNewRes.rows).toHaveLength(1);
+        expect(outboxNewRes.rows[0]!.payload_json).toMatchObject({
+          actionIntentId: newPrep.result.actionIntentId,
+          businessKey: 'https://hooks.example.test',
+          paramsHash: newPrep.result.paramsHash,
+          requiresApproval: true,
+        });
+
+        // F-004 / F-001 Regression: TWO distinct standalone 32+ hex secrets AND prefixed 32+ hex secrets inside
+        // URL pathname/hostname components in BOTH newly prepared action.prepared outbox rows AND historical/polled
+        // opc.outbox_event rows, while preserving exact 64-hex paramsHash!
+        const newHexSecret1 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4';
+        const newHexSecret2 = 'f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3';
+        const newUrlPathPrefixedHex = 'a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5';
+        const newUrlHostPrefixedHex = 'b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6';
+        const histHexSecret1 = '11223344556677889900aabbccddeeff11223344';
+        const histHexSecret2 = 'ffeeddccbbaa00998877665544332211ffeeddcc';
+        const histUrlPathPrefixedHex = 'c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7';
+        const histUrlHostPrefixedHex = 'd5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708';
+        const pollHexSecret1 = 'deadbeefcafebabe0123456789abcdefdeadbeef';
+        const pollHexSecret2 = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c';
+        const pollUrlPathPrefixedHex = 'e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819';
+        const pollUrlHostPrefixedHex = 'f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a';
+
+        const newHexPrep = await prepareAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          idempotencyKey: 'b54-t12-prep-dual-hex-secret',
+          taskId: taskNoResultA.result.taskId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          runId: claimA.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey: `webhook:dispatch:${newHexSecret1}:backup:${newHexSecret2}`,
+          params: { url: 'https://hooks.example.test/v1/hex-check', dualHex: true },
+          requiresApproval: true,
+        });
+        expect(newHexPrep.result.paramsHash).toMatch(/^[0-9a-f]{64}$/);
+        const outboxHexRes = await pool.query<{ readonly payload_json: Record<string, unknown> }>(
+          `SELECT payload_json
+           FROM opc.outbox_event
+           WHERE company_id = $1 AND event_type = 'action.prepared' AND aggregate_id = $2`,
+          [companyA.companyId, newHexPrep.result.actionIntentId],
+        );
+        expect(outboxHexRes.rows).toHaveLength(1);
+        expect(outboxHexRes.rows[0]!.payload_json).toMatchObject({
+          actionIntentId: newHexPrep.result.actionIntentId,
+          businessKey: 'webhook:dispatch:[REDACTED]:backup:[REDACTED]',
+          paramsHash: newHexPrep.result.paramsHash,
+          requiresApproval: true,
+        });
+        const persistedHexPayloadStr = JSON.stringify(outboxHexRes.rows[0]!.payload_json);
+        expect(persistedHexPayloadStr).not.toContain(newHexSecret1);
+        expect(persistedHexPayloadStr).not.toContain(newHexSecret2);
+
+        const newUrlPathPrep = await prepareAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          idempotencyKey: 'b54-t12-prep-url-path-prefixed-hex',
+          taskId: taskNoResultA.result.taskId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          runId: claimA.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey: `https://hooks.example.test/tok_${newUrlPathPrefixedHex}`,
+          params: { url: 'https://hooks.example.test/v1/url-path-hex', prefixedHex: 'path' },
+          requiresApproval: true,
+        });
+        expect(newUrlPathPrep.result.paramsHash).toMatch(/^[0-9a-f]{64}$/);
+        const outboxUrlPathRes = await pool.query<{ readonly payload_json: Record<string, unknown> }>(
+          `SELECT payload_json
+           FROM opc.outbox_event
+           WHERE company_id = $1 AND event_type = 'action.prepared' AND aggregate_id = $2`,
+          [companyA.companyId, newUrlPathPrep.result.actionIntentId],
+        );
+        expect(outboxUrlPathRes.rows).toHaveLength(1);
+        expect(outboxUrlPathRes.rows[0]!.payload_json).toMatchObject({
+          actionIntentId: newUrlPathPrep.result.actionIntentId,
+          businessKey: 'https://hooks.example.test',
+          paramsHash: newUrlPathPrep.result.paramsHash,
+          requiresApproval: true,
+        });
+        const persistedUrlPathPayloadStr = JSON.stringify(outboxUrlPathRes.rows[0]!.payload_json);
+        expect(persistedUrlPathPayloadStr).not.toContain(newUrlPathPrefixedHex);
+        expect(persistedUrlPathPayloadStr).not.toContain(`tok_${newUrlPathPrefixedHex}`);
+
+        const newUrlHostPrep = await prepareAction(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          idempotencyKey: 'b54-t12-prep-url-host-prefixed-hex',
+          taskId: taskNoResultA.result.taskId,
+          stepId: taskNoResultA.result.steps[0]!.stepId,
+          runId: claimA.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey: `https://tok_${newUrlHostPrefixedHex}.hooks.example.test/cb`,
+          params: { url: 'https://hooks.example.test/v1/url-host-hex', prefixedHex: 'host' },
+          requiresApproval: true,
+        });
+        expect(newUrlHostPrep.result.paramsHash).toMatch(/^[0-9a-f]{64}$/);
+        const outboxUrlHostRes = await pool.query<{ readonly payload_json: Record<string, unknown> }>(
+          `SELECT payload_json
+           FROM opc.outbox_event
+           WHERE company_id = $1 AND event_type = 'action.prepared' AND aggregate_id = $2`,
+          [companyA.companyId, newUrlHostPrep.result.actionIntentId],
+        );
+        expect(outboxUrlHostRes.rows).toHaveLength(1);
+        expect(outboxUrlHostRes.rows[0]!.payload_json).toMatchObject({
+          actionIntentId: newUrlHostPrep.result.actionIntentId,
+          businessKey: '[redacted-url]',
+          paramsHash: newUrlHostPrep.result.paramsHash,
+          requiresApproval: true,
+        });
+        const persistedUrlHostPayloadStr = JSON.stringify(outboxUrlHostRes.rows[0]!.payload_json);
+        expect(persistedUrlHostPayloadStr).not.toContain(newUrlHostPrefixedHex);
+        expect(persistedUrlHostPayloadStr).not.toContain(`tok_${newUrlHostPrefixedHex}`);
+
+        // Insert a historical unredacted action.prepared outbox row directly in PostgreSQL
+        const seqUpdate = await pool.query<{ readonly event_seq: string }>(
+          `UPDATE opc.company_guard
+           SET event_seq = event_seq + 1
+           WHERE company_id = $1
+           RETURNING event_seq::text AS event_seq`,
+          [companyA.companyId],
+        );
+        const histSeq = seqUpdate.rows[0]!.event_seq;
+        await pool.query(
+          `INSERT INTO opc.outbox_event (
+             company_id, id, stream_sequence, event_type, aggregate_type, aggregate_id, payload_json
+           ) VALUES ($1, $2, $3, 'action.prepared', 'action_intent', $4, $5::jsonb)`,
+          [
+            companyA.companyId,
+            randomUUID(),
+            histSeq,
+            randomUUID(),
+            JSON.stringify({
+              actionIntentId: randomUUID(),
+              businessKey:
+                'https://legacy:OldSecret88@legacy.example.test/hook?access_token=legacy_tok_888',
+              note: 'Authorization Bearer eyJhbGciOi.legacy.jwt',
+              apiKey: 'raw-legacy-api-key-12345',
+              paramsHash: newPrep.result.paramsHash,
+            }),
+          ],
+        );
+
+        // Insert a second historical unredacted action.prepared outbox row containing TWO distinct standalone 32+ hex secrets
+        const seqHistHexUpdate = await pool.query<{ readonly event_seq: string }>(
+          `UPDATE opc.company_guard
+           SET event_seq = event_seq + 1
+           WHERE company_id = $1
+           RETURNING event_seq::text AS event_seq`,
+          [companyA.companyId],
+        );
+        const histHexSeq = seqHistHexUpdate.rows[0]!.event_seq;
+        await pool.query(
+          `INSERT INTO opc.outbox_event (
+             company_id, id, stream_sequence, event_type, aggregate_type, aggregate_id, payload_json
+           ) VALUES ($1, $2, $3, 'action.prepared', 'action_intent', $4, $5::jsonb)`,
+          [
+            companyA.companyId,
+            randomUUID(),
+            histHexSeq,
+            randomUUID(),
+            JSON.stringify({
+              actionIntentId: randomUUID(),
+              businessKey: `legacy:dispatch:${histHexSecret1}:backup:${histHexSecret2}`,
+              destination: `dest:legacy:${histHexSecret1}:secondary:${histHexSecret2}`,
+              paramsHash: newHexPrep.result.paramsHash,
+            }),
+          ],
+        );
+
+        // Insert a third historical unredacted action.prepared outbox row with prefixed 32+ hex secrets in URL pathname & hostname
+        const seqHistUrlHexUpdate = await pool.query<{ readonly event_seq: string }>(
+          `UPDATE opc.company_guard
+           SET event_seq = event_seq + 1
+           WHERE company_id = $1
+           RETURNING event_seq::text AS event_seq`,
+          [companyA.companyId],
+        );
+        const histUrlHexSeq = seqHistUrlHexUpdate.rows[0]!.event_seq;
+        await pool.query(
+          `INSERT INTO opc.outbox_event (
+             company_id, id, stream_sequence, event_type, aggregate_type, aggregate_id, payload_json
+           ) VALUES ($1, $2, $3, 'action.prepared', 'action_intent', $4, $5::jsonb)`,
+          [
+            companyA.companyId,
+            randomUUID(),
+            histUrlHexSeq,
+            randomUUID(),
+            JSON.stringify({
+              actionIntentId: randomUUID(),
+              businessKey: `https://hist.example.test/tok_${histUrlPathPrefixedHex}`,
+              callbackUrl: `https://tok_${histUrlHostPrefixedHex}.hist.example.test/cb`,
+              note: `mirror https://hist.example.test/tok_${histUrlPathPrefixedHex} and https://tok_${histUrlHostPrefixedHex}.hist.example.test/cb`,
+              paramsHash: newUrlPathPrep.result.paramsHash,
+            }),
+          ],
+        );
+
+        const sseRes = await app.inject({
+          method: 'GET',
+          url: '/api/events/stream?once=1&afterSeq=0',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+        });
+        expect(sseRes.statusCode).toBe(200);
+        expect(sseRes.body).toContain('https://hooks.example.test');
+        expect(sseRes.body).toContain('https://legacy.example.test');
+        expect(sseRes.body).toContain('https://hist.example.test');
+        expect(sseRes.body).toContain('"callbackUrl":"[redacted-url]"');
+        expect(sseRes.body).toContain('"note":"mirror https://hist.example.test and [redacted-url]"');
+        expect(sseRes.body).toContain('webhook:dispatch:[REDACTED]:backup:[REDACTED]');
+        expect(sseRes.body).toContain('legacy:dispatch:[REDACTED]:backup:[REDACTED]');
+        expect(sseRes.body).toContain('dest:legacy:[REDACTED]:secondary:[REDACTED]');
+        expect(sseRes.body).toContain(newPrep.result.paramsHash);
+        expect(sseRes.body).toContain(newHexPrep.result.paramsHash);
+        expect(sseRes.body).toContain(newUrlPathPrep.result.paramsHash);
+        expect(sseRes.body).toContain(newUrlHostPrep.result.paramsHash);
+        for (const leaked of [
+          'SuperSecretPass99',
+          'sk-secret-key-99999',
+          'tok_leak_777',
+          'OldSecret88',
+          'legacy_tok_888',
+          'eyJhbGciOi.legacy.jwt',
+          'raw-legacy-api-key-12345',
+          newHexSecret1,
+          newHexSecret2,
+          newUrlPathPrefixedHex,
+          `tok_${newUrlPathPrefixedHex}`,
+          newUrlHostPrefixedHex,
+          `tok_${newUrlHostPrefixedHex}`,
+          histHexSecret1,
+          histHexSecret2,
+          histUrlPathPrefixedHex,
+          `tok_${histUrlPathPrefixedHex}`,
+          histUrlHostPrefixedHex,
+          `tok_${histUrlHostPrefixedHex}`,
+        ]) {
+          expect(sseRes.body, `SSE initial replay must not leak ${leaked}`).not.toContain(leaked);
+        }
+
+        // Also prove POLLED live SSE delivery (not just ?once=1 initial replay) redacts historical/raw outbox rows
+        // including dual standalone 32+ hex secrets and prefixed 32+ hex secrets inside URL components!
+        const liveSseApp = createOpcServer({ pool, bus });
+        const liveBaseUrl = await liveSseApp.listen({ host: '127.0.0.1', port: 0 });
+        const pollAbort = new AbortController();
+        let pollReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        try {
+          const pollResp = await fetch(
+            `${liveBaseUrl}/api/events/stream?pollIntervalMs=100&afterSeq=${histUrlHexSeq}`,
+            {
+              headers: { authorization: `Bearer ${companyA.founderToken!}` },
+              signal: pollAbort.signal,
+            },
+          );
+          expect(pollResp.status).toBe(200);
+          expect(pollResp.body).not.toBeNull();
+          pollReader = pollResp.body!.getReader();
+          const pollDecoder = new TextDecoder();
+          let pollBuffer = '';
+
+          // Insert a raw unredacted action.prepared event AFTER the stream opened so it arrives via polled delivery
+          const seqPollUpdate = await pool.query<{ readonly event_seq: string }>(
+            `UPDATE opc.company_guard
+             SET event_seq = event_seq + 1
+             WHERE company_id = $1
+             RETURNING event_seq::text AS event_seq`,
+            [companyA.companyId],
+          );
+          const pollSeq = seqPollUpdate.rows[0]!.event_seq;
+          await pool.query(
+            `INSERT INTO opc.outbox_event (
+               company_id, id, stream_sequence, event_type, aggregate_type, aggregate_id, payload_json
+             ) VALUES ($1, $2, $3, 'action.prepared', 'action_intent', $4, $5::jsonb)`,
+            [
+              companyA.companyId,
+              randomUUID(),
+              pollSeq,
+              randomUUID(),
+              JSON.stringify({
+                actionIntentId: randomUUID(),
+                businessKey:
+                  'https://polled:PolledPass77@polled.example.test/hook?token=polled_tok_777',
+                destination: `dest:polled:${pollHexSecret1}:secondary:${pollHexSecret2}`,
+                webhookUrl: `https://polled.example.test/tok_${pollUrlPathPrefixedHex}`,
+                callbackUrl: `https://tok_${pollUrlHostPrefixedHex}.polled.example.test/cb`,
+                note: `live https://polled.example.test/tok_${pollUrlPathPrefixedHex} -> https://tok_${pollUrlHostPrefixedHex}.polled.example.test/cb`,
+                authorization: 'Bearer polled-secret-jwt-999',
+                paramsHash: newHexPrep.result.paramsHash,
+              }),
+            ],
+          );
+
+          let pollDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+          let pollTimedOut = false;
+          const pollDeadlinePromise = new Promise<'TIMEOUT'>((resolve) => {
+            pollDeadlineTimer = setTimeout(() => {
+              pollTimedOut = true;
+              resolve('TIMEOUT');
+            }, 5_000);
+          });
+          try {
+            const hasExpectedFrame = (): boolean => {
+              const markerIdx = pollBuffer.indexOf('https://polled.example.test');
+              return markerIdx !== -1 && pollBuffer.indexOf('\n\n', markerIdx) !== -1;
+            };
+            while (!hasExpectedFrame()) {
+              const readPromise = pollReader.read();
+              // Suppress unhandled rejection if the 5s deadline aborts an in-flight read()
+              void readPromise.catch(() => {});
+              const nextChunk = await Promise.race([readPromise, pollDeadlinePromise]);
+              if (nextChunk === 'TIMEOUT') {
+                break;
+              }
+              if (nextChunk.value !== undefined) {
+                pollBuffer += pollDecoder.decode(nextChunk.value, { stream: true });
+              }
+              if (nextChunk.done) {
+                pollBuffer += pollDecoder.decode();
+                break;
+              }
+            }
+          } finally {
+            if (pollDeadlineTimer !== undefined) {
+              clearTimeout(pollDeadlineTimer);
+            }
+          }
+          expect(
+            pollTimedOut,
+            `Timed out waiting 5s for live polled SSE frame; received buffer:\n${pollBuffer}`,
+          ).toBe(false);
+          expect(pollBuffer).toContain('https://polled.example.test');
+          expect(pollBuffer).toContain('dest:polled:[REDACTED]:secondary:[REDACTED]');
+          expect(pollBuffer).toContain('"webhookUrl":"https://polled.example.test"');
+          expect(pollBuffer).toContain('"callbackUrl":"[redacted-url]"');
+          expect(pollBuffer).toContain('"note":"live https://polled.example.test -> [redacted-url]"');
+          expect(pollBuffer).toContain(newHexPrep.result.paramsHash);
+          for (const leaked of [
+            'PolledPass77',
+            'polled_tok_777',
+            'polled-secret-jwt-999',
+            pollHexSecret1,
+            pollHexSecret2,
+            pollUrlPathPrefixedHex,
+            `tok_${pollUrlPathPrefixedHex}`,
+            pollUrlHostPrefixedHex,
+            `tok_${pollUrlHostPrefixedHex}`,
+          ]) {
+            expect(pollBuffer, `SSE polled frame must not leak ${leaked}`).not.toContain(leaked);
+          }
+        } finally {
+          if (pollReader !== null) {
+            await pollReader.cancel().catch(() => {});
+          }
+          pollAbort.abort();
+          await liveSseApp.close();
+        }
+
+        // 6b. F-001 Regression: validateArtifactBelongsToTask via submitStepOutcome (absent == foreign NOT_FOUND_OR_FORBIDDEN parity,
+        //     same-tenant wrong-task -> VALIDATION_ERROR 'Artifact does not belong to target task')
+        const otherTaskA = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-f001-other-task-a',
+          title: 'Other Company A Task for Artifact Ownership',
+          steps: [{ stepKey: 'o1', title: 'Other Step', executionTier: 'T1' }],
+        });
+        const artifactOtherTaskA = await registerArtifact(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: otherTaskA.result.taskId,
+          logicalId: 'alpha-other-task-artifact',
+          contentHash: sha256Hex('alpha-other-task-artifact-bytes'),
+          storageRef: 'artifacts/alpha-other-task-artifact.txt',
+          byteLength: 31,
+          mediaType: 'text/plain',
+          idempotencyKey: 'b54-t12-f001-art-other-a',
+        });
+
+        for (const outcomeKind of ['checkpoint', 'submit_result'] as const) {
+          const buildOutcomeInput = (artifactRefId: string, suffix: string) =>
+            outcomeKind === 'checkpoint'
+              ? {
+                  companyId: companyA.companyId,
+                  actorPrincipalId: activeWorkerA.result.principalId,
+                  stepId: taskNoResultA.result.steps[0]!.stepId,
+                  runId: claimA.result.runId,
+                  leaseId: claimA.result.leaseId,
+                  fencingEpoch: claimA.result.fencingEpoch,
+                  kind: 'checkpoint' as const,
+                  payload: { probe: suffix },
+                  artifactId: artifactRefId,
+                  idempotencyKey: `b54-t12-f001-${outcomeKind}-${suffix}`,
+                }
+              : {
+                  companyId: companyA.companyId,
+                  actorPrincipalId: activeWorkerA.result.principalId,
+                  stepId: taskNoResultA.result.steps[0]!.stepId,
+                  runId: claimA.result.runId,
+                  leaseId: claimA.result.leaseId,
+                  fencingEpoch: claimA.result.fencingEpoch,
+                  kind: 'submit_result' as const,
+                  output: { probe: suffix },
+                  artifactId: artifactRefId,
+                  idempotencyKey: `b54-t12-f001-${outcomeKind}-${suffix}`,
+                };
+
+          const absentArtErr = await expectOpcErrorCode(
+            submitStepOutcome(bus, buildOutcomeInput(absentUuid, 'absent')),
+            'NOT_FOUND_OR_FORBIDDEN',
+          );
+          const foreignArtErr = await expectOpcErrorCode(
+            submitStepOutcome(bus, buildOutcomeInput(artifactB.result.artifactId, 'foreign')),
+            'NOT_FOUND_OR_FORBIDDEN',
+          );
+          expect(absentArtErr.message).toBe('Artifact not found or access denied');
+          expect(foreignArtErr.message).toBe('Artifact not found or access denied');
+          expect({
+            code: foreignArtErr.code,
+            message: foreignArtErr.message,
+            details: foreignArtErr.details,
+          }).toEqual({
+            code: absentArtErr.code,
+            message: absentArtErr.message,
+            details: absentArtErr.details,
+          });
+
+          const wrongTaskArtErr = await expectOpcErrorCode(
+            submitStepOutcome(
+              bus,
+              buildOutcomeInput(artifactOtherTaskA.result.artifactId, 'wrong-task'),
+            ),
+            'VALIDATION_ERROR',
+          );
+          expect(wrongTaskArtErr.message).toBe('Artifact does not belong to target task');
+        }
+
+        // 7. WakeStep READ_ONLY continuity freeze + VerifyStep READ_ONLY pre-auth ordering!
+        const waitTask = await createTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-wait-task',
+          title: 'READ_ONLY Wake Freeze Task',
+          steps: [{ stepKey: 'w1', title: 'Wait Step', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          taskId: waitTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: 'b54-t12-wait-ready',
+        });
+        const waitClaim = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          stepId: waitTask.result.steps[0]!.stepId,
+          idempotencyKey: 'b54-t12-wait-claim',
+        });
+        await submitStepOutcome(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: activeWorkerA.result.principalId,
+          stepId: waitTask.result.steps[0]!.stepId,
+          runId: waitClaim.result.runId,
+          leaseId: waitClaim.result.leaseId,
+          fencingEpoch: waitClaim.result.fencingEpoch,
+          kind: 'register_wait',
+          anchorId: waitClaim.result.anchorId,
+          anchorSequence: waitClaim.result.anchorSequence,
+          waitKind: 'TIMER',
+          deadlineMs: 60_000,
+          idempotencyKey: 'b54-t12-wait-reg',
+        });
+        // Make the timer wait immediately due
+        await pool.query(
+          `UPDATE opc.wait_registration
+           SET deadline_at = clock_timestamp() - interval '5 seconds'
+           WHERE company_id = $1 AND step_id = $2`,
+          [companyA.companyId, waitTask.result.steps[0]!.stepId],
+        );
+
+        const acctA = await registerProviderAccount(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-acct-a',
+          providerName: 'openai',
+          accountFingerprint: 'fp-b54-t12',
+          credentialRef: 'vault://b54/t12',
+        });
+        const planA = await registerContinuityPlan(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-plan-a',
+          providerKey: 'openai-b54-t12',
+          primaryAccountId: acctA.result.providerAccountId,
+          fallbackTargets: [],
+          max429BackoffMs: 5_000,
+          emergencyReserveSlots: 2,
+          agingThresholdSeconds: 60,
+        });
+        const roTransition = await transitionDegradationTier(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-to-readonly',
+          planId: planA.result.planId,
+          expectedVersion: planA.result.version,
+          nextTier: 'READ_ONLY',
+          triggerReason: 'Verify WakeStep & VerifyStep READ_ONLY enforcement',
+        });
+
+        // Under READ_ONLY: wakeDueWaits MUST no-op (0 woken, step still WAITING)
+        const frozenWake = await wakeDueWaits(pool, companyA.companyId);
+        expect(frozenWake.wokenCount).toBe(0);
+        expect(frozenWake.expiredCount).toBe(0);
+        const stepWhileRo = await pool.query<{ readonly status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, waitTask.result.steps[0]!.stepId],
+        );
+        expect(stepWhileRo.rows[0]?.status).toBe('WAITING');
+
+        // Under READ_ONLY: VerifyStep on step with NO step_result returns 409 COMPANY_STOPPED (READ_ONLY), NOT INVALID_STATE_TRANSITION!
+        const roVerifyRes = await app.inject({
+          method: 'POST',
+          url: `/api/steps/${waitTask.result.steps[0]!.stepId}/verify`,
+          headers: { authorization: `Bearer ${independentReviewerA.result.apiToken!}` },
+          payload: {
+            verdict: 'PASS',
+            evidenceRef: 'ev://ro-verify',
+            idempotencyKey: 'b54-t12-ro-verify',
+          },
+        });
+        expect(roVerifyRes.statusCode).toBe(409);
+        expect(roVerifyRes.json()).toMatchObject({
+          error: {
+            code: 'COMPANY_STOPPED',
+            message: 'Company continuity plan is in READ_ONLY degradation tier',
+          },
+        });
+
+        // Recover READ_ONLY -> FULL -> wakeDueWaits now wakes the due wait cleanly!
+        await transitionDegradationTier(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b54-t12-to-full',
+          planId: planA.result.planId,
+          expectedVersion: roTransition.result.plan.version,
+          nextTier: 'FULL',
+          triggerReason: 'Recover after READ_ONLY drill',
+        });
+        const resumedWake = await wakeDueWaits(pool, companyA.companyId);
+        expect(resumedWake.wokenCount).toBe(1);
+        const stepAfterNormal = await pool.query<{ readonly status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, waitTask.result.steps[0]!.stepId],
+        );
+        expect(stepAfterNormal.rows[0]?.status).toBe('READY_TO_RESUME');
       } finally {
         await app.close();
       }

@@ -27,7 +27,7 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
-  wasDeniedAuditRecorded,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type CommandHandlerOutput,
   type DeniedAuditEntry,
@@ -832,27 +832,6 @@ function assertExpectedVersionMatch(
       `${entity} ${id} version conflict: expected ${expectedVersion}, actual ${actualVersion}`,
       { id, expectedVersion, actualVersion },
     );
-  }
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = wasDeniedAuditRecorded(error)
-      ? null
-      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
   }
 }
 

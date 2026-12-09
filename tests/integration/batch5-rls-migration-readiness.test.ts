@@ -23,8 +23,10 @@ import {
 import {
   FileExternalEpochAnchor,
   createEphemeralPgRestoreTarget,
+  createPostBackupReconciliationBundle,
   createVerifiedBackupSnapshot,
   executeDisasterRecoveryDrill,
+  restoreFromBackupBundle,
 } from '../../packages/operations/src/index.js';
 import { microUsd, type CompanyId, type PrincipalId } from '../../packages/shared/src/index.js';
 
@@ -97,6 +99,58 @@ function extractSection32eHandoffSql(
     .replace(/\bopc_prod\b/g, safeDb)
     .replace(/\bopc_migrator\b/g, safeMigrator)
     .replace(/\bopc_recovery\b/g, safeRecovery);
+}
+
+function extractSection63Step3PrivilegeRestoreSql(
+  reportMarkdown: string,
+  targetDbName: string,
+  targetLegacyRole: string,
+): string {
+  const safeDb = assertSafeIdentifier(targetDbName, 'targetDbName');
+  const safeLegacy = assertSafeIdentifier(targetLegacyRole, 'targetLegacyRole');
+  const match = reportMarkdown.match(
+    /```sql\r?\n([ \t]*-- Required BEFORE resuming traffic on a reverted non-superuser pre-cutover role[\s\S]*?)\r?\n[ \t]*```/,
+  );
+  if (!match?.[1]) {
+    throw new Error(
+      'Unable to locate Section 6.3 Step 3 non-superuser privilege restoration SQL block in RLS_MIGRATION_READINESS_REPORT.md',
+    );
+  }
+  return match[1].replace(/\bopc_prod\b/g, safeDb).replace(/<legacy_role>/g, safeLegacy);
+}
+
+function extractCandidateSection8GateSql(candidateSql: string): string {
+  const match = candidateSql.match(
+    /-- 8\. Self-Verifying Post-Migration Catalog Assertions[^\r\n]*\r?\n-- =+\r?\n(DO \$\$[\s\S]*?\$\$;)/,
+  );
+  if (!match?.[1]) {
+    throw new Error(
+      'Unable to locate Section 8 Self-Verifying Post-Migration Catalog Assertions DO block in 0011_rls_non_superuser_candidate.sql',
+    );
+  }
+  return match[1];
+}
+
+async function ensureTemplate1Extensions(cluster: DisposablePgCluster): Promise<void> {
+  const template1Pool = createPgPool(cluster.buildConnectionString('template1'));
+  try {
+    await template1Pool.query('CREATE EXTENSION IF NOT EXISTS pgcrypto');
+    await template1Pool.query('CREATE EXTENSION IF NOT EXISTS vector');
+  } finally {
+    await template1Pool.end();
+  }
+}
+
+async function stageCutoverMigrationsWith0011Dir(
+  targetDir: string,
+): Promise<{ readonly baselineFiles: readonly string[]; readonly allFiles: readonly string[] }> {
+  const baselineFiles = await stagePinnedPre0011BaselineMigrationsDir(targetDir);
+  const candidateName = '0011_rls_non_superuser.sql';
+  await copyFile(CANDIDATE_SQL_PATH, join(targetDir, candidateName));
+  return {
+    baselineFiles,
+    allFiles: [...baselineFiles, candidateName],
+  };
 }
 
 function sha256Hex(input: string): string {
@@ -3610,6 +3664,1193 @@ describe('Batch 5B: PostgreSQL RLS Formal Migration Readiness (Suite-Owned Dispo
           .catch(() => undefined);
         await cluster.adminPool
           .query(`REVOKE SET ON PARAMETER session_replication_role FROM "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${migratorRole}"`)
+          .catch(() => undefined);
+        await dropBaseRolesOnDisposableCluster(cluster);
+        await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+    180_000,
+  );
+
+  it(
+    'proves effective owner-wide default function ACL (F-006), symmetric rollback restoration, and tightened Section 8 rolinherit + base-role count gate',
+    async () => {
+      const cluster = getDisposableCluster();
+      const [candidateSql, rollbackSql] = await Promise.all([
+        readFile(CANDIDATE_SQL_PATH, 'utf8'),
+        readFile(ROLLBACK_SQL_PATH, 'utf8'),
+      ]);
+
+      await ensureTemplate1Extensions(cluster);
+
+      const suffix = randomBytes(6).toString('hex');
+      const migratorRole = assertSafeIdentifier(`opc_mig_acl_${suffix}`, 'migratorRole');
+      const appSvcRole = assertSafeIdentifier(`opc_app_acl_${suffix}`, 'appSvcRole');
+      const runtimeSvcRole = assertSafeIdentifier(`opc_rt_acl_${suffix}`, 'runtimeSvcRole');
+      const renamedRuntimeRole = assertSafeIdentifier(
+        `opc_rt_missing_${suffix}`,
+        'renamedRuntimeRole',
+      );
+      const migratorPassword = `mig_acl_${randomBytes(12).toString('hex')}`;
+      const appPassword = `app_acl_${randomBytes(12).toString('hex')}`;
+      const runtimePassword = `rt_acl_${randomBytes(12).toString('hex')}`;
+      const dbName = assertSafeIdentifier(`opc_acl_db_${suffix}`, 'aclDbName');
+
+      const tempRoot = await mkdtemp(join(tmpdir(), 'opc-rls-default-acl-'));
+      let migratorPool: PgPool | undefined;
+      let appPool: PgPool | undefined;
+      let runtimePool: PgPool | undefined;
+
+      try {
+        // Provision base roles + service roles + non-superuser opc_migrator.
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${migratorRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${migratorPassword}'`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${appSvcRole}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${appPassword}' IN ROLE opc_app`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${runtimeSvcRole}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${runtimePassword}' IN ROLE opc_runtime`,
+        );
+        await cluster.adminPool.query(`CREATE DATABASE "${dbName}" OWNER "${migratorRole}"`);
+        await cluster.adminPool.query(
+          `GRANT CONNECT ON DATABASE "${dbName}" TO "${appSvcRole}", "${runtimeSvcRole}"`,
+        );
+
+        migratorPool = createPgPool(
+          cluster.buildConnectionString(dbName, migratorRole, migratorPassword),
+        );
+        appPool = createPgPool(cluster.buildConnectionString(dbName, appSvcRole, appPassword));
+        runtimePool = createPgPool(
+          cluster.buildConnectionString(dbName, runtimeSvcRole, runtimePassword),
+        );
+
+        // Apply pinned 0000..0010 baseline as non-superuser opc_migrator.
+        const baselineDir = join(tempRoot, 'baseline-0000-0010');
+        await stagePinnedPre0011BaselineMigrationsDir(baselineDir);
+        await runMigrations(migratorPool, baselineDir);
+
+        // 1. Verify Section 1 role-hardening boundary: when pre-existing opc_app has INHERIT=true,
+        //    non-CREATEROLE opc_migrator cannot ALTER ROLE and fails with 42501 in Section 1.
+        await cluster.adminPool.query('ALTER ROLE opc_app INHERIT');
+        try {
+          await expectPgErrorCode(
+            withTransaction(migratorPool, async (client) => {
+              await client.query(candidateSql);
+            }),
+            '42501',
+          );
+        } finally {
+          await cluster.adminPool.query('ALTER ROLE opc_app NOINHERIT');
+        }
+
+        // 2. Apply 0011 strictly as non-superuser opc_migrator.
+        const cutoverDir = join(tempRoot, 'cutover-with-0011');
+        const { baselineFiles } = await stageCutoverMigrationsWith0011Dir(cutoverDir);
+        const migRes = await runMigrations(migratorPool, cutoverDir);
+        expect(migRes.skipped).toEqual(baselineFiles);
+        expect(migRes.applied).toEqual(['0011_rls_non_superuser.sql']);
+
+        // 2b. Directly execute the actual Section 8 `DO $$` catalog gate against the valid 0011-migrated
+        //     DB to prove BOTH tightened negative guards (unsafe INHERIT flag AND missing base role)
+        //     actually fire inside Section 8 (SQLSTATE P0001), rather than failing earlier in Section 1!
+        const section8GateSql = extractCandidateSection8GateSql(candidateSql);
+        expect(section8GateSql).toContain(
+          'expected exactly 2 base roles (opc_app, opc_runtime), found %',
+        );
+        expect(section8GateSql).toContain(
+          'base role(s) carry forbidden elevated privileges or INHERIT',
+        );
+
+        // Positive baseline: Section 8 passes cleanly on valid 0011-migrated DB.
+        await migratorPool.query(section8GateSql);
+
+        // Section 8 negative case A: `opc_app` carrying `rolinherit = true`.
+        await cluster.adminPool.query('ALTER ROLE opc_app INHERIT');
+        try {
+          const unsafeInheritErr = await expectPgErrorCode(
+            migratorPool.query(section8GateSql),
+            'P0001',
+          );
+          expect(unsafeInheritErr.message).toBe(
+            'RLS candidate verification failed: 1 base role(s) carry forbidden elevated privileges or INHERIT',
+          );
+        } finally {
+          await cluster.adminPool.query('ALTER ROLE opc_app NOINHERIT');
+        }
+
+        // Section 8 negative case B: one of the two required base roles (`opc_runtime`) is missing.
+        // Renaming the NOLOGIN base role temporarily preserves its OID across existing policies/grants
+        // while making `pg_roles` contain only 1 matching base role (`opc_app`), then restores cleanly.
+        await cluster.adminPool.query(
+          `ALTER ROLE opc_runtime RENAME TO "${renamedRuntimeRole}"`,
+        );
+        try {
+          const missingBaseRoleErr = await expectPgErrorCode(
+            migratorPool.query(section8GateSql),
+            'P0001',
+          );
+          expect(missingBaseRoleErr.message).toBe(
+            'RLS candidate verification failed: expected exactly 2 base roles (opc_app, opc_runtime), found 1',
+          );
+        } finally {
+          await cluster.adminPool.query(
+            `ALTER ROLE "${renamedRuntimeRole}" RENAME TO opc_runtime`,
+          );
+        }
+
+        // Confirm Section 8 passes cleanly again after restoring both negative mutations.
+        await migratorPool.query(section8GateSql);
+
+        // 3. F-006 proof: create a temporary helper function as opc_migrator AFTER 0011.
+        //    Owner-wide `ALTER DEFAULT PRIVILEGES REVOKE ALL ON FUNCTIONS FROM PUBLIC;` MUST prevent
+        //    implicit PUBLIC EXECUTE for both opc_app and opc_runtime (and their LOGIN service roles).
+        await migratorPool.query(
+          `CREATE FUNCTION opc.rls_default_acl_probe()
+           RETURNS integer
+           LANGUAGE sql
+           AS $$ SELECT 42 $$`,
+        );
+        try {
+          const privCheck = await migratorPool.query<{
+            readonly app_base_exec: boolean;
+            readonly rt_base_exec: boolean;
+            readonly app_svc_exec: boolean;
+            readonly rt_svc_exec: boolean;
+            readonly public_exec: boolean;
+          }>(
+            `SELECT
+               has_function_privilege('opc_app', 'opc.rls_default_acl_probe()', 'EXECUTE') AS app_base_exec,
+               has_function_privilege('opc_runtime', 'opc.rls_default_acl_probe()', 'EXECUTE') AS rt_base_exec,
+               has_function_privilege($1, 'opc.rls_default_acl_probe()', 'EXECUTE') AS app_svc_exec,
+               has_function_privilege($2, 'opc.rls_default_acl_probe()', 'EXECUTE') AS rt_svc_exec,
+               has_function_privilege('public', 'opc.rls_default_acl_probe()', 'EXECUTE') AS public_exec`,
+            [appSvcRole, runtimeSvcRole],
+          );
+          expect(privCheck.rows[0]).toEqual({
+            app_base_exec: false,
+            rt_base_exec: false,
+            app_svc_exec: false,
+            rt_svc_exec: false,
+            public_exec: false,
+          });
+
+          // Both opc_app and opc_runtime hold USAGE on schema opc, so executing the probe function
+          // proves function-level EXECUTE denial (SQLSTATE 42501, permission denied for function).
+          const appErr = await expectPgErrorCode(
+            appPool.query('SELECT opc.rls_default_acl_probe()'),
+            '42501',
+          );
+          expect(appErr.message).toMatch(/permission denied for function rls_default_acl_probe/i);
+
+          const rtErr = await expectPgErrorCode(
+            runtimePool.query('SELECT opc.rls_default_acl_probe()'),
+            '42501',
+          );
+          expect(rtErr.message).toMatch(/permission denied for function rls_default_acl_probe/i);
+        } finally {
+          await migratorPool.query('DROP FUNCTION IF EXISTS opc.rls_default_acl_probe()');
+        }
+
+        // 4. Symmetric rollback proof: run 0011_rls_non_superuser_rollback.sql (twice for idempotency)
+        //    as the exact same owner role (`opc_migrator`) and verify default function ACL reverts!
+        await withTransaction(migratorPool, async (client) => {
+          await client.query(rollbackSql);
+        });
+        await withTransaction(migratorPool, async (client) => {
+          await client.query(rollbackSql);
+        });
+
+        await migratorPool.query(
+          `CREATE FUNCTION opc.rls_default_acl_probe()
+           RETURNS integer
+           LANGUAGE sql
+           AS $$ SELECT 42 $$`,
+        );
+        try {
+          const postRollbackPriv = await migratorPool.query<{
+            readonly app_base_exec: boolean;
+            readonly rt_base_exec: boolean;
+            readonly public_exec: boolean;
+          }>(
+            `SELECT
+               has_function_privilege('opc_app', 'opc.rls_default_acl_probe()', 'EXECUTE') AS app_base_exec,
+               has_function_privilege('opc_runtime', 'opc.rls_default_acl_probe()', 'EXECUTE') AS rt_base_exec,
+               has_function_privilege('public', 'opc.rls_default_acl_probe()', 'EXECUTE') AS public_exec`,
+          );
+          expect(postRollbackPriv.rows[0]).toEqual({
+            app_base_exec: true,
+            rt_base_exec: true,
+            public_exec: true,
+          });
+        } finally {
+          await migratorPool.query('DROP FUNCTION IF EXISTS opc.rls_default_acl_probe()');
+        }
+      } finally {
+        await appPool?.end().catch(() => undefined);
+        await runtimePool?.end().catch(() => undefined);
+        await migratorPool?.end().catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${appSvcRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${runtimeSvcRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${migratorRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${renamedRuntimeRole}"`)
+          .catch(() => undefined);
+        await dropBaseRolesOnDisposableCluster(cluster);
+        await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+    120_000,
+  );
+
+  it(
+    'rehearses non-superuser opc_recovery DR drill WITH 0011_rls_non_superuser_candidate.sql included in migrationsDir and confirms zero leaked ephemeral DBs',
+    async () => {
+      const cluster = getDisposableCluster();
+      await ensureTemplate1Extensions(cluster);
+
+      const suffix = randomBytes(6).toString('hex');
+      const recoveryRole = assertSafeIdentifier(`opc_rec_0011_${suffix}`, 'recoveryRole');
+      const recoveryPassword = `rec_0011_${randomBytes(12).toString('hex')}`;
+      const tempRoot = await mkdtemp(join(tmpdir(), 'opc-rls-dr-with-0011-'));
+      let recoveryPool: PgPool | undefined;
+
+      try {
+        const cutoverMigrationsDir = join(tempRoot, 'migrations-0000-0011');
+        const { allFiles } = await stageCutoverMigrationsWith0011Dir(cutoverMigrationsDir);
+        expect(allFiles).toHaveLength(12);
+
+        await cluster.adminPool.query(
+          `CREATE ROLE "${recoveryRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${recoveryPassword}'`,
+        );
+        await cluster.adminPool.query(
+          `GRANT SET ON PARAMETER session_replication_role TO "${recoveryRole}"`,
+        );
+        // Simulate hardened cluster where PUBLIC cannot connect to maintenance DB `postgres`,
+        // proving §3.2-D `GRANT CONNECT ON DATABASE postgres TO opc_recovery;` enables cleanup DROP DATABASE!
+        await cluster.adminPool.query('REVOKE CONNECT ON DATABASE postgres FROM PUBLIC');
+        await cluster.adminPool.query(
+          `GRANT CONNECT ON DATABASE postgres TO "${recoveryRole}"`,
+        );
+
+        await withDisposableMigratedDb(async (ctx) => {
+          const bus = new CommandBus(ctx.dbaPool);
+          const seedA = await seedCoreTenantFixture(ctx.dbaPool, bus, 'dr11-alpha', {
+            includeSecondReadyStep: true,
+          });
+          await seedCoreTenantFixture(ctx.dbaPool, bus, 'dr11-beta');
+
+          const roles = await applyCandidateAndProvisionRoles(ctx, {
+            assertAbsentBeforeApply: true,
+          });
+          try {
+            await ctx.dbaPool.query(
+              `GRANT CONNECT ON DATABASE "${ctx.dbName}" TO "${recoveryRole}"`,
+            );
+            await ctx.dbaPool.query(`GRANT USAGE ON SCHEMA opc TO "${recoveryRole}"`);
+            await ctx.dbaPool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA opc TO "${recoveryRole}"`);
+            await ctx.dbaPool.query(
+              `GRANT SELECT ON ALL SEQUENCES IN SCHEMA opc TO "${recoveryRole}"`,
+            );
+
+            recoveryPool = createPgPool(
+              cluster.buildConnectionString(ctx.dbName, recoveryRole, recoveryPassword),
+            );
+
+            const artifactStore = new LocalArtifactStore(join(tempRoot, 'source-store'));
+            const epochAnchor = new FileExternalEpochAnchor(join(tempRoot, 'epoch-anchor'));
+            const backup = await createVerifiedBackupSnapshot(bus, artifactStore, {
+              companyId: seedA.companyId,
+              actorPrincipalId: seedA.founderPrincipalId,
+              idempotencyKey: `rls-dr11-backup-${suffix}`,
+            });
+
+            let ephemeralDbName: string | undefined;
+            let verified0011OnEphemeralTarget = false;
+            const activeRecoveryPool = recoveryPool;
+
+            const drill = await executeDisasterRecoveryDrill(
+              bus,
+              artifactStore,
+              {
+                companyId: seedA.companyId,
+                actorPrincipalId: seedA.founderPrincipalId,
+                backupSnapshotId: backup.result.snapshotId,
+                externalAnchorEpoch: 2,
+                reconciliationInventoryRef: 'dr:rls-0011-included-rehearsal',
+                approvalRef: 'appr:rls-0011-included-rehearsal',
+                idempotencyKey: `rls-dr11-drill-${suffix}`,
+              },
+              {
+                epochAnchor,
+                migrationsDir: cutoverMigrationsDir,
+                createRestoreTarget: async ({ drillId }) => {
+                  const target = await createEphemeralPgRestoreTarget({
+                    sourcePool: activeRecoveryPool,
+                    migrationsDir: cutoverMigrationsDir,
+                    artifactBaseDir: join(tempRoot, 'restore-targets'),
+                    label: `rec11_${drillId.slice(0, 6)}`,
+                  });
+                  ephemeralDbName = target.targetId;
+
+                  const targetRoleRes = await target.pool.query<{
+                    readonly active_user: string;
+                    readonly rolsuper: boolean;
+                    readonly rolbypassrls: boolean;
+                  }>(
+                    `SELECT current_user AS active_user, rolsuper, rolbypassrls
+                     FROM pg_roles
+                     WHERE rolname = current_user`,
+                  );
+                  expect(targetRoleRes.rows[0]).toEqual({
+                    active_user: recoveryRole,
+                    rolsuper: false,
+                    rolbypassrls: true,
+                  });
+
+                  return {
+                    ...target,
+                    cleanup: async () => {
+                      const targetCatalog = await target.pool.query<{
+                        readonly forced_rls_tables: number;
+                        readonly policy_tables: number;
+                        readonly migration_count: number;
+                        readonly has_0011: boolean;
+                      }>(
+                        `SELECT
+                           (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE n.nspname = 'opc' AND c.relkind = 'r'
+                              AND c.relrowsecurity = true AND c.relforcerowsecurity = true) AS forced_rls_tables,
+                           (SELECT count(DISTINCT tablename)::int FROM pg_policies WHERE schemaname = 'opc') AS policy_tables,
+                           (SELECT count(*)::int FROM public.opc_schema_migrations) AS migration_count,
+                           EXISTS (
+                             SELECT 1 FROM public.opc_schema_migrations
+                             WHERE filename = '0011_rls_non_superuser.sql'
+                           ) AS has_0011`,
+                      );
+                      expect(targetCatalog.rows[0]).toEqual({
+                        forced_rls_tables: 129,
+                        policy_tables: 129,
+                        migration_count: 12,
+                        has_0011: true,
+                      });
+
+                      const restoredTasks = await target.pool.query<{
+                        readonly id: string;
+                        readonly title: string;
+                      }>('SELECT id, title FROM opc.task WHERE id = $1', [seedA.taskId]);
+                      expect(restoredTasks.rows).toEqual([
+                        { id: seedA.taskId, title: seedA.taskTitle },
+                      ]);
+
+                      verified0011OnEphemeralTarget = true;
+                      await target.cleanup?.();
+                    },
+                  };
+                },
+              },
+            );
+
+            expect(drill.result.verdict).toBe('REARM_CANDIDATE');
+            expect(drill.result.blockingReasons).toEqual([]);
+            expect(verified0011OnEphemeralTarget).toBe(true);
+            expect(ephemeralDbName).toBeDefined();
+
+            // Confirm ephemeral restore DB was cleanly dropped (zero leaked DBs).
+            const leakedDbRes = await cluster.adminPool.query<{ readonly datname: string }>(
+              'SELECT datname FROM pg_database WHERE datname = $1',
+              [ephemeralDbName],
+            );
+            expect(leakedDbRes.rows).toHaveLength(0);
+          } finally {
+            await recoveryPool?.end().catch(() => undefined);
+            recoveryPool = undefined;
+            await ctx.dbaPool
+              .query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA opc FROM "${recoveryRole}"`)
+              .catch(() => undefined);
+            await ctx.dbaPool
+              .query(`REVOKE ALL ON ALL TABLES IN SCHEMA opc FROM "${recoveryRole}"`)
+              .catch(() => undefined);
+            await ctx.dbaPool
+              .query(`REVOKE USAGE ON SCHEMA opc FROM "${recoveryRole}"`)
+              .catch(() => undefined);
+            await ctx.dbaPool
+              .query(`REVOKE CONNECT ON DATABASE "${ctx.dbName}" FROM "${recoveryRole}"`)
+              .catch(() => undefined);
+            await roles.closeAndCleanupRoles();
+            await withTransaction(ctx.dbaPool, async (client) => {
+              await client.query(ctx.rollbackSql);
+            }).catch(() => undefined);
+            await dropBaseRolesOnDisposableCluster(ctx.cluster);
+          }
+        });
+      } finally {
+        await recoveryPool?.end().catch(() => undefined);
+        await cluster.adminPool
+          .query(`REVOKE CONNECT ON DATABASE postgres FROM "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query('GRANT CONNECT ON DATABASE postgres TO PUBLIC')
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`REVOKE SET ON PARAMETER session_replication_role FROM "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${recoveryRole}"`)
+          .catch(() => undefined);
+        await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+    180_000,
+  );
+
+  it(
+    'rehearses persistent restoreFromBackupBundle under opc_recovery (0000..0010 + 0011) -> Section 3.2-E Ownership & Default-ACL Handoff (opc_recovery -> opc_migrator) -> strict opc_app/opc_runtime RLS & rollback symmetry',
+    async () => {
+      const cluster = getDisposableCluster();
+      const [rollbackSql, reportMarkdown] = await Promise.all([
+        readFile(ROLLBACK_SQL_PATH, 'utf8'),
+        readFile(REPORT_MD_PATH, 'utf8'),
+      ]);
+      await ensureTemplate1Extensions(cluster);
+
+      const suffix = randomBytes(6).toString('hex');
+      const recoveryRole = assertSafeIdentifier(`opc_rec_per_${suffix}`, 'recoveryRole');
+      const migratorRole = assertSafeIdentifier(`opc_mig_per_${suffix}`, 'migratorRole');
+      const appSvcRole = assertSafeIdentifier(`opc_app_per_${suffix}`, 'appSvcRole');
+      const runtimeSvcRole = assertSafeIdentifier(`opc_rt_per_${suffix}`, 'runtimeSvcRole');
+      const recoveryPassword = `rec_per_${randomBytes(12).toString('hex')}`;
+      const migratorPassword = `mig_per_${randomBytes(12).toString('hex')}`;
+      const appPassword = `app_per_${randomBytes(12).toString('hex')}`;
+      const runtimePassword = `rt_per_${randomBytes(12).toString('hex')}`;
+      const persistentDbName = assertSafeIdentifier(`opc_dr_persist_${suffix}`, 'persistentDbName');
+
+      const tempRoot = await mkdtemp(join(tmpdir(), 'opc-rls-persistent-dr-'));
+      let recoveryAdminPool: PgPool | undefined;
+      let persistentRecoveryPool: PgPool | undefined;
+      let dbaPersistentPool: PgPool | undefined;
+      let persistentAppPool: PgPool | undefined;
+      let persistentRuntimePool: PgPool | undefined;
+      let persistentMigratorPool: PgPool | undefined;
+
+      try {
+        const cutoverMigrationsDir = join(tempRoot, 'migrations-0000-0011');
+        await stageCutoverMigrationsWith0011Dir(cutoverMigrationsDir);
+
+        await cluster.adminPool.query(
+          `CREATE ROLE "${recoveryRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${recoveryPassword}'`,
+        );
+        await cluster.adminPool.query(
+          `GRANT SET ON PARAMETER session_replication_role TO "${recoveryRole}"`,
+        );
+        await cluster.adminPool.query(
+          `GRANT CONNECT ON DATABASE postgres TO "${recoveryRole}"`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${migratorRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${migratorPassword}'`,
+        );
+
+        const backupArtifactStore = new LocalArtifactStore(join(tempRoot, 'backup-bundle-store'));
+        let seedA!: CoreTenantFixture;
+        let foreignCompanyId!: string;
+        let manifestStorageRef!: string;
+        let manifestSha256!: string;
+        let builtBundle!: ReturnType<typeof createPostBackupReconciliationBundle>;
+
+        // 1. Seed source DB + capture verified backup bundle + signed reconciliation bundle.
+        await withDisposableMigratedDb(async (ctx) => {
+          const bus = new CommandBus(ctx.dbaPool);
+          seedA = await seedCoreTenantFixture(ctx.dbaPool, bus, 'persist-alpha', {
+            includeSecondReadyStep: true,
+          });
+          const seedB = await seedCoreTenantFixture(ctx.dbaPool, bus, 'persist-beta');
+          foreignCompanyId = seedB.companyId;
+
+          const backup = await createVerifiedBackupSnapshot(bus, backupArtifactStore, {
+            companyId: seedA.companyId,
+            actorPrincipalId: seedA.founderPrincipalId,
+            idempotencyKey: `rls-persist-backup-${suffix}`,
+          });
+          manifestStorageRef = backup.result.manifestStorageRef;
+          manifestSha256 = backup.result.manifestSha256;
+
+          builtBundle = createPostBackupReconciliationBundle({
+            companyId: seedA.companyId,
+            backupSnapshotId: backup.result.snapshotId,
+            capturedAtIso: new Date(Date.now() + 5_000).toISOString(),
+            postBackupRevocations: [],
+            reconciledFeedCuts: {},
+          });
+        });
+
+        // 2. Provision cluster base roles (`opc_app`, `opc_runtime`) & service role (mirroring DBA bootstrap)
+        //    so non-superuser `opc_recovery` can apply `0000..0010` + `0011` on the persistent target DB.
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${appSvcRole}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${appPassword}' IN ROLE opc_app`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${runtimeSvcRole}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${runtimePassword}' IN ROLE opc_runtime`,
+        );
+
+        // 3. Create brand-new empty persistent target DB as non-superuser `opc_recovery` and run `restoreFromBackupBundle`.
+        recoveryAdminPool = createPgPool(
+          cluster.buildConnectionString('postgres', recoveryRole, recoveryPassword),
+        );
+        await recoveryAdminPool.query(`CREATE DATABASE "${persistentDbName}"`);
+
+        persistentRecoveryPool = createPgPool(
+          cluster.buildConnectionString(persistentDbName, recoveryRole, recoveryPassword),
+        );
+        const persistentTargetStore = new LocalArtifactStore(
+          join(tempRoot, 'persistent-target-store'),
+        );
+        const persistentEpochAnchor = new FileExternalEpochAnchor(
+          join(tempRoot, 'persistent-epoch-anchor'),
+        );
+
+        const restoreView = await restoreFromBackupBundle({
+          backupArtifactStore,
+          manifestStorageRef,
+          expectedManifestSha256: manifestSha256,
+          companyId: seedA.companyId,
+          actorPrincipalId: seedA.founderPrincipalId,
+          externalAnchorEpoch: 2,
+          reconciliationInventoryRef: 'dr:persistent-rls-handoff',
+          approvalRef: 'appr:persistent-rls-handoff',
+          reconciliationBundle: builtBundle.bundle,
+          expectedReconciliationBundleSha256: builtBundle.bundleSha256,
+          epochAnchor: persistentEpochAnchor,
+          restoreTarget: {
+            pool: persistentRecoveryPool,
+            artifactStore: persistentTargetStore,
+            targetId: persistentDbName,
+            migrationsDir: cutoverMigrationsDir,
+          },
+          migrationsDir: cutoverMigrationsDir,
+        });
+        expect(restoreView.verdict).toBe('REARM_CANDIDATE');
+        expect(restoreView.blockingReasons).toEqual([]);
+
+        // 4. Immediately post-restore (BEFORE §3.2-E handoff): prove `opc_recovery` owns the restored
+        //    DB, schema `opc`, all 129 tables, 1 sequence, all 34 functions (22 baseline + 12 from 0011),
+        //    and `public.opc_schema_migrations`.
+        dbaPersistentPool = createPgPool(cluster.buildConnectionString(persistentDbName));
+        const preHandoffOwnership = await dbaPersistentPool.query<{
+          readonly db_owner: string;
+          readonly schema_owner: string;
+          readonly migrations_owner: string;
+          readonly recovery_tables: number;
+          readonly recovery_sequences: number;
+          readonly recovery_functions: number;
+          readonly migrator_tables: number;
+          readonly forced_rls_tables: number;
+          readonly recovery_func_default_acls: number;
+          readonly migrator_func_default_acls: number;
+        }>(
+          `SELECT
+             (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()) AS db_owner,
+             (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'opc') AS schema_owner,
+             (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.opc_schema_migrations'::regclass) AS migrations_owner,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind IN ('r', 'p') AND pg_get_userbyid(c.relowner) = $1) AS recovery_tables,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind = 'S' AND pg_get_userbyid(c.relowner) = $1) AS recovery_sequences,
+             (SELECT count(*)::int FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'opc' AND pg_get_userbyid(p.proowner) = $1
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')) AS recovery_functions,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind IN ('r', 'p') AND pg_get_userbyid(c.relowner) = $2) AS migrator_tables,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind = 'r' AND c.relrowsecurity = true AND c.relforcerowsecurity = true) AS forced_rls_tables,
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($1) AND d.defaclnamespace = 0 AND d.defaclobjtype = 'f') AS recovery_func_default_acls,
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($2) AND d.defaclnamespace = 0 AND d.defaclobjtype = 'f') AS migrator_func_default_acls`,
+          [recoveryRole, migratorRole],
+        );
+        expect(preHandoffOwnership.rows[0]).toEqual({
+          db_owner: recoveryRole,
+          schema_owner: recoveryRole,
+          migrations_owner: recoveryRole,
+          recovery_tables: 129,
+          recovery_sequences: 1,
+          recovery_functions: 34,
+          migrator_tables: 0,
+          forced_rls_tables: 129,
+          recovery_func_default_acls: 1,
+          migrator_func_default_acls: 0,
+        });
+
+        // 5. Execute the EXACT documented §3.2-E Ownership & Default-ACL Handoff SQL (`opc_recovery -> opc_migrator`,
+        //    twice for idempotency) + §3.2-D CONNECT grants on the promoted persistent DB!
+        const handoffSql = extractSection32eHandoffSql(
+          reportMarkdown,
+          persistentDbName,
+          migratorRole,
+          recoveryRole,
+        );
+        await dbaPersistentPool.query(handoffSql);
+        await dbaPersistentPool.query(handoffSql);
+        await dbaPersistentPool.query(
+          `GRANT CONNECT ON DATABASE "${persistentDbName}" TO "${appSvcRole}", "${runtimeSvcRole}", "${migratorRole}", "${recoveryRole}"`,
+        );
+
+        const postHandoffOwnership = await dbaPersistentPool.query<{
+          readonly db_owner: string;
+          readonly schema_owner: string;
+          readonly migrations_owner: string;
+          readonly total_tables: number;
+          readonly migrator_tables: number;
+          readonly total_sequences: number;
+          readonly migrator_sequences: number;
+          readonly total_functions: number;
+          readonly migrator_functions: number;
+          readonly remaining_legacy_objects: number;
+          readonly migrator_func_default_acls: number;
+          readonly recovery_remaining_default_acls: number;
+        }>(
+          `SELECT
+             (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()) AS db_owner,
+             (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'opc') AS schema_owner,
+             (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.opc_schema_migrations'::regclass) AS migrations_owner,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind IN ('r', 'p')) AS total_tables,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind IN ('r', 'p') AND pg_get_userbyid(c.relowner) = $1) AS migrator_tables,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind = 'S') AS total_sequences,
+             (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'opc' AND c.relkind = 'S' AND pg_get_userbyid(c.relowner) = $1) AS migrator_sequences,
+             (SELECT count(*)::int FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'opc'
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')) AS total_functions,
+             (SELECT count(*)::int FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'opc' AND pg_get_userbyid(p.proowner) = $1
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')) AS migrator_functions,
+             (SELECT
+                (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'opc' AND c.relkind IN ('r', 'p', 'S', 'v', 'm') AND pg_get_userbyid(c.relowner) = $2) +
+                (SELECT count(*)::int FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = 'opc' AND pg_get_userbyid(p.proowner) = $2)
+             ) AS remaining_legacy_objects,
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($1) AND d.defaclnamespace = 0 AND d.defaclobjtype = 'f') AS migrator_func_default_acls,
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($2)) AS recovery_remaining_default_acls`,
+          [migratorRole, recoveryRole],
+        );
+        expect(postHandoffOwnership.rows[0]).toEqual({
+          db_owner: migratorRole,
+          schema_owner: migratorRole,
+          migrations_owner: migratorRole,
+          total_tables: 129,
+          migrator_tables: 129,
+          total_sequences: 1,
+          migrator_sequences: 1,
+          total_functions: 34,
+          migrator_functions: 34,
+          remaining_legacy_objects: 0,
+          migrator_func_default_acls: 1,
+          recovery_remaining_default_acls: 0,
+        });
+
+        // Confirm opc_migrator can run idempotent `runMigrations` on the handed-off restored DB.
+        persistentMigratorPool = createPgPool(
+          cluster.buildConnectionString(persistentDbName, migratorRole, migratorPassword),
+        );
+        const postHandoffMigRes = await runMigrations(persistentMigratorPool, cutoverMigrationsDir);
+        expect(postHandoffMigRes.applied).toEqual([]);
+        expect(postHandoffMigRes.skipped).toHaveLength(12);
+
+        // 5b. F-001 proof: even though `runMigrations` skipped already-applied 0011, §3.2-E transferred
+        //     0011's owner-wide function default ACL hardening onto `opc_migrator` (and cleared `opc_recovery`'s
+        //     stale `pg_default_acl`). Prove a brand-new `opc_migrator`-owned probe function denies EXECUTE
+        //     to BOTH `opc_app` and `opc_runtime` (and `public`) with SQLSTATE 42501!
+        persistentAppPool = createPgPool(
+          cluster.buildConnectionString(persistentDbName, appSvcRole, appPassword),
+        );
+        persistentRuntimePool = createPgPool(
+          cluster.buildConnectionString(persistentDbName, runtimeSvcRole, runtimePassword),
+        );
+        await persistentMigratorPool.query(
+          `CREATE FUNCTION opc.dr_handoff_default_acl_probe()
+           RETURNS integer
+           LANGUAGE sql
+           AS $$ SELECT 7 $$`,
+        );
+        try {
+          const handoffProbePrivs = await persistentMigratorPool.query<{
+            readonly app_base_exec: boolean;
+            readonly rt_base_exec: boolean;
+            readonly app_svc_exec: boolean;
+            readonly rt_svc_exec: boolean;
+            readonly public_exec: boolean;
+          }>(
+            `SELECT
+               has_function_privilege('opc_app', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS app_base_exec,
+               has_function_privilege('opc_runtime', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS rt_base_exec,
+               has_function_privilege($1, 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS app_svc_exec,
+               has_function_privilege($2, 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS rt_svc_exec,
+               has_function_privilege('public', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS public_exec`,
+            [appSvcRole, runtimeSvcRole],
+          );
+          expect(handoffProbePrivs.rows[0]).toEqual({
+            app_base_exec: false,
+            rt_base_exec: false,
+            app_svc_exec: false,
+            rt_svc_exec: false,
+            public_exec: false,
+          });
+
+          const drAppErr = await expectPgErrorCode(
+            persistentAppPool.query('SELECT opc.dr_handoff_default_acl_probe()'),
+            '42501',
+          );
+          expect(drAppErr.message).toMatch(
+            /permission denied for function dr_handoff_default_acl_probe/i,
+          );
+
+          const drRtErr = await expectPgErrorCode(
+            persistentRuntimePool.query('SELECT opc.dr_handoff_default_acl_probe()'),
+            '42501',
+          );
+          expect(drRtErr.message).toMatch(
+            /permission denied for function dr_handoff_default_acl_probe/i,
+          );
+        } finally {
+          await persistentMigratorPool.query(
+            'DROP FUNCTION IF EXISTS opc.dr_handoff_default_acl_probe()',
+          );
+        }
+
+        // 6. Verify `opc_app` enforces strict tenant RLS isolation on the restored persistent DB!
+        const appRoleFlags = await persistentAppPool.query<{
+          readonly rolsuper: boolean;
+          readonly rolbypassrls: boolean;
+        }>('SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user');
+        expect(appRoleFlags.rows[0]).toEqual({ rolsuper: false, rolbypassrls: false });
+
+        // Unset app.company_id fails closed to 0 rows.
+        for (const tbl of ['company', 'task', 'step']) {
+          const r = await persistentAppPool.query<{ readonly cnt: number }>(
+            `SELECT count(*)::int AS cnt FROM opc."${tbl}"`,
+          );
+          expect(r.rows[0]?.cnt, `restored DB unset GUC opc.${tbl}`).toBe(0);
+        }
+
+        // Pre-tenant founder bearer auth works through now-opc_migrator-owned SECURITY DEFINER helper!
+        const restoredTokenLookup = await persistentAppPool.query<{
+          readonly company_id: string;
+          readonly principal_id: string;
+        }>('SELECT company_id, principal_id FROM opc.resolve_bearer_token_rls($1)', [
+          hashApiToken(seedA.founderToken),
+        ]);
+        expect(restoredTokenLookup.rows).toEqual([
+          { company_id: seedA.companyId, principal_id: seedA.founderPrincipalId },
+        ]);
+
+        // Bound to restored Company A -> sees restored rows cleanly.
+        await withTransaction(persistentAppPool, async (client) => {
+          await client.query("SELECT set_config('app.company_id', $1, true)", [seedA.companyId]);
+          const companies = await client.query<{ readonly id: string }>('SELECT id FROM opc.company');
+          expect(companies.rows.map((r) => r.id)).toEqual([seedA.companyId]);
+          const tasks = await client.query<{ readonly id: string; readonly title: string }>(
+            'SELECT id, title FROM opc.task WHERE id = $1',
+            [seedA.taskId],
+          );
+          expect(tasks.rows).toEqual([{ id: seedA.taskId, title: seedA.taskTitle }]);
+        });
+
+        // Bound to foreign tenant -> 0 visible rows AND cross-tenant INSERT rejected with 42501.
+        await withTransaction(persistentAppPool, async (client) => {
+          await client.query("SELECT set_config('app.company_id', $1, true)", [foreignCompanyId]);
+          const foreignCompanyCnt = await client.query<{ readonly cnt: number }>(
+            'SELECT count(*)::int AS cnt FROM opc.company',
+          );
+          expect(foreignCompanyCnt.rows[0]?.cnt).toBe(0);
+          const foreignTaskCnt = await client.query<{ readonly cnt: number }>(
+            'SELECT count(*)::int AS cnt FROM opc.task',
+          );
+          expect(foreignTaskCnt.rows[0]?.cnt).toBe(0);
+        });
+        await expectPgErrorCode(
+          withTransaction(persistentAppPool, async (client) => {
+            await client.query("SELECT set_config('app.company_id', $1, true)", [foreignCompanyId]);
+            await client.query(
+              `INSERT INTO opc.task (company_id, id, org_id, created_by_principal_id, title, status)
+               VALUES ($1, $2, $3, $4, 'Cross-Tenant Forgery On Restored DB', 'DRAFT')`,
+              [seedA.companyId, randomUUID(), seedA.rootOrgId, seedA.founderPrincipalId],
+            );
+          }),
+          '42501',
+        );
+        await expectPgErrorCode(
+          persistentAppPool.query('SELECT * FROM public.opc_schema_migrations'),
+          '42501',
+        );
+
+        // 7. Symmetric rollback proof on the handed-off restored DB: run 0011_rls_non_superuser_rollback.sql
+        //    as `opc_migrator`, re-create `opc.dr_handoff_default_acl_probe()` as `opc_migrator`, and prove
+        //    default PUBLIC EXECUTE is cleanly restored (`true` for opc_app, opc_runtime, public) while
+        //    both `opc_migrator` (function default ACL) and `opc_recovery` (all `pg_default_acl`) carry
+        //    zero stale `0011` default ACL entries!
+        await withTransaction(persistentMigratorPool, async (client) => {
+          await client.query(rollbackSql);
+        });
+
+        await persistentMigratorPool.query(
+          `CREATE FUNCTION opc.dr_handoff_default_acl_probe()
+           RETURNS integer
+           LANGUAGE sql
+           AS $$ SELECT 7 $$`,
+        );
+        try {
+          const postRollbackProbePrivs = await persistentMigratorPool.query<{
+            readonly app_base_exec: boolean;
+            readonly rt_base_exec: boolean;
+            readonly public_exec: boolean;
+          }>(
+            `SELECT
+               has_function_privilege('opc_app', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS app_base_exec,
+               has_function_privilege('opc_runtime', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS rt_base_exec,
+               has_function_privilege('public', 'opc.dr_handoff_default_acl_probe()', 'EXECUTE') AS public_exec`,
+          );
+          expect(postRollbackProbePrivs.rows[0]).toEqual({
+            app_base_exec: true,
+            rt_base_exec: true,
+            public_exec: true,
+          });
+        } finally {
+          await persistentMigratorPool.query(
+            'DROP FUNCTION IF EXISTS opc.dr_handoff_default_acl_probe()',
+          );
+        }
+
+        const postRollbackDefaultAcls = await dbaPersistentPool.query<{
+          readonly migrator_func_default_acls: number;
+          readonly recovery_remaining_default_acls: number;
+        }>(
+          `SELECT
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($1) AND d.defaclnamespace = 0 AND d.defaclobjtype = 'f') AS migrator_func_default_acls,
+             (SELECT count(*)::int FROM pg_default_acl d
+              WHERE d.defaclrole = to_regrole($2)) AS recovery_remaining_default_acls`,
+          [migratorRole, recoveryRole],
+        );
+        expect(postRollbackDefaultAcls.rows[0]).toEqual({
+          migrator_func_default_acls: 0,
+          recovery_remaining_default_acls: 0,
+        });
+      } finally {
+        await persistentRuntimePool?.end().catch(() => undefined);
+        await persistentAppPool?.end().catch(() => undefined);
+        await persistentMigratorPool?.end().catch(() => undefined);
+        await dbaPersistentPool?.end().catch(() => undefined);
+        await persistentRecoveryPool?.end().catch(() => undefined);
+        await recoveryAdminPool?.end().catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP DATABASE IF EXISTS "${persistentDbName}" WITH (FORCE)`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${runtimeSvcRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${appSvcRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`REVOKE CONNECT ON DATABASE postgres FROM "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`REVOKE SET ON PARAMETER session_replication_role FROM "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${recoveryRole}"`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${migratorRole}"`)
+          .catch(() => undefined);
+        await dropBaseRolesOnDisposableCluster(cluster);
+        await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+    180_000,
+  );
+
+  it(
+    'rehearses Section 6.3 Step 3 non-superuser former-owner privilege restoration after rollback with 100% 129/129 data parity',
+    async () => {
+      const cluster = getDisposableCluster();
+      const [rollbackSql, reportMarkdown] = await Promise.all([
+        readFile(ROLLBACK_SQL_PATH, 'utf8'),
+        readFile(REPORT_MD_PATH, 'utf8'),
+      ]);
+      await ensureTemplate1Extensions(cluster);
+
+      const suffix = randomBytes(6).toString('hex');
+      const legacyNonSuperRole = assertSafeIdentifier(
+        `opc_legacy_ns_${suffix}`,
+        'legacyNonSuperRole',
+      );
+      const migratorRole = assertSafeIdentifier(`opc_mig_ns_${suffix}`, 'migratorRole');
+      const recoveryRole = assertSafeIdentifier(`opc_rec_ns_${suffix}`, 'recoveryRole');
+      const legacyPassword = `leg_ns_${randomBytes(12).toString('hex')}`;
+      const migratorPassword = `mig_ns_${randomBytes(12).toString('hex')}`;
+      const recoveryPassword = `rec_ns_${randomBytes(12).toString('hex')}`;
+      const dbName = assertSafeIdentifier(`opc_ns_restore_${suffix}`, 'nsRestoreDbName');
+
+      const tempRoot = await mkdtemp(join(tmpdir(), 'opc-rls-nonsuper-restore-'));
+      let legacyInitialPool: PgPool | undefined;
+      let dbaTargetPool: PgPool | undefined;
+      let migratorPool: PgPool | undefined;
+      let legacyPreGrantPool: PgPool | undefined;
+      let legacyBlockedConnectPool: PgPool | undefined;
+      let legacyRestoredPool: PgPool | undefined;
+
+      try {
+        // 1. Provision strictly NON-SUPERUSER former owner (`rolsuper = false, rolbypassrls = false`),
+        //    plus opc_migrator, opc_recovery, opc_app, opc_runtime.
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE opc_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${legacyNonSuperRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${legacyPassword}'`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${migratorRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${migratorPassword}'`,
+        );
+        await cluster.adminPool.query(
+          `CREATE ROLE "${recoveryRole}" LOGIN NOSUPERUSER CREATEDB BYPASSRLS NOCREATEROLE NOREPLICATION PASSWORD '${recoveryPassword}'`,
+        );
+
+        await cluster.adminPool.query(
+          `CREATE DATABASE "${dbName}" OWNER "${legacyNonSuperRole}"`,
+        );
+
+        // 2. Connect as non-superuser former owner, verify rolsuper=false, apply pinned 0000..0010,
+        //    seed ALL 129/129 tables for BOTH Company A & Company B, and capture authoritative snapshot!
+        legacyInitialPool = createPgPool(
+          cluster.buildConnectionString(dbName, legacyNonSuperRole, legacyPassword),
+        );
+        const legacyRoleFlags = await legacyInitialPool.query<{
+          readonly active_user: string;
+          readonly rolsuper: boolean;
+          readonly rolbypassrls: boolean;
+        }>(
+          `SELECT current_user AS active_user, rolsuper, rolbypassrls
+           FROM pg_roles
+           WHERE rolname = current_user`,
+        );
+        expect(legacyRoleFlags.rows[0]).toEqual({
+          active_user: legacyNonSuperRole,
+          rolsuper: false,
+          rolbypassrls: false,
+        });
+
+        const baselineDir = join(tempRoot, 'baseline-0000-0010');
+        await stagePinnedPre0011BaselineMigrationsDir(baselineDir);
+        await runMigrations(legacyInitialPool, baselineDir);
+
+        const allTables = await listAllOpcBaseTables(legacyInitialPool);
+        expect(allTables).toHaveLength(129);
+        const bus = new CommandBus(legacyInitialPool);
+        const seedA = await seedAll129TablesForCompany(legacyInitialPool, bus, 'alpha');
+        const seedB = await seedAll129TablesForCompany(legacyInitialPool, bus, 'beta');
+
+        const preHandoffSnapshot = await captureAll129TenantSnapshot(
+          legacyInitialPool,
+          allTables,
+          seedA.companyId,
+          seedB.companyId,
+        );
+        expect(preHandoffSnapshot.size).toBe(129);
+        for (const tbl of allTables) {
+          const entry = preHandoffSnapshot.get(tbl)!;
+          expect(entry.countA, `pre-handoff Company A row count for opc.${tbl}`).toBeGreaterThanOrEqual(
+            1,
+          );
+          expect(entry.countB, `pre-handoff Company B row count for opc.${tbl}`).toBeGreaterThanOrEqual(
+            1,
+          );
+        }
+        await legacyInitialPool.end();
+        legacyInitialPool = undefined;
+
+        // 3. Execute §3.2-E Ownership Handoff (legacyNonSuperRole -> migratorRole), apply 0011,
+        //    then roll back 0011 cleanly as opc_migrator.
+        dbaTargetPool = createPgPool(cluster.buildConnectionString(dbName));
+        await dbaTargetPool.query(
+          `GRANT CONNECT ON DATABASE "${dbName}" TO "${migratorRole}", "${recoveryRole}"`,
+        );
+        const handoffSql = extractSection32eHandoffSql(
+          reportMarkdown,
+          dbName,
+          migratorRole,
+          recoveryRole,
+        );
+        await dbaTargetPool.query(handoffSql);
+
+        migratorPool = createPgPool(
+          cluster.buildConnectionString(dbName, migratorRole, migratorPassword),
+        );
+        const cutoverDir = join(tempRoot, 'cutover-with-0011');
+        const { baselineFiles } = await stageCutoverMigrationsWith0011Dir(cutoverDir);
+        const applyRes = await runMigrations(migratorPool, cutoverDir);
+        expect(applyRes.skipped).toEqual(baselineFiles);
+        expect(applyRes.applied).toEqual(['0011_rls_non_superuser.sql']);
+
+        await withTransaction(migratorPool, async (client) => {
+          await client.query(rollbackSql);
+        });
+
+        // 4. Negative proof BEFORE §6.3 Step 3: fresh connection as non-superuser former owner
+        //    lost implicit owner privileges after §3.2-E + 0011 PUBLIC revokes -> fails 42501!
+        legacyPreGrantPool = createPgPool(
+          cluster.buildConnectionString(dbName, legacyNonSuperRole, legacyPassword),
+        );
+        const preGrantErr = await expectPgErrorCode(
+          legacyPreGrantPool.query('SELECT count(*)::int AS cnt FROM opc.company'),
+          '42501',
+        );
+        expect(preGrantErr.message).toMatch(/permission denied for schema opc/i);
+        await legacyPreGrantPool.end();
+        legacyPreGrantPool = undefined;
+
+        // Also simulate a hardened deployment that revoked CONNECT ON DATABASE FROM PUBLIC:
+        await migratorPool.query(`REVOKE CONNECT ON DATABASE "${dbName}" FROM PUBLIC`);
+        legacyBlockedConnectPool = createPgPool(
+          cluster.buildConnectionString(dbName, legacyNonSuperRole, legacyPassword),
+        );
+        await expectPgErrorCode(legacyBlockedConnectPool.query('SELECT 1'), '42501');
+        await legacyBlockedConnectPool.end();
+        legacyBlockedConnectPool = undefined;
+
+        // 5. Execute the EXACT documented §6.3 Step 3 SQL block as `opc_migrator`!
+        const restorePrivilegesSql = extractSection63Step3PrivilegeRestoreSql(
+          reportMarkdown,
+          dbName,
+          legacyNonSuperRole,
+        );
+        await migratorPool.query(restorePrivilegesSql);
+
+        // 6. Mandatory fresh-connection smoke check + 100% 129/129 data parity as non-superuser former owner!
+        legacyRestoredPool = createPgPool(
+          cluster.buildConnectionString(dbName, legacyNonSuperRole, legacyPassword),
+        );
+        const restoredSmoke = await legacyRestoredPool.query<{
+          readonly active_user: string;
+          readonly rolsuper: boolean;
+          readonly rolbypassrls: boolean;
+          readonly company_cnt: number;
+          readonly migration_cnt: number;
+        }>(
+          `SELECT
+             current_user AS active_user,
+             (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS rolsuper,
+             (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS rolbypassrls,
+             (SELECT count(*)::int FROM opc.company) AS company_cnt,
+             (SELECT count(*)::int FROM public.opc_schema_migrations) AS migration_cnt`,
+        );
+        expect(restoredSmoke.rows[0]).toEqual({
+          active_user: legacyNonSuperRole,
+          rolsuper: false,
+          rolbypassrls: false,
+          company_cnt: 2,
+          migration_cnt: 11,
+        });
+
+        const seqRes = await legacyRestoredPool.query<{ readonly val: string }>(
+          `SELECT nextval('opc.capability_eval_order_seq')::text AS val`,
+        );
+        expect(BigInt(seqRes.rows[0]!.val)).toBeGreaterThanOrEqual(1n);
+
+        // Verify full mutable-table DML (`INSERT`, `UPDATE`, `DELETE`) on the restored non-superuser
+        // former-owner connection strictly inside a rollback-only transaction so the subsequent
+        // 129-table digest check preserves 100% byte-for-byte parity.
+        const dmlClient = await legacyRestoredPool.connect();
+        try {
+          await dmlClient.query('BEGIN');
+          const probeTaskId = randomUUID();
+          const insertRes = await dmlClient.query(
+            `INSERT INTO opc.task (company_id, id, org_id, created_by_principal_id, title, status)
+             VALUES ($1, $2, $3, $4, 'Former-Owner Restored DML Probe', 'DRAFT')`,
+            [seedA.companyId, probeTaskId, seedA.rootOrgId, seedA.founderPrincipalId],
+          );
+          expect(insertRes.rowCount).toBe(1);
+
+          const updateRes = await dmlClient.query(
+            `UPDATE opc.task
+                SET title = 'Former-Owner Restored DML Probe (Updated)'
+              WHERE company_id = $1 AND id = $2`,
+            [seedA.companyId, probeTaskId],
+          );
+          expect(updateRes.rowCount).toBe(1);
+
+          const deleteRes = await dmlClient.query(
+            `DELETE FROM opc.task
+              WHERE company_id = $1 AND id = $2`,
+            [seedA.companyId, probeTaskId],
+          );
+          expect(deleteRes.rowCount).toBe(1);
+        } finally {
+          await dmlClient.query('ROLLBACK').catch(() => undefined);
+          dmlClient.release();
+        }
+
+        const postRestoreSnapshot = await captureAll129TenantSnapshot(
+          legacyRestoredPool,
+          allTables,
+          seedA.companyId,
+          seedB.companyId,
+        );
+        expect(postRestoreSnapshot.size).toBe(129);
+        for (const tbl of allTables) {
+          expect(
+            postRestoreSnapshot.get(tbl),
+            `non-superuser former-owner post-rollback parity for opc.${tbl}`,
+          ).toEqual(preHandoffSnapshot.get(tbl));
+        }
+      } finally {
+        await legacyRestoredPool?.end().catch(() => undefined);
+        await legacyBlockedConnectPool?.end().catch(() => undefined);
+        await legacyPreGrantPool?.end().catch(() => undefined);
+        await legacyInitialPool?.end().catch(() => undefined);
+        await migratorPool?.end().catch(() => undefined);
+        await dbaTargetPool?.end().catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+          .catch(() => undefined);
+        await cluster.adminPool
+          .query(`DROP ROLE IF EXISTS "${legacyNonSuperRole}"`)
           .catch(() => undefined);
         await cluster.adminPool
           .query(`DROP ROLE IF EXISTS "${recoveryRole}"`)

@@ -21,17 +21,16 @@ import {
   assertNonNegativePgInt32,
   assertPositiveSafeInt,
   assertUuidString,
+  executeWithDeniedAudit,
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
-  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandHandlerOutput,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
   type LockedCommandTx,
-  type PartialAuthContextOverrides,
   type TrustedActorSnapshot,
 } from '@opc/kernel';
 import {
@@ -1137,64 +1136,6 @@ function mapLineageEdgeRow(row: RawLineageEdgeRow): CapabilityLineageEdgeView {
     createdByPrincipalId: principalId(row.created_by_principal_id),
     metadata: parseJsonRecord(row.metadata_json),
     createdAtIso: parseTimestampColumn(row.created_at, 'asset_lineage_edge.created_at').iso,
-  };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
-}
-
-type TenantRefTable =
-  | 'opc.organization'
-  | 'opc.capability_identity'
-  | 'opc.capability_version'
-  | 'opc.memory_identity';
-
-interface TenantRefCheck {
-  readonly table: TenantRefTable;
-  readonly id: string | null | undefined;
-}
-
-async function collectNestedCompanyContext(
-  client: PoolClient,
-  targetCompanyId: CompanyId,
-  refs: readonly TenantRefCheck[],
-): Promise<PartialAuthContextOverrides> {
-  const nestedCompanyIds: CompanyId[] = [];
-  for (const ref of refs) {
-    if (ref.id === undefined || ref.id === null) {
-      continue;
-    }
-    const res = await client.query<{ readonly company_id: string }>(
-      `SELECT company_id FROM ${ref.table} WHERE id = $1`,
-      [ref.id],
-    );
-    const found = res.rows[0];
-    if (found !== undefined) {
-      nestedCompanyIds.push(companyId(found.company_id));
-    }
-  }
-  if (nestedCompanyIds.length === 0) {
-    return {};
-  }
-  return {
-    resource: {
-      companyId: targetCompanyId,
-      nestedCompanyIds,
-    },
   };
 }
 
@@ -2740,28 +2681,9 @@ export async function registerCapabilityVersion(
           sourceMemoryRefs: prepared.sourceMemoryRefs,
           worstCaseCostMicroUsd: prepared.worstCaseCostMicroUsd.toString(),
         },
-        resolveAuthContext: async (tx) => {
-          const checks: TenantRefCheck[] = [
-            { table: 'opc.organization', id: prepared.requestedOrgId ?? null },
-            ...prepared.dependencies.map((depId): TenantRefCheck => ({
-              table: 'opc.capability_identity',
-              id: depId,
-            })),
-            ...prepared.sourceMemoryCheckIds.map((memId): TenantRefCheck => ({
-              table: 'opc.memory_identity',
-              id: memId,
-            })),
-            ...prepared.sourceCapabilityCheckIds.map((cId): TenantRefCheck => ({
-              table: 'opc.capability_identity',
-              id: cId,
-            })),
-            ...prepared.sourceCapabilityVersionCheckIds.map((vId): TenantRefCheck => ({
-              table: 'opc.capability_version',
-              id: vId,
-            })),
-          ];
-          return await collectNestedCompanyContext(tx.client, tx.companyId, checks);
-        },
+        resolveAuthContext: async (tx) => ({
+          resource: { companyId: tx.companyId },
+        }),
         handler: async (tx) =>
           await executeRegisterCapabilityVersionInTx(tx, prepared, setDeniedAudit),
       }),
@@ -3047,31 +2969,22 @@ export async function recordCapabilityEvaluation(
     },
     resolveAuthContext: async (tx) => {
       const verRes = await tx.client.query<{
-        readonly company_id: string;
         readonly producer_principal_id: string;
       }>(
-        'SELECT company_id, producer_principal_id FROM opc.capability_version WHERE id = $1',
-        [prepared.versionId],
+        'SELECT producer_principal_id FROM opc.capability_version WHERE company_id = $1 AND id = $2',
+        [tx.companyId, prepared.versionId],
       );
       const verRow = verRes.rows[0];
-      if (verRow === undefined) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Capability version not found or access denied',
-        );
-      }
-      if (verRow.company_id !== tx.companyId) {
-        return {
-          resource: {
-            companyId: tx.companyId,
-            nestedCompanyIds: [companyId(verRow.company_id)],
-          },
-        };
-      }
+      const primarySentinel = principalId('00000000-0000-0000-0000-000000000000');
+      const altSentinel = principalId('00000000-0000-0000-0000-000000000001');
+      const sentinelProducerId =
+        tx.actor.principalId === primarySentinel ? altSentinel : primarySentinel;
+
       return {
         resource: {
           companyId: tx.companyId,
-          producerPrincipalId: principalId(verRow.producer_principal_id),
+          producerPrincipalId:
+            verRow !== undefined ? principalId(verRow.producer_principal_id) : sentinelProducerId,
         },
       };
     },
@@ -3276,10 +3189,9 @@ export async function transitionCapabilityVersion(
           targetStatus: prepared.targetStatus,
           reason: prepared.reason,
         },
-        resolveAuthContext: async (tx) =>
-          await collectNestedCompanyContext(tx.client, tx.companyId, [
-            { table: 'opc.capability_version', id: prepared.versionId },
-          ]),
+        resolveAuthContext: async (tx) => ({
+          resource: { companyId: tx.companyId },
+        }),
         handler: async (tx) =>
           await transitionCapabilityVersionInTx(tx, input, setDeniedAudit),
       }),
@@ -3527,25 +3439,9 @@ export async function publishCapability(
           budgetCeilingMicroUsd: prepared.budgetCeilingOverride?.toString() ?? null,
           reason: prepared.reason,
         },
-        resolveAuthContext: async (tx) => {
-          const checks: TenantRefCheck[] = [
-            { table: 'opc.capability_version', id: prepared.versionId },
-          ];
-          if (prepared.expectedCapId !== null) {
-            checks.push({ table: 'opc.capability_identity', id: prepared.expectedCapId });
-          }
-          const verRes = await tx.client.query<{ readonly dependencies_json: unknown }>(
-            'SELECT dependencies_json FROM opc.capability_version WHERE id = $1',
-            [prepared.versionId],
-          );
-          const depIds = parseJsonStringArray(verRes.rows[0]?.dependencies_json);
-          for (const depId of depIds) {
-            if (UUID_PATTERN.test(depId)) {
-              checks.push({ table: 'opc.capability_identity', id: depId });
-            }
-          }
-          return await collectNestedCompanyContext(tx.client, tx.companyId, checks);
-        },
+        resolveAuthContext: async (tx) => ({
+          resource: { companyId: tx.companyId },
+        }),
         handler: async (tx) => await publishCapabilityInTx(tx, input, setDeniedAudit),
       }),
     bus,
@@ -3768,11 +3664,9 @@ export async function quarantineOrRevokeCapability(
       releaseAction: prepared.action,
       reason: prepared.reason,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.capability_identity', id: prepared.capId },
-        { table: 'opc.capability_version', id: prepared.requestedVersionId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => await quarantineOrRevokeCapabilityInTx(tx, input),
   });
 
@@ -3816,11 +3710,9 @@ export async function resolvePinnedCapability(
       pinnedVersionId,
       requireDispatchable,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.capability_identity', id: requestedCapId },
-        { table: 'opc.capability_version', id: pinnedVersionId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       let identityRow: RawCapabilityIdentityRow | null = null;
       if (requestedCapId !== null) {

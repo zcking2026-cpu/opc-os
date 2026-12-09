@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
   COMMAND_POLICY_REGISTRY,
@@ -309,12 +310,51 @@ export interface CommandBusOptions {
 
 const RECORDED_DENIED_AUDIT_ERRORS = new WeakSet<object>();
 
+interface ExternalDeniedAuditSlot {
+  entry: DeniedAuditEntry | null;
+  readonly onCaught?: ((error: unknown) => DeniedAuditEntry | null) | undefined;
+}
+
+const EXTERNAL_DENIED_AUDIT_ALS = new AsyncLocalStorage<ExternalDeniedAuditSlot>();
+
 /**
  * Returns true if `CommandBus` has already persisted a durable post-rollback `DENY` audit row
  * in `opc.audit_log` for this thrown error (preventing duplicate `DENY` rows in outer `onCaught` wrappers).
  */
 export function wasDeniedAuditRecorded(error: unknown): boolean {
   return typeof error === 'object' && error !== null && RECORDED_DENIED_AUDIT_ERRORS.has(error);
+}
+
+/**
+ * Runs a command workflow inside an `AsyncLocalStorage`-scoped denied-audit slot shared with
+ * `CommandBus`, ensuring handler-specific `targetType`/`targetId`/`metadata` entries are recorded
+ * ONCE post-rollback without double-writes or loss of domain audit context.
+ */
+export async function executeWithDeniedAudit<TResult>(
+  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
+  bus: CommandBus,
+  onCaught?: (error: unknown) => DeniedAuditEntry | null,
+): Promise<CommandExecutionResult<TResult>> {
+  const slot: ExternalDeniedAuditSlot = { entry: null, onCaught };
+  return await EXTERNAL_DENIED_AUDIT_ALS.run(slot, async () => {
+    try {
+      return await fn((entry) => {
+        slot.entry = entry;
+      });
+    } catch (error) {
+      if (!wasDeniedAuditRecorded(error)) {
+        const finalEntry = slot.entry ?? onCaught?.(error) ?? null;
+        slot.entry = null;
+        if (finalEntry !== null) {
+          await bus.recordDeniedAudit(finalEntry);
+          if (typeof error === 'object' && error !== null) {
+            RECORDED_DENIED_AUDIT_ERRORS.add(error);
+          }
+        }
+      }
+      throw error;
+    }
+  });
 }
 
 /**
@@ -833,6 +873,55 @@ export class CommandBus {
     };
   }
 
+  async #resolveAndRecordPostRollbackDeniedAudit(
+    error: unknown,
+    pendingDeniedAudit: { entry: DeniedAuditEntry | null },
+    context: {
+      readonly validCompanyId: CompanyId;
+      readonly validActorId: PrincipalId;
+      readonly command: CoreCommandName;
+      readonly deniedTargetType: string;
+      readonly deniedTargetId: string | null;
+      readonly deniedTargetMetadata: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
+    const externalEntry = externalSlot?.entry ?? null;
+    if (externalSlot !== undefined) {
+      externalSlot.entry = null;
+    }
+
+    let resolvedEntry: DeniedAuditEntry | null =
+      pendingDeniedAudit.entry ?? externalEntry ?? externalSlot?.onCaught?.(error) ?? null;
+
+    if (
+      resolvedEntry === null &&
+      error instanceof OpcError &&
+      (error.code === 'FORBIDDEN' || error.code === 'SEPARATION_OF_DUTIES_VIOLATION')
+    ) {
+      resolvedEntry = {
+        companyId: context.validCompanyId,
+        principalId: context.validActorId,
+        operation: context.command,
+        targetType: context.deniedTargetType,
+        targetId: context.deniedTargetId,
+        reason: error.message,
+        metadata: {
+          ...context.deniedTargetMetadata,
+          code: error.code,
+          handlerDenied: true,
+        },
+      };
+    }
+
+    if (resolvedEntry !== null) {
+      await this.recordDeniedAudit(resolvedEntry);
+      if (typeof error === 'object' && error !== null) {
+        RECORDED_DENIED_AUDIT_ERRORS.add(error);
+      }
+    }
+  }
+
   /**
    * Executes steps 1..4 of the CommandBus authorization, continuity/stop guard, external recovery
    * fencing, idempotency receipt lookup, and optional read-only `preflightCheck` inside a short
@@ -843,11 +932,17 @@ export class CommandBus {
     req: CommandPreflightRequest<TResult>,
   ): Promise<CommandPreflightResult<TResult>> {
     const prepared = this.#prepareCommandRequest(req);
+    const deniedTargetType = req.deniedAuditTarget?.targetType ?? 'principal';
+    const deniedTargetId =
+      req.deniedAuditTarget !== undefined
+        ? (req.deniedAuditTarget.targetId ?? null)
+        : prepared.validActorId;
+    const deniedTargetMetadata = req.deniedAuditTarget?.metadata ?? {};
 
     const runPreflightInTx = async (): Promise<CommandPreflightResult<TResult>> => {
       const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
       try {
-        return await withTransaction(
+        const result = await withTransaction(
           this.pool,
           async (client) => {
             const authStep = await this.#authorizeAndCheckReceiptInTx<TResult>(
@@ -867,19 +962,26 @@ export class CommandBus {
               await req.preflightCheck(authStep.tx);
             }
             return {
-              replayed: false,
+              replayed: false as const,
               requestHash: prepared.requestHash,
             };
           },
           req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
         );
-      } catch (error) {
-        if (pendingDeniedAudit.entry !== null) {
-          await this.recordDeniedAudit(pendingDeniedAudit.entry);
-          if (typeof error === 'object' && error !== null) {
-            RECORDED_DENIED_AUDIT_ERRORS.add(error);
-          }
+        const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
+        if (externalSlot !== undefined) {
+          externalSlot.entry = null;
         }
+        return result;
+      } catch (error) {
+        await this.#resolveAndRecordPostRollbackDeniedAudit(error, pendingDeniedAudit, {
+          validCompanyId: prepared.validCompanyId,
+          validActorId: prepared.validActorId,
+          command: req.command,
+          deniedTargetType,
+          deniedTargetId,
+          deniedTargetMetadata,
+        });
         throw error;
       }
     };
@@ -909,11 +1011,17 @@ export class CommandBus {
       requestHash,
       shouldTrackReceipt,
     } = prepared;
+    const deniedTargetType = req.deniedAuditTarget?.targetType ?? 'principal';
+    const deniedTargetId =
+      req.deniedAuditTarget !== undefined
+        ? (req.deniedAuditTarget.targetId ?? null)
+        : validActorId;
+    const deniedTargetMetadata = req.deniedAuditTarget?.metadata ?? {};
 
     const executeInTx = async (): Promise<CommandExecutionResult<TResult>> => {
       const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
       try {
-        return await withTransaction(
+        const result = await withTransaction(
           this.pool,
           async (client) => {
             const authStep = await this.#authorizeAndCheckReceiptInTx<TResult>(
@@ -994,13 +1102,20 @@ export class CommandBus {
           },
           req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
         );
-      } catch (error) {
-        if (pendingDeniedAudit.entry !== null) {
-          await this.recordDeniedAudit(pendingDeniedAudit.entry);
-          if (typeof error === 'object' && error !== null) {
-            RECORDED_DENIED_AUDIT_ERRORS.add(error);
-          }
+        const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
+        if (externalSlot !== undefined) {
+          externalSlot.entry = null;
         }
+        return result;
+      } catch (error) {
+        await this.#resolveAndRecordPostRollbackDeniedAudit(error, pendingDeniedAudit, {
+          validCompanyId,
+          validActorId,
+          command: req.command,
+          deniedTargetType,
+          deniedTargetId,
+          deniedTargetMetadata,
+        });
         throw error;
       }
     };

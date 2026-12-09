@@ -30,7 +30,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
-  wasDeniedAuditRecorded,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
@@ -734,23 +734,6 @@ function mapChangeDecisionRow(row: RawChangeDecisionRow): ChangeDecisionView {
     reason: row.reason,
     createdAtIso: parseTimestampColumn(row.created_at, 'change_decision.created_at').iso,
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 type TenantRefTable =

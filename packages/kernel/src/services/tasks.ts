@@ -4,7 +4,6 @@ import {
   assertRunTransition,
   assertStepTransition,
   assertTaskTransition,
-  evaluateCommandAuthorization,
   hasActiveGrant,
   type RunStatus,
   type StepStatus,
@@ -37,7 +36,6 @@ import {
   CommandBus,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
-  type DeniedAuditEntry,
   type LockedCommandTx,
 } from '../bus.js';
 import {
@@ -1411,24 +1409,24 @@ function stripInternalCheckpointMetadata(
   return rest;
 }
 
-async function resolveReferencedCompanyIds(
+async function assertTenantOwnedReferences(
   client: PoolClient,
+  targetCompanyId: CompanyId,
   table: 'opc.organization' | 'opc.envelope' | 'opc.principal',
   ids: readonly string[],
   label: string,
-): Promise<readonly CompanyId[]> {
+): Promise<void> {
   if (ids.length === 0) {
-    return [];
+    return;
   }
   const uniqueIds = [...new Set(ids)];
-  const res = await client.query<{ readonly id: string; readonly company_id: string }>(
-    `SELECT id, company_id FROM ${table} WHERE id = ANY($1::uuid[])`,
-    [uniqueIds],
+  const res = await client.query<{ readonly id: string }>(
+    `SELECT id FROM ${table} WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+    [targetCompanyId, uniqueIds],
   );
   if (res.rows.length !== uniqueIds.length) {
     throw new OpcError('NOT_FOUND_OR_FORBIDDEN', `${label} not found or access denied`);
   }
-  return res.rows.map((row) => companyId(row.company_id));
 }
 
 async function validateArtifactBelongsToTask(
@@ -1444,16 +1442,11 @@ async function validateArtifactBelongsToTask(
   const res = await client.query<{ readonly company_id: string; readonly task_id: string }>(
     `SELECT company_id, task_id
      FROM opc.artifact_version
-     WHERE id = $1`,
-    [validArtifactId],
+     WHERE company_id = $1 AND id = $2`,
+    [targetCompanyId, validArtifactId],
   );
   const row = res.rows[0];
   if (row === undefined) {
-    throw new OpcError('VALIDATION_ERROR', 'Referenced artifact_version does not exist', {
-      artifactId: validArtifactId,
-    });
-  }
-  if (row.company_id !== targetCompanyId) {
     throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Artifact not found or access denied');
   }
   if (row.task_id !== targetTaskId) {
@@ -1664,16 +1657,19 @@ export async function createTask(
         acceptanceCriteria: s.acceptanceCriteria,
       })),
     },
-    resolveAuthContext: async (tx) => {
-      const nestedCompanyIds: CompanyId[] = [];
+    resolveAuthContext: async (tx) => ({
+      resource: {
+        companyId: tx.companyId,
+      },
+    }),
+    handler: async (tx) => {
       if (requestedOrgId !== undefined && requestedOrgId !== null) {
-        nestedCompanyIds.push(
-          ...(await resolveReferencedCompanyIds(
-            tx.client,
-            'opc.organization',
-            [requestedOrgId],
-            'Organization',
-          )),
+        await assertTenantOwnedReferences(
+          tx.client,
+          tx.companyId,
+          'opc.organization',
+          [requestedOrgId],
+          'Organization',
         );
       }
 
@@ -1691,34 +1687,21 @@ export async function createTask(
         }
       }
 
-      nestedCompanyIds.push(
-        ...(await resolveReferencedCompanyIds(
-          tx.client,
-          'opc.envelope',
-          envelopeIdsToCheck,
-          'Envelope',
-        )),
+      await assertTenantOwnedReferences(
+        tx.client,
+        tx.companyId,
+        'opc.envelope',
+        envelopeIdsToCheck,
+        'Envelope',
       );
-      nestedCompanyIds.push(
-        ...(await resolveReferencedCompanyIds(
-          tx.client,
-          'opc.principal',
-          principalIdsToCheck,
-          'Principal',
-        )),
+      await assertTenantOwnedReferences(
+        tx.client,
+        tx.companyId,
+        'opc.principal',
+        principalIdsToCheck,
+        'Principal',
       );
 
-      if (nestedCompanyIds.length === 0) {
-        return {};
-      }
-      return {
-        resource: {
-          companyId: tx.companyId,
-          nestedCompanyIds,
-        },
-      };
-    },
-    handler: async (tx) => {
       const targetTaskId = requestedTaskId ?? taskId(randomUUID());
       if (requestedTaskId !== null) {
         const dupTask = await tx.client.query<{ readonly id: string }>(
@@ -2123,9 +2106,7 @@ export async function claimStep(
       ? assertPositiveSafeInt(input.expectedStepVersion, 'expectedStepVersion')
       : undefined;
 
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    const execResult = await bus.execute<ClaimStepResult>({
+  const execResult = await bus.execute<ClaimStepResult>({
       command: 'ClaimStep',
       companyId: input.companyId,
       actorPrincipalId: input.actorPrincipalId,
@@ -2200,7 +2181,7 @@ export async function claimStep(
         );
         if (principalBlockRes.rows[0]?.claims_blocked === true) {
           const reason = 'Principal is drained and blocked from claiming new steps';
-          deniedAuditEntry = {
+          tx.recordPostRollbackDeniedAudit?.({
             companyId: tx.companyId,
             principalId: tx.actor.principalId,
             operation: 'ClaimStep',
@@ -2212,7 +2193,7 @@ export async function claimStep(
               stepId: validStepId,
               claimsBlocked: true,
             },
-          };
+          });
           throw new OpcError('FORBIDDEN', reason, {
             principalId: tx.actor.principalId,
           });
@@ -2871,12 +2852,6 @@ export async function claimStep(
         canaryProposalId: execResult.result.canaryProposalId ?? null,
       },
     };
-  } catch (error) {
-    if (deniedAuditEntry !== null) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 /**
@@ -3816,23 +3791,6 @@ export async function verifyStep(
       ...(expectedResultId !== undefined ? { expectedResultId } : {}),
     },
     resolveAuthContext: async (tx) => {
-      const stepRow = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.step WHERE id = $1',
-          [validStepId],
-        )
-      ).rows[0];
-      if (stepRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
-      }
-
-      const stepCompanyId = companyId(stepRow.company_id);
-      if (stepCompanyId !== tx.companyId) {
-        return {
-          resource: { companyId: stepCompanyId },
-        };
-      }
-
       const latestResult = (
         await tx.client.query<{ readonly producer_principal_id: string }>(
           `SELECT producer_principal_id
@@ -3843,30 +3801,18 @@ export async function verifyStep(
           [tx.companyId, validStepId],
         )
       ).rows[0];
-      if (latestResult === undefined) {
-        // Verify base command permissions & stop state before reporting missing step_result.
-        const preAuth = evaluateCommandAuthorization({
-          command: 'VerifyStep',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: {
-            companyId: stepCompanyId,
-            producerPrincipalId: principalId('00000000-0000-0000-0000-000000000000'),
-          },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('INVALID_STATE_TRANSITION', 'Step has no submitted result to verify', {
-          stepId: validStepId,
-        });
-      }
+      const primarySentinel = principalId('00000000-0000-0000-0000-000000000000');
+      const altSentinel = principalId('00000000-0000-0000-0000-000000000001');
+      const sentinelProducerId =
+        tx.actor.principalId === primarySentinel ? altSentinel : primarySentinel;
 
       return {
         resource: {
-          companyId: stepCompanyId,
-          producerPrincipalId: principalId(latestResult.producer_principal_id),
+          companyId: tx.companyId,
+          producerPrincipalId:
+            latestResult !== undefined
+              ? principalId(latestResult.producer_principal_id)
+              : sentinelProducerId,
         },
       };
     },
@@ -5460,61 +5406,11 @@ export async function replanTask(
         ? { replanRequestDigest: input.replanRequestDigest }
         : {}),
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.task WHERE id = $1',
-          [validTaskId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-      }
-
-      const envelopeIdsToCheck: string[] = [];
-      const principalIdsToCheck: string[] = [];
-      if (proposerPrincipalId !== null) {
-        principalIdsToCheck.push(proposerPrincipalId);
-      }
-      for (const u of updateSteps) {
-        if (u.envelopeId !== undefined && u.envelopeId !== null) {
-          envelopeIdsToCheck.push(u.envelopeId);
-        }
-        if (u.assignedPrincipalId !== undefined && u.assignedPrincipalId !== null) {
-          principalIdsToCheck.push(u.assignedPrincipalId);
-        }
-      }
-      for (const s of addSteps) {
-        if (s.envelopeId !== null) {
-          envelopeIdsToCheck.push(s.envelopeId);
-        }
-        if (s.assignedPrincipalId !== null) {
-          principalIdsToCheck.push(s.assignedPrincipalId);
-        }
-      }
-
-      const nestedCompanyIds: CompanyId[] = [
-        ...(await resolveReferencedCompanyIds(
-          tx.client,
-          'opc.envelope',
-          envelopeIdsToCheck,
-          'Envelope',
-        )),
-        ...(await resolveReferencedCompanyIds(
-          tx.client,
-          'opc.principal',
-          principalIdsToCheck,
-          'Principal',
-        )),
-      ];
-
-      return {
-        resource: {
-          companyId: companyId(row.company_id),
-          ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
-        },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: {
+        companyId: tx.companyId,
+      },
+    }),
     handler: async (tx) => {
       if (tx.actor.kind !== 'human') {
         throw new OpcError('FORBIDDEN', 'Only human principals can replan tasks', {
@@ -5554,6 +5450,40 @@ export async function replanTask(
       if (taskRow === undefined) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
       }
+
+      const envelopeIdsToCheck: string[] = [];
+      const principalIdsToCheck: string[] = [proposerPrincipalId];
+      for (const u of updateSteps) {
+        if (u.envelopeId !== undefined && u.envelopeId !== null) {
+          envelopeIdsToCheck.push(u.envelopeId);
+        }
+        if (u.assignedPrincipalId !== undefined && u.assignedPrincipalId !== null) {
+          principalIdsToCheck.push(u.assignedPrincipalId);
+        }
+      }
+      for (const s of addSteps) {
+        if (s.envelopeId !== null) {
+          envelopeIdsToCheck.push(s.envelopeId);
+        }
+        if (s.assignedPrincipalId !== null) {
+          principalIdsToCheck.push(s.assignedPrincipalId);
+        }
+      }
+
+      await assertTenantOwnedReferences(
+        tx.client,
+        tx.companyId,
+        'opc.envelope',
+        envelopeIdsToCheck,
+        'Envelope',
+      );
+      await assertTenantOwnedReferences(
+        tx.client,
+        tx.companyId,
+        'opc.principal',
+        principalIdsToCheck,
+        'Principal',
+      );
 
       const currentVersion = parseSafeIntColumn(taskRow.version, 'task.version');
       if (currentVersion !== expectedVersion || taskRow.plan_version !== expectedPlanVersion) {
@@ -6438,18 +6368,9 @@ export async function pauseTask(
       expectedVersion,
       reason,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.task WHERE id = $1',
-          [validTaskId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-      }
-      return { resource: { companyId: companyId(row.company_id) } };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       if (tx.actor.kind !== 'human') {
         throw new OpcError('FORBIDDEN', 'Only human principals can pause tasks', {
@@ -6571,18 +6492,9 @@ export async function resumeTask(
       expectedVersion,
       reason,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.task WHERE id = $1',
-          [validTaskId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-      }
-      return { resource: { companyId: companyId(row.company_id) } };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       if (tx.actor.kind !== 'human') {
         throw new OpcError('FORBIDDEN', 'Only human principals can resume tasks', {

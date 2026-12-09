@@ -26,16 +26,14 @@ import {
   assertNonNegativeSafeInt,
   assertPositiveSafeInt,
   delegateEnvelopeInTx,
+  executeWithDeniedAudit,
   generateApiToken,
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
-  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
-  type DeniedAuditEntry,
-  type PartialAuthContextOverrides,
 } from '@opc/kernel';
 import {
   OpcError,
@@ -186,7 +184,6 @@ export interface ProposeBlueprintInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
-  readonly blueprintId?: BlueprintId;
   readonly blueprintKey: string;
   readonly homeOrgId: OrgId;
   readonly roleRef: string;
@@ -218,7 +215,6 @@ export interface CompileManifestInput {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
   readonly blueprintId: BlueprintId;
-  readonly manifestId?: ManifestId;
   readonly manifestKey?: string;
   readonly authorizedGrants?: readonly string[];
   readonly trialBudgetCapMicroUsd?: MicroUsd;
@@ -240,7 +236,6 @@ export interface StartManifestTrialInput {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
   readonly manifestId: ManifestId;
-  readonly agentPrincipalId?: PrincipalId;
   readonly agentName: string;
   readonly parentEnvelopeId?: EnvelopeId | null;
   readonly trialBudgetCapMicroUsd?: MicroUsd;
@@ -409,18 +404,6 @@ interface RawAgentPrincipalRow {
   readonly agent_lifecycle: AgentLifecycle | null;
   readonly active: boolean;
   readonly version: string | number;
-}
-
-type TenantLookupTable =
-  | 'opc.organization'
-  | 'opc.principal'
-  | 'opc.envelope'
-  | 'opc.agent_blueprint_version'
-  | 'opc.agent_manifest_version';
-
-interface TenantLookupSpec {
-  readonly table: TenantLookupTable;
-  readonly id: string | null | undefined;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -713,53 +696,6 @@ function mapManifestRow(row: RawManifestRow): AgentManifestView {
       row.revoker_principal_id !== null ? principalId(row.revoker_principal_id) : null,
     createdAtIso: parseTimestampColumn(row.created_at, 'agent_manifest_version.created_at').iso,
     updatedAtIso: parseTimestampColumn(row.updated_at, 'agent_manifest_version.updated_at').iso,
-  };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
-}
-
-async function collectNestedCompanyAuthContext(
-  client: PoolClient,
-  targetCompanyId: CompanyId,
-  refs: readonly TenantLookupSpec[],
-): Promise<PartialAuthContextOverrides> {
-  const nestedCompanyIds: CompanyId[] = [];
-  for (const ref of refs) {
-    if (ref.id === undefined || ref.id === null) {
-      continue;
-    }
-    const res = await client.query<{ readonly company_id: string }>(
-      `SELECT company_id FROM ${ref.table} WHERE id = $1`,
-      [ref.id],
-    );
-    const found = res.rows[0];
-    if (found !== undefined) {
-      nestedCompanyIds.push(companyId(found.company_id));
-    }
-  }
-  if (nestedCompanyIds.length === 0) {
-    return {};
-  }
-  return {
-    resource: {
-      companyId: targetCompanyId,
-      nestedCompanyIds,
-    },
   };
 }
 
@@ -1342,8 +1278,6 @@ export async function proposeBlueprint(
   bus: CommandBus,
   input: ProposeBlueprintInput,
 ): Promise<CommandExecutionResult<AgentBlueprintView>> {
-  const requestedBlueprintId =
-    input.blueprintId !== undefined ? blueprintId(input.blueprintId) : null;
   const blueprintKey = assertNonEmptyText(input.blueprintKey, 'blueprintKey');
   const homeOrgId = orgId(input.homeOrgId);
   const roleRef = assertNonEmptyText(input.roleRef, 'roleRef');
@@ -1377,7 +1311,7 @@ export async function proposeBlueprint(
       idempotencyKey: input.idempotencyKey,
       payload: {
         action: 'propose_blueprint',
-        blueprintId: requestedBlueprintId,
+        blueprintId: null,
         blueprintKey,
         homeOrgId,
         roleRef,
@@ -1393,23 +1327,11 @@ export async function proposeBlueprint(
         retirementRuleRef,
         trialBudgetCapMicroUsd: trialBudgetCap !== null ? trialBudgetCap.toString() : null,
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.organization', id: homeOrgId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
-        const assignedBlueprintId = requestedBlueprintId ?? blueprintId(randomUUID());
-        if (requestedBlueprintId !== null) {
-          const dupCheck = await tx.client.query<{ readonly id: string }>(
-            'SELECT id FROM opc.agent_blueprint_version WHERE id = $1',
-            [assignedBlueprintId],
-          );
-          if (dupCheck.rows.length > 0) {
-            throw new OpcError('CONFLICT_CAS', 'Blueprint ID already exists', {
-              blueprintId: assignedBlueprintId,
-            });
-          }
-        }
+        const assignedBlueprintId = blueprintId(randomUUID());
 
         const orgRow = (
           await tx.client.query<{ readonly id: string; readonly status: string }>(
@@ -1575,10 +1497,9 @@ export async function reviewBlueprint(
         expectedStateVersion,
         notes,
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.agent_blueprint_version', id: targetBlueprintId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         const bpRow = await lockBlueprintForUpdate(tx.client, tx.companyId, targetBlueprintId);
         const actualStateVersion = parseSafeIntColumn(
@@ -1706,7 +1627,6 @@ export async function compileManifest(
   input: CompileManifestInput,
 ): Promise<CommandExecutionResult<AgentManifestView>> {
   const targetBlueprintId = blueprintId(input.blueprintId);
-  const requestedManifestId = input.manifestId !== undefined ? manifestId(input.manifestId) : null;
   const requestedManifestKey =
     input.manifestKey !== undefined ? assertNonEmptyText(input.manifestKey, 'manifestKey') : null;
   const authorizedGrants =
@@ -1727,29 +1647,17 @@ export async function compileManifest(
       payload: {
         action: 'compile_manifest',
         blueprintId: targetBlueprintId,
-        manifestId: requestedManifestId,
+        manifestId: null,
         manifestKey: requestedManifestKey,
         authorizedGrants: authorizedGrants ?? null,
         trialBudgetCapMicroUsd:
           requestedTrialCap !== undefined ? requestedTrialCap.toString() : null,
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.agent_blueprint_version', id: targetBlueprintId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
-        const assignedManifestId = requestedManifestId ?? manifestId(randomUUID());
-        if (requestedManifestId !== null) {
-          const dupCheck = await tx.client.query<{ readonly id: string }>(
-            'SELECT id FROM opc.agent_manifest_version WHERE id = $1',
-            [assignedManifestId],
-          );
-          if (dupCheck.rows.length > 0) {
-            throw new OpcError('CONFLICT_CAS', 'Manifest ID already exists', {
-              manifestId: assignedManifestId,
-            });
-          }
-        }
+        const assignedManifestId = manifestId(randomUUID());
 
         const bpRow = await lockBlueprintForUpdate(tx.client, tx.companyId, targetBlueprintId);
         if (bpRow.state !== 'APPROVED') {
@@ -1967,10 +1875,9 @@ export async function evaluateManifest(
         rubricRef,
         summary: summaryObj,
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.agent_manifest_version', id: targetManifestId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         const { blueprint: bpRow, manifest: mRow } = await lockBlueprintAndManifestForUpdate(
           tx.client,
@@ -2120,8 +2027,6 @@ export async function startManifestTrial(
   input: StartManifestTrialInput,
 ): Promise<CommandExecutionResult<StartManifestTrialResult>> {
   const targetManifestId = manifestId(input.manifestId);
-  const requestedAgentId =
-    input.agentPrincipalId !== undefined ? principalId(input.agentPrincipalId) : null;
   const agentName = assertNonEmptyText(input.agentName, 'agentName');
   const parentEnvId =
     input.parentEnvelopeId !== undefined && input.parentEnvelopeId !== null
@@ -2143,18 +2048,16 @@ export async function startManifestTrial(
     payload: {
       action: 'start_manifest_trial',
       manifestId: targetManifestId,
-      agentPrincipalId: requestedAgentId,
+      agentPrincipalId: null,
       agentName,
       parentEnvelopeId: parentEnvId,
       trialBudgetCapMicroUsd: requestedCap !== undefined ? requestedCap.toString() : null,
       issueApiToken,
       tokenLabel: issueApiToken ? tokenLabel : null,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.agent_manifest_version', id: targetManifestId },
-        { table: 'opc.envelope', id: parentEnvId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       // Non-locking lookups to determine canonical lock targets before locking.
       const manifestRef = (
@@ -2287,18 +2190,7 @@ export async function startManifestTrial(
       }
       const effectiveTrialCap = requestedCap ?? manifestCap;
 
-      const assignedAgentId = requestedAgentId ?? principalId(randomUUID());
-      if (requestedAgentId !== null) {
-        const dupPrincipal = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.principal WHERE id = $1',
-          [assignedAgentId],
-        );
-        if (dupPrincipal.rows.length > 0) {
-          throw new OpcError('CONFLICT_CAS', 'Principal ID already exists', {
-            principalId: assignedAgentId,
-          });
-        }
-      }
+      const assignedAgentId = principalId(randomUUID());
 
       const assignedOrgId = orgId(bpRow.home_org_id);
       await tx.client.query(
@@ -2422,11 +2314,9 @@ export async function activateManifest(
         expectedStateVersion,
         agentPrincipalId: requestedAgentId ?? null,
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.agent_manifest_version', id: targetManifestId },
-          { table: 'opc.principal', id: requestedAgentId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         // Canonical lock order: company_guard (held) -> agent_blueprint_version -> agent_manifest_version
         // -> principal -> agent_instance_binding.
@@ -2565,6 +2455,9 @@ export async function activateManifest(
         ).rows;
 
         if (requestedAgentId !== undefined) {
+          if (principalRows.length === 0) {
+            throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Agent principal not found or access denied');
+          }
           const matchedBinding = bindingRows.find((b) => b.principal_id === requestedAgentId);
           if (matchedBinding === undefined) {
             throw new OpcError(
@@ -2706,10 +2599,9 @@ export async function deprecateManifest(
       expectedStateVersion: expectedStateVersion ?? null,
       reason,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.agent_manifest_version', id: targetManifestId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const { manifest: mRow } = await lockBlueprintAndManifestForUpdate(
         tx.client,
@@ -2786,10 +2678,9 @@ export async function retireManifest(
       expectedStateVersion: expectedStateVersion ?? null,
       reason,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.agent_manifest_version', id: targetManifestId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const { manifest: mRow } = await lockBlueprintAndManifestForUpdate(
         tx.client,
@@ -2892,10 +2783,9 @@ export async function revokeManifest(
       expectedStateVersion: expectedStateVersion ?? null,
       reason,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.agent_manifest_version', id: targetManifestId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       // Non-locking lookup of bound principals first so task -> step -> run -> lease locks precede blueprint -> manifest -> binding.
       const boundPrincipalLookup = await tx.client.query<{ readonly principal_id: string }>(
@@ -3067,10 +2957,9 @@ export async function listBlueprints(
       state: input.state ?? null,
       homeOrgId: filterHomeOrgId ?? null,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.organization', id: filterHomeOrgId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const params: unknown[] = [tx.companyId];
       const conditions: string[] = ['company_id = $1'];
@@ -3133,10 +3022,9 @@ export async function listManifests(
       blueprintId: filterBlueprintId ?? null,
       state: input.state ?? null,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.agent_blueprint_version', id: filterBlueprintId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const params: unknown[] = [tx.companyId];
       const conditions: string[] = ['company_id = $1'];
@@ -3194,10 +3082,9 @@ export async function inspectRetirementReadiness(
       agentPrincipalId: targetAgentId,
       unknownDependencies,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.principal', id: targetAgentId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const principalRes = await tx.client.query<RawAgentPrincipalRow>(
         `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
@@ -3281,10 +3168,9 @@ export async function transitionAgentLifecycle(
       reason,
       unknownDependencies,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.principal', id: targetAgentId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       // Canonical lock order: company_guard (held) -> organization -> agent_quota_policy -> envelope
       // -> task -> step -> run -> lease -> agent_request_ticket -> dispatch_attempt -> reservation

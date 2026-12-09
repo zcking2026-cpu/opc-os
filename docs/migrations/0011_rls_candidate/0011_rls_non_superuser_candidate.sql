@@ -95,6 +95,14 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA opc REVOKE ALL ON TABLES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA opc GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO opc_app, opc_runtime;
 ALTER DEFAULT PRIVILEGES IN SCHEMA opc REVOKE ALL ON SEQUENCES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA opc GRANT USAGE, SELECT ON SEQUENCES TO opc_app, opc_runtime;
+-- Owner-wide (intentionally NOT `IN SCHEMA opc`) default function privilege hardening (CrossVerify F-006):
+-- PostgreSQL grants `EXECUTE` on newly created functions to `PUBLIC` by built-in global default.
+-- A schema-scoped `ALTER DEFAULT PRIVILEGES IN SCHEMA opc REVOKE ALL ON FUNCTIONS FROM PUBLIC;`
+-- does NOT suppress that built-in global `PUBLIC` `EXECUTE` grant; only owner-wide
+-- `ALTER DEFAULT PRIVILEGES REVOKE ALL ON FUNCTIONS FROM PUBLIC;` prevents future functions
+-- created by the migration owner role (e.g., `opc_migrator`) from becoming implicitly executable
+-- by `opc_app` or `opc_runtime` via `PUBLIC`.
+ALTER DEFAULT PRIVILEGES REVOKE ALL ON FUNCTIONS FROM PUBLIC;
 
 -- Protect schema migration history table from non-migrator tampering.
 DO $$
@@ -462,7 +470,7 @@ $$;
 -- 6.10 Companies with blocked-step diagnostic candidates (`#diagnoseBlockedReadySteps`)
 -- Unlike `runtime_list_ready_step_company_ids()`, intentionally INCLUDES paused tasks (`t.paused = true`)
 -- and continuity-degraded companies (`SAFE_STOP` / `READ_ONLY` / `CORE_ONLY`) so blocked-step diagnostics
--- (`apps/server/src/background-runtime.ts:9557-9710`) can evaluate `TASK_PAUSED` and `CONTINUITY_DEGRADED`
+-- (`apps/server/src/background-runtime.ts:11070-11338`) can evaluate `TASK_PAUSED` and `CONTINUITY_DEGRADED`
 -- inside per-company RLS transactions.
 CREATE OR REPLACE FUNCTION opc.runtime_list_diagnostic_company_ids()
 RETURNS TABLE (company_id uuid)
@@ -601,6 +609,7 @@ DECLARE
   v_missing_rls integer;
   v_missing_policy integer;
   v_non_tenant_fks integer;
+  v_base_roles integer;
   v_unsafe_roles integer;
   v_runtime_helpers integer;
 BEGIN
@@ -673,6 +682,17 @@ BEGIN
   END IF;
 
   SELECT count(*)::integer
+    INTO v_base_roles
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname IN ('opc_app', 'opc_runtime');
+
+  IF v_base_roles <> 2 THEN
+    RAISE EXCEPTION
+      'RLS candidate verification failed: expected exactly 2 base roles (opc_app, opc_runtime), found %',
+      v_base_roles;
+  END IF;
+
+  SELECT count(*)::integer
     INTO v_unsafe_roles
     FROM pg_catalog.pg_roles r
     WHERE r.rolname IN ('opc_app', 'opc_runtime')
@@ -682,11 +702,12 @@ BEGIN
         OR r.rolcreatedb = true
         OR r.rolcreaterole = true
         OR r.rolreplication = true
+        OR r.rolinherit = true
       );
 
   IF v_unsafe_roles <> 0 THEN
     RAISE EXCEPTION
-      'RLS candidate verification failed: % base role(s) carry forbidden elevated privileges',
+      'RLS candidate verification failed: % base role(s) carry forbidden elevated privileges or INHERIT',
       v_unsafe_roles;
   END IF;
 
