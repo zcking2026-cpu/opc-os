@@ -48,6 +48,36 @@ export interface EvolutionLabTabProps {
   ) => Promise<boolean>;
 }
 
+function formatTrafficCapPreviewPercent(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return formatBpsPercent(0);
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return '请输入 0–10000 整数 bps';
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num > 10_000) {
+    return `${formatBpsPercent(trimmed)}（超出 100.00% 上限）`;
+  }
+  return formatBpsPercent(trimmed);
+}
+
+function formatCostCapPreviewUsd(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) {
+    return '请输入非负整数 µUSD';
+  }
+  const formatted = formatMicroUsdString(trimmed);
+  const match = /^(-?\$\d+)\.(\d{6})$/.exec(formatted);
+  if (match === null) {
+    return formatted;
+  }
+  const trimmedFrac = match[2]!.replace(/0+$/, '');
+  const displayFrac = trimmedFrac.length < 2 ? trimmedFrac.padEnd(2, '0') : trimmedFrac;
+  return `${match[1]}.${displayFrac}`;
+}
+
 export function EvolutionLabTab(props: EvolutionLabTabProps) {
   function defaultDecisionReason(decision: ChangeDecisionDtoType): string {
     return `Governance ${decision} via Console v1.3`;
@@ -218,25 +248,49 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
               onChange={(e) => setTouchedPathsCsv(e.target.value)}
             />
           </label>
-          <label className="field">
-            <span>trafficCapBps</span>
-            <input
-              type="number"
-              min={0}
-              max={10000}
-              value={trafficCapBpsInput}
-              onChange={(e) => setTrafficCapBpsInput(e.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>Cost Cap (µUSD)</span>
-            <input
-              type="text"
-              value={costCapInput}
-              onChange={(e) => setCostCapInput(e.target.value)}
-            />
-          </label>
-          <label className="field" style={{ flex: 1, minWidth: '280px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+            <label className="field">
+              <span>trafficCapBps</span>
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                value={trafficCapBpsInput}
+                onChange={(e) => setTrafficCapBpsInput(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="evolution-traffic-cap-preview"
+              style={{
+                fontSize: '11px',
+                color: 'var(--ds-text-secondary, #475569)',
+                fontWeight: 500,
+              }}
+            >
+              当前流量上限：{formatTrafficCapPreviewPercent(trafficCapBpsInput)}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+            <label className="field">
+              <span>Cost Cap (µUSD)</span>
+              <input
+                type="text"
+                value={costCapInput}
+                onChange={(e) => setCostCapInput(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="evolution-cost-cap-preview"
+              style={{
+                fontSize: '11px',
+                color: 'var(--ds-text-secondary, #475569)',
+                fontWeight: 500,
+              }}
+            >
+              折合美元：{formatCostCapPreviewUsd(costCapInput)}
+            </span>
+          </div>
+          <label className="field" style={{ flex: 1, minWidth: 'min(100%, 280px)' }}>
             <span>Unified Diff (Optional — inspected by Firewall)</span>
             <textarea
               rows={2}
@@ -414,7 +468,9 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
         </div>
 
         {experiments.length === 0 ? (
-          <div className="empty-state">No A/B/C controlled experiments created yet.</div>
+          <div className="empty-state" data-testid="evolution-experiments-empty-guidance">
+            暂无 A/B/C 实验：请通过已授权接口 POST /api/experiments 创建实验草稿（需提供 name、protocolHash、datasetRef、holdoutHash、rubricHash），并注册 BASELINE 与 VARIANT 实验组后再进行对比评估。
+          </div>
         ) : (
           <>
             {experimentDetail !== null && (

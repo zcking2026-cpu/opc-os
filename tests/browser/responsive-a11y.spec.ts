@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
@@ -116,6 +117,7 @@ type AxePageArg = ConstructorParameters<typeof AxeBuilder>[0]['page'];
 interface ComputedStyleLike {
   readonly visibility: string;
   readonly display: string;
+  readonly color: string;
   readonly outlineStyle: string;
   readonly outlineWidth: string;
   readonly outlineColor: string;
@@ -914,6 +916,16 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
             await expect(page.locator('.conv-center-header .conv-tablet-rail-toggle')).toBeHidden();
           }
 
+          // 2d-desktop. Regression (UX-531-06): #/ops/models Quality / Latency cells display explicit scales while preserving Model Gateway Catalog tab
+          if (vp.id === 'desktop-1440' && r.id === 'ops-models' && !BASELINE_AUDIT_MODE) {
+            const catalogTab = page.getByRole('tab', { name: /Model Gateway Catalog/ });
+            await expect(catalogTab).toBeVisible({ timeout: 10_000 });
+            const firstModelRow = page.locator('.ds-table tbody tr').first();
+            await expect(firstModelRow).toBeVisible({ timeout: 10_000 });
+            await expect(firstModelRow).toContainText(/质量分\s+\d+\/100/);
+            await expect(firstModelRow).toContainText(/延迟\s+\d+\s*ms/);
+          }
+
           // 2d. Verify scrollable DataTable keyboard Tab focus indicator, genuine horizontal scroll containment & unclipped primary controls on <= 768px (#/ops/models)
           if (
             !BASELINE_AUDIT_MODE &&
@@ -1505,6 +1517,401 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
       } finally {
         await ctx.close();
       }
+    }
+  });
+
+  test('Batch 5.3.1 Deep UX Regression Matrix: UX-531-01 (DR Drill), UX-531-02 (Capabilities Contrast & Failed MCP), UX-531-03 (Evolution Live Previews), UX-531-06 (Models Scale), UX-531-07 (Memory Hints & Empty CTA)', async () => {
+    test.skip(
+      BASELINE_AUDIT_MODE,
+      'Strict Batch 5.3.1 UX regression assertions run outside baseline audit mode',
+    );
+
+    const desktopCtx = await createGuardedContext(browser, opcApp.origin, {
+      width: 1440,
+      height: 900,
+    });
+    try {
+      await authenticateContext(desktopCtx, opcApp.origin, opcApp.founderToken);
+      const page = await desktopCtx.newPage();
+
+      // 1. UX-531-01: #/ops/system with 0 backups -> Execute DR Drill disabled, backup guidance + Fence Old Site warning + Replay task helper visible
+      await page.goto(`${opcApp.origin}/#/ops/system`, { waitUntil: 'networkidle' });
+      const executeDrillBtn = page.getByRole('button', { name: 'Execute DR Drill' });
+      await expect(executeDrillBtn).toBeVisible({ timeout: 15_000 });
+      await expect(executeDrillBtn).toBeDisabled();
+      await expect(page.getByTestId('dr-drill-no-backup-hint')).toContainText('请先创建快照备份');
+      await expect(page.getByTestId('dr-fence-old-site-warning')).toContainText('脑裂');
+      await expect(page.getByTestId('replay-recent-task-helper')).toBeVisible();
+      const recentTaskSelect = page.getByLabel('选择近期任务');
+      await expect(recentTaskSelect).toBeVisible();
+      await recentTaskSelect.selectOption(seededTaskId);
+      await expect(page.getByLabel('From ISO (Opt)')).toHaveValue(/^\d{4}-\d{2}-\d{2}T/);
+
+      const systemAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      expect(
+        systemAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious'),
+        `WCAG 2.1 AA violations on #/ops/system: ${JSON.stringify(systemAxe.violations, null, 2)}`,
+      ).toEqual([]);
+
+      // 2. UX-531-02: #/ops/capabilities -> expanded tool description high contrast (not #cbd5e1), risk/write hints, failed MCP connect never says "已连接"
+      const mockHealthyServer = {
+        serverId: 'qa_ui_mcp',
+        displayName: 'QA UI Verification MCP',
+        transport: 'http' as const,
+        preset: null,
+        status: 'connected' as const,
+        url: 'http://127.0.0.1:41000/mcp',
+        toolCount: 2,
+        tools: [
+          {
+            name: 'mcp.qa_ui_mcp.qa_health_ping',
+            remoteName: 'qa_health_ping',
+            description: 'Read-only health probe returning deterministic QA status.',
+            riskTier: 'T1' as const,
+            sideEffect: 'read' as const,
+          },
+          {
+            name: 'mcp.qa_ui_mcp.qa_publish_note',
+            remoteName: 'qa_publish_note',
+            description: 'Writes an external note requiring operator review.',
+            riskTier: 'T3' as const,
+            sideEffect: 'write' as const,
+          },
+        ],
+        lastError: null,
+        connectedAtIso: '2026-12-09T00:00:00.000Z',
+      };
+      const mockFailedServer = {
+        serverId: 'qa_fail_mcp',
+        displayName: 'QA Failing MCP',
+        transport: 'http' as const,
+        preset: null,
+        status: 'error' as const,
+        url: 'http://127.0.0.1:41000/fail',
+        toolCount: 0,
+        tools: [],
+        lastError: 'HTTP 503 Service Unavailable',
+        connectedAtIso: null,
+      };
+      let includeFailedServer = false;
+
+      const mcpRouteHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        const req = route.request();
+        if (req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              servers: includeFailedServer
+                ? [mockHealthyServer, mockFailedServer]
+                : [mockHealthyServer],
+              totalExternalTools: 2,
+              browserProfilesBaseDir: '/tmp/qa-profiles',
+            }),
+          });
+          return;
+        }
+        if (req.method() === 'POST') {
+          includeFailedServer = true;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ server: mockFailedServer }),
+          });
+          return;
+        }
+        await route.continue();
+      };
+      await page.route('**/api/mcp/servers', mcpRouteHandler);
+      try {
+        await page.goto(`${opcApp.origin}/#/ops/capabilities`, { waitUntil: 'networkidle' });
+        const expandToolsBtn = page.getByRole('button', { name: '查看已发现工具 (2)' });
+        await expect(expandToolsBtn).toBeVisible({ timeout: 15_000 });
+        await expandToolsBtn.click();
+
+        const descCells = page.getByTestId('mcp-tool-description');
+        await expect(descCells).toHaveCount(2);
+        await expect(descCells.first()).toContainText('Read-only health probe');
+
+        const computedDescColor = await descCells.first().evaluate((el) => {
+          const g = globalThis as unknown as DomGlobalLike;
+          return g.getComputedStyle(el).color;
+        });
+        expect(computedDescColor).not.toBe('rgb(203, 213, 225)');
+
+        // Risk tier & side-effect hints visible
+        const toolsTable = page.locator('.mcp-tools-table');
+        await expect(toolsTable).toContainText('T1 低风险');
+        await expect(toolsTable).toContainText('read (只读)');
+        await expect(toolsTable).toContainText('T3 高风险需审批');
+        await expect(toolsTable).toContainText('write (可写入)');
+
+        const capTableAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+          .include('.mcp-tools-table')
+          .withRules(['color-contrast'])
+          .analyze();
+        expect(
+          capTableAxe.violations,
+          `MCP tools table color-contrast violations: ${JSON.stringify(capTableAxe.violations, null, 2)}`,
+        ).toEqual([]);
+
+        // Attempt failed HTTP MCP connect -> banner must report failure and NEVER say "已连接"
+        await page.getByRole('tab', { name: 'HTTP' }).click();
+        await page.getByLabel('Server ID *').fill('qa_fail_mcp');
+        await page.getByLabel('Endpoint URL *').fill('http://127.0.0.1:41000/fail');
+        await page.getByRole('button', { name: '连接 HTTP MCP Server' }).click();
+
+        const connectNotice = page.getByTestId('mcp-connect-notice');
+        await expect(connectNotice).toBeVisible({ timeout: 10_000 });
+        await expect(connectNotice).toContainText('连接失败');
+        await expect(connectNotice).toContainText('HTTP 503 Service Unavailable');
+        await expect(connectNotice).not.toContainText('已连接');
+      } finally {
+        await page.unroute('**/api/mcp/servers', mcpRouteHandler);
+      }
+
+      // 3. UX-531-03: #/ops/evolution -> live trafficCapBps & Cost Cap previews + empty A/B/C experiments guidance
+      await page.goto(`${opcApp.origin}/#/ops/evolution`, { waitUntil: 'networkidle' });
+      const trafficPreview = page.getByTestId('evolution-traffic-cap-preview');
+      const costPreview = page.getByTestId('evolution-cost-cap-preview');
+      await expect(trafficPreview).toBeVisible({ timeout: 15_000 });
+      await expect(trafficPreview).toContainText('10.00%');
+      await expect(costPreview).toContainText('$0.50');
+
+      await page.getByLabel('trafficCapBps').fill('2500');
+      await expect(trafficPreview).toContainText('25.00%');
+      await page.getByLabel('Cost Cap (µUSD)').fill('750000');
+      await expect(costPreview).toContainText('$0.75');
+
+      const emptyExperiments = page.getByTestId('evolution-experiments-empty-guidance');
+      await expect(emptyExperiments).toBeVisible();
+      await expect(emptyExperiments).toContainText('POST /api/experiments');
+      await expect(emptyExperiments).toContainText('name');
+      await expect(emptyExperiments).toContainText('protocolHash');
+      await expect(emptyExperiments).toContainText('datasetRef');
+      await expect(emptyExperiments).toContainText('holdoutHash');
+      await expect(emptyExperiments).toContainText('rubricHash');
+      await expect(emptyExperiments).toContainText('BASELINE');
+      await expect(emptyExperiments).toContainText('VARIANT');
+
+      const evolutionAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      expect(
+        evolutionAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious'),
+        `WCAG 2.1 AA violations on #/ops/evolution: ${JSON.stringify(evolutionAxe.violations, null, 2)}`,
+      ).toEqual([]);
+
+      // 4. UX-531-07: #/ops/memory -> Chinese hints for scopeRef/rightsRef/Tombstone, widened inputs, empty catalog CTA focuses creation input
+      await page.goto(`${opcApp.origin}/#/ops/memory`, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('memory-scope-hint')).toContainText(
+        '记忆作用域，例如 company / team / project',
+      );
+      await expect(page.getByTestId('memory-rights-hint')).toContainText(
+        '访问权限范围，例如 internal / public',
+      );
+      await expect(page.getByTestId('memory-tombstone-hint')).toContainText('软删除并追溯引用链');
+
+      const scopeInputBox = await page.getByLabel('scopeRef').boundingBox();
+      expect(scopeInputBox).not.toBeNull();
+      expect(scopeInputBox!.width).toBeGreaterThanOrEqual(220);
+
+      const createFirstMemoryBtn = page.getByRole('button', { name: '去录入第一条记忆' });
+      await expect(createFirstMemoryBtn).toBeVisible({ timeout: 10_000 });
+      await createFirstMemoryBtn.click();
+      await expect(page.getByLabel('Title (EN / 中文)')).toBeFocused();
+
+      const memoryAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      expect(
+        memoryAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious'),
+        `WCAG 2.1 AA violations on #/ops/memory: ${JSON.stringify(memoryAxe.violations, null, 2)}`,
+      ).toEqual([]);
+    } finally {
+      await desktopCtx.close();
+    }
+
+    // 5. Verify zero horizontal overflow at mobile 390x844 on modified Ops routes (#/ops/system, #/ops/evolution, #/ops/memory)
+    const mobileCtx = await createGuardedContext(browser, opcApp.origin, {
+      width: 390,
+      height: 844,
+    });
+    try {
+      await authenticateContext(mobileCtx, opcApp.origin, opcApp.founderToken);
+      const page = await mobileCtx.newPage();
+      for (const hash of ['#/ops/system', '#/ops/evolution', '#/ops/memory'] as const) {
+        await page.goto(`${opcApp.origin}/${hash}`, { waitUntil: 'networkidle' });
+        await page.waitForTimeout(200);
+        const dims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        expect(
+          dims.scrollWidth,
+          `Horizontal overflow on ${hash} at 390x844 (scrollWidth=${dims.scrollWidth}, clientWidth=${dims.clientWidth})`,
+        ).toBeLessThanOrEqual(dims.clientWidth + 1);
+      }
+    } finally {
+      await mobileCtx.close();
+    }
+  });
+
+  test('F-002 Regression: Offline Replay recent-task picker lists newest task first even with >100 older same-priority tasks while overview.tasks keeps priority-first order', async () => {
+    test.skip(
+      BASELINE_AUDIT_MODE,
+      'Strict F-002 newest-first replay picker assertion runs outside baseline audit mode',
+    );
+
+    // Seed 105 older same-priority tasks (exceeding both the 12-item picker and the 100-row overview.tasks cap)
+    const olderIds: string[] = [];
+    for (let i = 1; i <= 105; i += 1) {
+      olderIds.push(randomUUID());
+    }
+    await opcApp.pool.query(
+      `INSERT INTO opc.task (
+         company_id, id, created_by_principal_id, title, goal, status, priority, created_at, updated_at
+       )
+       SELECT
+         $1::uuid,
+         u.id,
+         $2::uuid,
+         '历史同优先级任务 #' || u.ord,
+         '验证超过 100 条历史任务时离线回放选择器仍优先显示最新任务',
+         'DRAFT',
+         500,
+         clock_timestamp() - interval '3 hours' + make_interval(secs => u.ord),
+         clock_timestamp() - interval '3 hours' + make_interval(secs => u.ord)
+       FROM unnest($3::uuid[]) WITH ORDINALITY AS u(id, ord)`,
+      [opcApp.companyId, opcApp.founderPrincipalId, olderIds],
+    );
+
+    const newestTaskId = randomUUID();
+    const newestTaskTitle = '最新离线回放定位目标任务';
+    await opcApp.pool.query(
+      `INSERT INTO opc.task (
+         company_id, id, created_by_principal_id, title, goal, status, priority, created_at, updated_at
+       )
+       VALUES (
+         $1::uuid, $2::uuid, $3::uuid, $4, 'Newest task for replay picker verification', 'READY', 500,
+         clock_timestamp() + interval '1 minute',
+         clock_timestamp() + interval '1 minute'
+       )`,
+      [opcApp.companyId, newestTaskId, opcApp.founderPrincipalId, newestTaskTitle],
+    );
+
+    // Verify GET /api/overview preserves priority-first overview.tasks (omitting newest beyond 100 older same-priority rows)
+    // while returning bounded newest-first recentTasks with newestTaskId at index 0
+    const overviewRes = await fetch(`${opcApp.origin}/api/overview`, {
+      headers: { authorization: `Bearer ${opcApp.founderToken}` },
+    });
+    expect(overviewRes.status).toBe(200);
+    const overviewJson = (await overviewRes.json()) as {
+      readonly tasks: readonly { readonly taskId: string }[];
+      readonly recentTasks: readonly { readonly taskId: string; readonly title: string }[];
+    };
+    expect(overviewJson.tasks).toHaveLength(100);
+    expect(overviewJson.tasks[0]?.taskId).toBe(olderIds[0]);
+    expect(overviewJson.tasks.some((t) => t.taskId === newestTaskId)).toBe(false);
+    expect(overviewJson.recentTasks).toHaveLength(12);
+    expect(overviewJson.recentTasks[0]).toMatchObject({
+      taskId: newestTaskId,
+      title: newestTaskTitle,
+    });
+
+    const ctx = await createGuardedContext(browser, opcApp.origin, {
+      width: 1440,
+      height: 900,
+    });
+    try {
+      await authenticateContext(ctx, opcApp.origin, opcApp.founderToken);
+      const page = await ctx.newPage();
+      await page.goto(`${opcApp.origin}/#/ops/system`, { waitUntil: 'networkidle' });
+
+      const recentTaskSelect = page.getByLabel('选择近期任务');
+      await expect(recentTaskSelect).toBeVisible({ timeout: 15_000 });
+
+      const options = recentTaskSelect.locator('option');
+      await expect(options).toHaveCount(13, { timeout: 10_000 });
+      await expect(options.nth(1)).toHaveAttribute('value', newestTaskId);
+      await expect(options.nth(1)).toContainText(newestTaskTitle);
+
+      await recentTaskSelect.selectOption(newestTaskId);
+      await expect(page.getByLabel('From ISO (Opt)')).toHaveValue(/^\d{4}-\d{2}-\d{2}T/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('F-006 Regression: Seeded open memory conflict on #/ops/memory resolves via Keep A to RESOLVED and displays the winner', async () => {
+    test.skip(
+      BASELINE_AUDIT_MODE,
+      'Strict F-006 memory conflict resolution assertion runs outside baseline audit mode',
+    );
+
+    const seededMem = await opcApp.seedModelsAndMemoryGoalFixture({
+      scopeRef: 'org:qa-conflict-retest',
+      factKey: 'qa.dedup.threshold',
+    });
+    // PG16 opc.memory_conflict stores pair canonically with memory_id_a < memory_id_b
+    const [canonicalMemoryIdA, canonicalMemoryIdB] = [
+      seededMem.memoryIdA,
+      seededMem.memoryIdB,
+    ].sort() as [string, string];
+
+    const ctx = await createGuardedContext(browser, opcApp.origin, {
+      width: 1440,
+      height: 900,
+    });
+    try {
+      await authenticateContext(ctx, opcApp.origin, opcApp.founderToken);
+      const page = await ctx.newPage();
+      await page.goto(`${opcApp.origin}/#/ops/memory`, { waitUntil: 'networkidle' });
+
+      const conflictCard = page
+        .locator('.ledger-card')
+        .filter({ hasText: `${seededMem.scopeRef} · ${seededMem.factKey}` })
+        .first();
+      await expect(conflictCard).toBeVisible({ timeout: 15_000 });
+      await expect(conflictCard).toContainText('OPEN');
+      await expect(conflictCard).toContainText(`A: ${canonicalMemoryIdA}`);
+      await expect(conflictCard).toContainText(`B: ${canonicalMemoryIdB}`);
+
+      const keepAButton = conflictCard.getByRole('button', { name: 'Keep A (Archive B)' });
+      await expect(keepAButton).toBeVisible();
+      await expect(keepAButton).toBeEnabled();
+
+      const resolveRespPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes(`/api/memory/conflicts/${seededMem.conflictId}/resolve`) &&
+          res.request().method() === 'POST' &&
+          res.status() === 200,
+        { timeout: 15_000 },
+      );
+      await keepAButton.click();
+      const resolveResp = await resolveRespPromise;
+      expect(resolveResp.status()).toBe(200);
+
+      await expect(conflictCard).toContainText('RESOLVED', { timeout: 15_000 });
+      await expect(conflictCard).toContainText(`Winner: ${canonicalMemoryIdA}`);
+      await expect(conflictCard.getByRole('button', { name: /Keep [AB]/ })).toHaveCount(0);
+      await expect(page.getByRole('heading', { name: 'Open Memory Conflicts (0)' })).toBeVisible({
+        timeout: 10_000,
+      });
+
+      // Verify resolved conflict & winner persist after full page reload
+      await page.reload({ waitUntil: 'networkidle' });
+      const reloadedCard = page
+        .locator('.ledger-card')
+        .filter({ hasText: `${seededMem.scopeRef} · ${seededMem.factKey}` })
+        .first();
+      await expect(reloadedCard).toBeVisible({ timeout: 15_000 });
+      await expect(reloadedCard).toContainText('RESOLVED');
+      await expect(reloadedCard).toContainText(`Winner: ${canonicalMemoryIdA}`);
+    } finally {
+      await ctx.close();
     }
   });
 });

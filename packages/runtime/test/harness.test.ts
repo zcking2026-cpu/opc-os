@@ -4405,4 +4405,223 @@ describe('AgentHarness', () => {
       expect(state.slotRequests).toHaveLength(2);
     }
   });
+
+  it('F-002: cancels unstarted RESERVED ticket when markTicketHandoff rejects on both fresh and promoted paths without invoking modelGateway', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-handoff-cancel-'));
+    tempDirs.push(dir);
+
+    const caps: ModelCapabilities = {
+      providerId: 'mock-provider',
+      modelId: 'mock-model-v1',
+      maxContextTokens: 16_384,
+      maxOutputTokens: 2_048,
+      supportsStreaming: true,
+      supportsJsonMode: true,
+      supportsToolCalls: true,
+    };
+
+    const makeCountingModelGateway = () => {
+      let invokeCount = 0;
+      const gateway: ModelGatewayPort = {
+        describe: () => caps,
+        listModels: () => [caps],
+        async *invokeStream() {
+          invokeCount += 1;
+          const text = JSON.stringify({
+            type: 'complete',
+            summary: 'unexpected model call',
+            outputText: 'unexpected',
+          });
+          yield { type: 'chunk', delta: text, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: text,
+            usage: {
+              inputTokens: 100,
+              outputTokens: 10,
+              costMicroUsd: nonNegativeMicroUsd(10n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+      return { gateway, getInvokeCount: () => invokeCount };
+    };
+
+    const makeInput = (state: InMemoryKernelState) => ({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      reconcilerPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal' as const,
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    // Case A (Fresh ticket): requestGatewaySlot returns RESERVED, markTicketHandoff throws RESOURCE_BUSY
+    // -> cancelQueuedTicket is called with that fresh ticketId, modelGateway.invokeStream called 0 times,
+    // and RESOURCE_BUSY is propagated!
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'RESERVED' });
+      let freshTicketId: TicketId | null = null;
+      const busyHandoffKernel: RuntimeKernelPort = {
+        ...kernel,
+        async requestGatewaySlot(slotInput) {
+          const res = await kernel.requestGatewaySlot(slotInput);
+          freshTicketId = res.ticketId;
+          return res;
+        },
+        async markTicketHandoff(handoffInput) {
+          throw new OpcError('RESOURCE_BUSY', 'Provider rule reached at handoff', {
+            ticketId: handoffInput.ticketId,
+          });
+        },
+      };
+
+      const { gateway, getInvokeCount } = makeCountingModelGateway();
+      const input = makeInput(state);
+
+      await expect(
+        new AgentHarness({
+          kernel: busyHandoffKernel,
+          modelGateway: gateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'RESOURCE_BUSY' });
+
+      expect(freshTicketId).not.toBeNull();
+      expect(state.ticketCancellations).toHaveLength(1);
+      expect(state.ticketCancellations[0]?.ticketId).toBe(freshTicketId);
+      expect(state.ticketCancellations[0]?.actorPrincipalId).toBe(input.actorPrincipalId);
+      expect(state.ticketCancellations[0]?.reason?.startsWith('handoff-failed:')).toBe(true);
+      expect(state.ticketStates.get(freshTicketId!)).toBe('CANCELLED');
+      expect(getInvokeCount()).toBe(0);
+    }
+
+    // Case B (Promoted ticket): pendingQuotaTicketId is RESERVED, markTicketHandoff throws RESOURCE_BUSY
+    // -> cancelQueuedTicket is called with promoted ticketId, modelGateway.invokeStream called 0 times,
+    // no fresh requestGatewaySlot call occurs, and RESOURCE_BUSY is preserved!
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const { gateway, getInvokeCount } = makeCountingModelGateway();
+      const input = makeInput(state);
+
+      const parked = await new AgentHarness({
+        kernel,
+        modelGateway: gateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep(input);
+      expect(parked.status).toBe('WAITING_QUOTA');
+      if (parked.status !== 'WAITING_QUOTA') {
+        throw new Error('Expected WAITING_QUOTA');
+      }
+
+      state.promoteTicket(parked.ticketId);
+      expect(state.ticketStates.get(parked.ticketId)).toBe('RESERVED');
+
+      const busyPromotedKernel: RuntimeKernelPort = {
+        ...kernel,
+        async markTicketHandoff(handoffInput) {
+          throw new OpcError('RESOURCE_BUSY', 'Post-reservation provider rule blocks handoff', {
+            ticketId: handoffInput.ticketId,
+          });
+        },
+      };
+
+      await expect(
+        new AgentHarness({
+          kernel: busyPromotedKernel,
+          modelGateway: gateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'RESOURCE_BUSY' });
+
+      expect(state.slotRequests).toHaveLength(1);
+      expect(state.ticketCancellations).toHaveLength(1);
+      expect(state.ticketCancellations[0]?.ticketId).toBe(parked.ticketId);
+      expect(state.ticketCancellations[0]?.reason?.startsWith('handoff-failed:')).toBe(true);
+      expect(state.ticketStates.get(parked.ticketId)).toBe('CANCELLED');
+      expect(getInvokeCount()).toBe(0);
+    }
+
+    // Case C (Benign cleanup error preservation): if cancelQueuedTicket fails with a benign terminal
+    // state or COMPANY_STOPPED error, the original markTicketHandoff error is still preserved.
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'RESERVED' });
+      const { gateway, getInvokeCount } = makeCountingModelGateway();
+      const input = makeInput(state);
+      let cancelAttempted = 0;
+
+      const benignCleanupKernel: RuntimeKernelPort = {
+        ...kernel,
+        async markTicketHandoff(handoffInput) {
+          throw new OpcError('RESOURCE_BUSY', 'Rule limit hit at handoff', {
+            ticketId: handoffInput.ticketId,
+          });
+        },
+        async cancelQueuedTicket(cancelInput) {
+          cancelAttempted += 1;
+          throw new OpcError('INVALID_STATE_TRANSITION', 'Cannot cancel ticket in state EXPIRED', {
+            ticketId: cancelInput.ticketId,
+            state: 'EXPIRED',
+          });
+        },
+      };
+
+      await expect(
+        new AgentHarness({
+          kernel: benignCleanupKernel,
+          modelGateway: gateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'RESOURCE_BUSY' });
+
+      expect(cancelAttempted).toBe(1);
+      expect(getInvokeCount()).toBe(0);
+    }
+
+    // Case D (Unexpected cleanup error preservation): even if cancelQueuedTicket fails with an
+    // unexpected DB/transport error, the original markTicketHandoff error is preserved and rethrown.
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'RESERVED' });
+      const { gateway, getInvokeCount } = makeCountingModelGateway();
+      const input = makeInput(state);
+      let cancelAttempted = 0;
+
+      const unexpectedCleanupKernel: RuntimeKernelPort = {
+        ...kernel,
+        async markTicketHandoff(handoffInput) {
+          throw new OpcError('RESOURCE_BUSY', 'Rule limit hit at handoff', {
+            ticketId: handoffInput.ticketId,
+          });
+        },
+        async cancelQueuedTicket() {
+          cancelAttempted += 1;
+          throw new Error('transient cleanup database connection dropped');
+        },
+      };
+
+      await expect(
+        new AgentHarness({
+          kernel: unexpectedCleanupKernel,
+          modelGateway: gateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'RESOURCE_BUSY' });
+
+      expect(cancelAttempted).toBe(1);
+      expect(getInvokeCount()).toBe(0);
+    }
+  });
 });

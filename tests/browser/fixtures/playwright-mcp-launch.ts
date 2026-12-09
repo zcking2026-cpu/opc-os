@@ -1126,6 +1126,7 @@ export interface LiveVisionImageAttachment {
   readonly callId: string;
   readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
   readonly bytes: Uint8Array;
+  readonly sha256?: string;
   readonly pageKey?: string;
   readonly hashRoute?: string;
   readonly viewport?: string;
@@ -1177,6 +1178,9 @@ export function createLiveVisionPrepareModelRequest(options: {
         if (item.viewport !== undefined && item.viewport.trim().length > 0) {
           parts.push(`viewport=${item.viewport.trim()}`);
         }
+        if (item.sha256 !== undefined && item.sha256.trim().length > 0) {
+          parts.push(`sha256=${item.sha256.trim()}`);
+        }
         return parts.length > 0 ? `- ${item.callId}: ${parts.join(', ')}` : null;
       })
       .filter((line): line is string => line !== null);
@@ -1188,7 +1192,7 @@ export function createLiveVisionPrepareModelRequest(options: {
         : []),
       ...(ledgerText.length > 0
         ? [
-            'Verified Screenshot Observation Ledger (every reported finding MUST cite an exact verified screenshotCallId matching its page & viewport):',
+            'Verified Screenshot Observation Ledger (every reported finding MUST cite exact verified snapshotCallId, screenshotCallId, and screenshotSha256 matching its page & viewport):',
             ledgerText,
           ]
         : []),

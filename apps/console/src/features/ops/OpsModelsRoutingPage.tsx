@@ -424,12 +424,12 @@ export function OpsModelsRoutingPage() {
       },
       {
         key: 'quality',
-        header: 'Quality',
+        header: 'Quality / Latency',
         align: 'right',
         render: (m) => (
           <div>
-            <span className="mono tabular">{m.qualityScore}</span>
-            <div className="ops-cell-sub mono tabular">{m.expectedLatencyMs} ms</div>
+            <span className="mono tabular">质量分 {m.qualityScore}/100</span>
+            <div className="ops-cell-sub mono tabular">延迟 {m.expectedLatencyMs} ms</div>
           </div>
         ),
       },

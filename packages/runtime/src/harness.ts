@@ -1525,6 +1525,30 @@ export class AgentHarness {
     }
   }
 
+  async #cancelUnstartedReservedTicket(
+    ctx: MutableLoopContext,
+    ticketId: TicketId,
+    reason: string,
+  ): Promise<void> {
+    const cancelQueuedTicket = this.#kernel.cancelQueuedTicket;
+    if (cancelQueuedTicket === undefined) {
+      return;
+    }
+
+    try {
+      await cancelQueuedTicket({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        idempotencyKey: `cancel:${ticketId}:handoff-failed:${ctx.claim.fencingEpoch}:${ctx.slotSeq}`,
+        ticketId,
+        reason,
+      });
+    } catch {
+      // Best-effort pre-dispatch cleanup: never mask or replace the original
+      // markTicketHandoff error even if cancellation fails transiently or is denied.
+    }
+  }
+
   async #invokeModelWithQuota(
     ctx: MutableLoopContext,
     messages: readonly ModelMessage[],
@@ -1596,6 +1620,11 @@ export class AgentHarness {
           // Promoted ticket expired or is no longer present; fall back to a fresh gateway slot.
           activeTicketId = null;
         } else {
+          await this.#cancelUnstartedReservedTicket(
+            ctx,
+            activeTicketId,
+            `handoff-failed:${requestId}`,
+          );
           throw err;
         }
       }
@@ -1636,15 +1665,24 @@ export class AgentHarness {
       }
 
       activeTicketId = slot.ticketId;
-      await this.#kernel.markTicketHandoff({
-        companyId: ctx.input.companyId,
-        actorPrincipalId: ctx.input.actorPrincipalId,
-        idempotencyKey: `handoff:${activeTicketId}:${ctx.claim.fencingEpoch}`,
-        ticketId: activeTicketId,
-        expectedStopEpoch: ctx.claim.stopEpoch,
-        leaseId: ctx.claim.leaseId,
-        fencingEpoch: ctx.claim.fencingEpoch,
-      });
+      try {
+        await this.#kernel.markTicketHandoff({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: `handoff:${activeTicketId}:${ctx.claim.fencingEpoch}`,
+          ticketId: activeTicketId,
+          expectedStopEpoch: ctx.claim.stopEpoch,
+          leaseId: ctx.claim.leaseId,
+          fencingEpoch: ctx.claim.fencingEpoch,
+        });
+      } catch (err: unknown) {
+        await this.#cancelUnstartedReservedTicket(
+          ctx,
+          activeTicketId,
+          `handoff-failed:${requestId}`,
+        );
+        throw err;
+      }
     }
 
     let collectedText = '';

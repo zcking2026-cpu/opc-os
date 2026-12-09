@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,14 +9,37 @@ import {
   type QaMcpIsolationPolicy,
 } from '../../../apps/server/src/app.js';
 import {
+  assignExperimentSamples,
+  completeExperiment,
+  createExperiment,
+  executeExperimentAssignment,
+  promoteMemory,
+  proposeChange,
+  proposeMemory,
+  publishCapability,
+  recordCapabilityEvaluation,
+  recordExperimentOutcome,
+  registerCapabilityVersion,
+  registerExperimentVariant,
+  registerWeightPolicy,
+  runSandboxedRdTask,
+  verifyChangeCandidate,
+  verifyMemory,
+} from '../../../packages/evolution/src/index.js';
+import {
+  DeterministicEmbeddingProvider,
   ExternalMcpManager,
+  HOLDOUT_NEWS_BATCH_V1,
   HttpModelGateway,
   LocalArtifactStore,
   MAGPIE_CODEX_MODELS,
   ManagedMcpGateway,
+  SandboxedCodingRuntimeAdapter,
   buildPricingMapFromCatalog,
   type ExternalMcpImageCapture,
   type ModelGatewayPort,
+  type SandboxRunRequest,
+  type SandboxRunnerPort,
 } from '../../../packages/gateway/src/index.js';
 import {
   CommandBus,
@@ -34,9 +57,12 @@ import {
   verifyStep,
   withIsolatedTestDb,
 } from '../../../packages/kernel/src/index.js';
+import { createOrganization, proposeBlueprint } from '../../../packages/org/src/index.js';
 import {
+  canonicalizeJson,
   microUsd,
   nonNegativeMicroUsd,
+  orgId,
   type CompanyId,
   type EnvelopeId,
   type PrincipalId,
@@ -248,6 +274,46 @@ export interface SeededModifiableTask {
   readonly planVersion: number;
 }
 
+export interface SeededHrLifecycleGoalFixture {
+  readonly departmentOrgId: string;
+  readonly departmentName: string;
+  readonly seededBlueprintId: string;
+  readonly seededBlueprintKey: string;
+  readonly targetAgentPrincipalId: PrincipalId;
+  readonly targetAgentName: string;
+}
+
+export interface SeededModelsMemoryGoalFixture {
+  readonly policyId: string;
+  readonly policyScope: string;
+  readonly conflictId: string;
+  readonly memoryIdA: string;
+  readonly memoryIdB: string;
+  readonly memoryATitle: string;
+  readonly memoryBTitle: string;
+  readonly scopeRef: string;
+  readonly factKey: string;
+  readonly searchQuery: string;
+}
+
+export interface SeededEvolutionBudgetGoalFixture {
+  readonly evaluatorPrincipalId: PrincipalId;
+  readonly capabilityId: string;
+  readonly targetCapabilitySlug: string;
+  readonly baselineVersionId: string;
+  readonly candidateVersionId: string;
+  readonly evaluationId: string;
+  readonly proposalId: string;
+  readonly proposalTitle: string;
+  readonly baselineHash: string;
+  readonly experimentId: string;
+  readonly experimentName: string;
+  readonly baselineArmCode: string;
+  readonly variantArmCode: string;
+  readonly budgetEnvelopeId: EnvelopeId;
+  readonly budgetEnvelopeLabel: string;
+}
+
 export interface IsolatedOpcBrowserApp {
   readonly pool: IsolatedPgPool;
   readonly bus: CommandBus;
@@ -314,6 +380,22 @@ export interface IsolatedOpcBrowserApp {
     readonly stepTitle?: string;
     readonly initialStatus?: 'READY' | 'VERIFYING';
   }): Promise<SeededModifiableTask>;
+  seedHrLifecycleGoalFixture(input?: {
+    readonly departmentName?: string;
+    readonly blueprintKey?: string;
+    readonly agentName?: string;
+  }): Promise<SeededHrLifecycleGoalFixture>;
+  seedModelsAndMemoryGoalFixture(input?: {
+    readonly policyScope?: string;
+    readonly scopeRef?: string;
+    readonly factKey?: string;
+  }): Promise<SeededModelsMemoryGoalFixture>;
+  seedEvolutionAndBudgetGoalFixture(input?: {
+    readonly capabilitySlug?: string;
+    readonly proposalTitle?: string;
+    readonly experimentName?: string;
+    readonly budgetEnvelopeLabel?: string;
+  }): Promise<SeededEvolutionBudgetGoalFixture>;
   revokeToken(rawToken: string): Promise<void>;
   issueFreshFounderToken(): Promise<string>;
   queryApprovalState(approvalId: string): Promise<{
@@ -453,7 +535,8 @@ export async function startIsolatedOpcBrowserApp(
         issueApiToken: false,
       });
 
-      // Dedicated Founder Desk coordinator service principal for SoD-compliant task replanning
+      // Dedicated Founder Desk coordinator service principal for SoD-compliant replanning,
+      // HR blueprint authoring, and evolution proposal creation (strictly zero API tokens).
       const coordinatorRes = await createPrincipal(bus, {
         companyId: co.companyId,
         actorPrincipalId: co.founderPrincipalId,
@@ -461,7 +544,7 @@ export async function startIsolatedOpcBrowserApp(
         kind: 'service',
         name: 'Coordinator QA',
         orgId: co.rootOrgId,
-        permissions: ['view.query'],
+        permissions: ['view.query', 'agent.lifecycle.manage', 'org.request.route'],
         issueApiToken: false,
       });
 
@@ -1022,6 +1105,598 @@ export async function startIsolatedOpcBrowserApp(
             title,
             goal,
             planVersion: 1,
+          };
+        },
+
+        seedHrLifecycleGoalFixture: async (seed = {}) => {
+          const departmentName = seed.departmentName ?? '增长分析部';
+          const blueprintKey = seed.blueprintKey ?? 'growth.insight_analyst';
+          const agentName = seed.agentName ?? 'QA Lifecycle Agent';
+
+          const childOrg = await createOrganization(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-hr-org:${randomUUID()}`,
+            parentOrgId: co.rootOrgId,
+            name: departmentName,
+            mandate: '负责季度渠道洞察分析与智能体能力编排',
+          });
+
+          // ACTIVE agent principal with org.request.route; owned envelope makes it discoverable
+          // in OpsAgentsOrgPage's knownAgentIds chips on HrLifecycleTab (zero tokens issued).
+          const targetAgent = await createPrincipal(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-hr-agent:${randomUUID()}`,
+            kind: 'agent',
+            name: agentName,
+            orgId: childOrg.result.id,
+            agentLifecycle: 'ACTIVE',
+            permissions: ['org.request.route', 'view.query'],
+            issueApiToken: false,
+          });
+          await openEnvelope(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-hr-agent-env:${randomUUID()}`,
+            accountId: co.budgetAccountId,
+            orgId: childOrg.result.id,
+            ownerPrincipalId: targetAgent.result.principalId,
+            label: `${agentName} Envelope`,
+            capMicroUsd: nonNegativeMicroUsd(1_000_000n),
+          });
+
+          // Pre-proposed DRAFT blueprint authored by coordinatorPrincipalId (!== founderPrincipalId)
+          // so the logged-in founder satisfies M2 SoD (reviewer !== author) with zero extra tokens.
+          const proposed = await proposeBlueprint(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: coordinatorRes.result.principalId,
+            idempotencyKey: `qa-hr-bp:${randomUUID()}`,
+            blueprintKey,
+            homeOrgId: childOrg.result.id,
+            roleRef: 'role://growth/insight-analyst',
+            missionRef: 'mission://growth/quarterly-insights',
+            gapRationale: 'Specialized analyst automates quarterly channel synthesis',
+            costComparison: '0',
+            requestedGrants: ['view.query'],
+            allowedOperations: ['QueryAuthorizedView'],
+            touchedDomains: ['growth'],
+            trialBudgetCapMicroUsd: nonNegativeMicroUsd(250_000n),
+          });
+
+          return {
+            departmentOrgId: childOrg.result.id,
+            departmentName,
+            seededBlueprintId: proposed.result.blueprintId,
+            seededBlueprintKey: blueprintKey,
+            targetAgentPrincipalId: targetAgent.result.principalId,
+            targetAgentName: agentName,
+          };
+        },
+
+        seedModelsAndMemoryGoalFixture: async (seed = {}) => {
+          const policyScope = seed.policyScope ?? 'domain:qa_routing';
+          const scopeRef = seed.scopeRef ?? 'company:shared';
+          const factKey = seed.factKey ?? 'dedup.threshold';
+          const searchQuery = '新闻去重';
+
+          const policyRes = await registerWeightPolicy(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-routing-policy:${randomUUID()}`,
+            scope: policyScope,
+            mode: 'MANUAL',
+            bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
+            fixedWeights: { baseline: 6_000, fast_tier: 4_000 },
+            baselineCostMicroUsd: microUsd(2_000n),
+            explorationCapMicroUsd: microUsd(50_000n),
+            cooldownSeconds: 60,
+            minSampleSize: 5,
+            hysteresisMinGainBps: 200,
+            qualityFloorBps: 8_000,
+            approvalRef: 'approval:qa-routing-policy-1',
+          });
+
+          const embedder = new DeterministicEmbeddingProvider();
+          const memoryATitle = '新闻去重相似度阈值 0.85 (Dedup Threshold A)';
+          const memoryBTitle = '新闻去重相似度阈值 0.92 (Dedup Threshold B)';
+
+          const propA = await proposeMemory(bus, embedder, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-mem-a:${randomUUID()}`,
+            scopeRef,
+            factKey,
+            purpose: 'ops',
+            rightsRef: 'internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: memoryATitle,
+            contentText:
+              '新闻去重双语 RAG 检索推荐余弦相似度阈值为 0.85，兼顾召回率与精确度。Bilingual news deduplication cosine threshold is 0.85.',
+            sourceRef: 'source://qa/dedup-threshold-a',
+          });
+          await verifyMemory(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: approverRes.result.principalId,
+            idempotencyKey: `qa-mem-a-verify:${randomUUID()}`,
+            memoryId: propA.result.memory.memoryId,
+            verdict: 'PASS',
+          });
+          await promoteMemory(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-mem-a-promote:${randomUUID()}`,
+            memoryId: propA.result.memory.memoryId,
+          });
+
+          const propB = await proposeMemory(bus, embedder, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-mem-b:${randomUUID()}`,
+            scopeRef,
+            factKey,
+            purpose: 'ops',
+            rightsRef: 'internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: memoryBTitle,
+            contentText:
+              '新闻去重双语 RAG 检索严格模式余弦相似度阈值为 0.92，优先减少误召回。Bilingual strict news deduplication cosine threshold is 0.92.',
+            sourceRef: 'source://qa/dedup-threshold-b',
+          });
+          await verifyMemory(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: approverRes.result.principalId,
+            idempotencyKey: `qa-mem-b-verify:${randomUUID()}`,
+            memoryId: propB.result.memory.memoryId,
+            verdict: 'PASS',
+          });
+          const promB = await promoteMemory(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-mem-b-promote:${randomUUID()}`,
+            memoryId: propB.result.memory.memoryId,
+          });
+          const conflict = promB.result.conflictsDetected[0];
+          if (conflict === undefined) {
+            throw new Error('Expected open memory_conflict when promoting competing memory B');
+          }
+
+          return {
+            policyId: policyRes.result.policyId,
+            policyScope,
+            conflictId: conflict.conflictId,
+            memoryIdA: propA.result.memory.memoryId,
+            memoryIdB: propB.result.memory.memoryId,
+            memoryATitle,
+            memoryBTitle,
+            scopeRef,
+            factKey,
+            searchQuery,
+          };
+        },
+
+        seedEvolutionAndBudgetGoalFixture: async (seed = {}) => {
+          const sha256Hex = (text: string): string =>
+            createHash('sha256').update(text, 'utf8').digest('hex');
+
+          const targetCapabilitySlug = seed.capabilitySlug ?? 'skills.qa_channel_scoring';
+          const proposalTitle = seed.proposalTitle ?? '华东渠道智能评分演进提案 v2';
+          const experimentName = seed.experimentName ?? 'QA 渠道评分全成本 A/B/C 对比实验';
+          const budgetEnvelopeLabel = seed.budgetEnvelopeLabel ?? 'QA 演进增长专项预算包';
+
+          // Distinct evaluator principal (!== coordinatorPrincipalId && !== founderPrincipalId)
+          // to satisfy full 3-domain SoD on decideChangeProposal + guard_change_decision_insert.
+          const evaluatorRes = await createPrincipal(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evaluator:${randomUUID()}`,
+            kind: 'service',
+            name: 'Evaluator QA',
+            orgId: co.rootOrgId,
+            permissions: ['step.verify', 'view.query'],
+            issueApiToken: false,
+          });
+          const evaluatorPrincipalId = evaluatorRes.result.principalId;
+
+          const v1Hash = sha256Hex(`${targetCapabilitySlug}:v1-baseline`);
+          const dsHash = sha256Hex('dataset://qa-channel-scoring-holdout');
+          const rubricHash = sha256Hex('rubric://qa-channel-scoring-v1');
+          const entryScriptPath = 'skills/qa_channel_scoring/scorer.py';
+          const candidateScriptSource = [
+            'import json',
+            'import sys',
+            '',
+            'def score_channels(payload):',
+            '    return payload',
+            '',
+            'if __name__ == "__main__":',
+            '    sys.exit(0)',
+            '',
+          ].join('\n');
+
+          // 1. Register, evaluate (PASS), and publish active baseline v1
+          const v1Reg = await registerCapabilityVersion(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: coordinatorRes.result.principalId,
+            idempotencyKey: `qa-evo-cap-v1:${randomUUID()}`,
+            slug: targetCapabilitySlug,
+            kind: 'Skill',
+            description: 'Baseline channel scoring skill v1',
+            contentHash: v1Hash,
+            spec: { version: '1.0.0', mode: 'baseline' },
+            worstCaseCostMicroUsd: microUsd(2_000n),
+          });
+          await recordCapabilityEvaluation(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: evaluatorPrincipalId,
+            idempotencyKey: `qa-evo-eval-v1:${randomUUID()}`,
+            capabilityVersionId: v1Reg.result.version.versionId,
+            datasetRef: 'dataset://qa-channel-scoring-holdout',
+            datasetHash: dsHash,
+            rubricHash,
+            verdict: 'PASS',
+            evidenceRef: 'eval://qa-channel-scoring-v1-pass',
+            report: { passRate: 0.9 },
+          });
+          await publishCapability(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-pub-v1:${randomUUID()}`,
+            capabilityId: v1Reg.result.capability.capabilityId,
+            capabilityVersionId: v1Reg.result.version.versionId,
+            targetStatus: 'ACTIVE',
+            reason: 'Seed active baseline v1 for Goal K evolution proposal',
+          });
+
+          // 2. Propose change by coordinatorPrincipalId, advance DRAFT -> REVIEW via
+          //    runSandboxedRdTask (real Trusted Diff Firewall, cost accounting, artifact persistence,
+          //    and candidate v2 capability registration), then advance REVIEW -> EXPERIMENT via
+          //    verifyChangeCandidate by distinct evaluatorPrincipalId (real 3-domain SoD, evaluation
+          //    record, cost cap conservation, version increments, and outbox events).
+          const propRes = await proposeChange(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: coordinatorRes.result.principalId,
+            idempotencyKey: `qa-evo-prop:${randomUUID()}`,
+            title: proposalTitle,
+            targetCapabilitySlug,
+            baselineHash: v1Hash,
+            touchedPaths: [entryScriptPath],
+            trafficCapBps: 2000,
+            costCapMicroUsd: microUsd(500_000n),
+          });
+          const proposalId = propRes.result.proposalId;
+
+          const rdSandboxRunner: SandboxRunnerPort = {
+            async run(req: SandboxRunRequest) {
+              const rawTaskJson = req.inputFiles?.['task.json'];
+              const taskJsonStr =
+                rawTaskJson instanceof Uint8Array
+                  ? Buffer.from(rawTaskJson).toString('utf8')
+                  : typeof rawTaskJson === 'string'
+                    ? rawTaskJson
+                    : '{}';
+              const parsedTask = JSON.parse(taskJsonStr) as {
+                readonly taskId?: string;
+                readonly clientRequestKey?: string;
+              };
+              const rawTemplate = req.inputFiles?.['script_template.py'];
+              const scriptSource =
+                rawTemplate instanceof Uint8Array
+                  ? Buffer.from(rawTemplate).toString('utf8')
+                  : typeof rawTemplate === 'string'
+                    ? rawTemplate
+                    : candidateScriptSource;
+              const normalizedLines = scriptSource
+                .replace(/\r\n/g, '\n')
+                .replace(/\n$/, '')
+                .split('\n');
+              const diffText = [
+                `diff --git a/${entryScriptPath} b/${entryScriptPath}`,
+                'new file mode 100644',
+                '--- /dev/null',
+                `+++ b/${entryScriptPath}`,
+                `@@ -0,0 +1,${normalizedLines.length} @@`,
+                ...normalizedLines.map((line) => `+${line}`),
+                '',
+              ].join('\n');
+              const receipt = {
+                status: 'completed',
+                clientRequestKey: parsedTask.clientRequestKey ?? req.runId,
+                taskId: parsedTask.taskId ?? req.runId,
+                summary: `Generated deterministic candidate skill at ${entryScriptPath}`,
+                touchedPaths: [entryScriptPath],
+                entryScriptPath,
+              };
+              return {
+                runId: req.runId,
+                exitCode: 0,
+                stdout: '',
+                stderr: '',
+                timedOut: false,
+                durationMs: 12,
+                outputs: {
+                  [entryScriptPath]: scriptSource,
+                  'patch.diff': diffText,
+                  'receipt.json': JSON.stringify(receipt),
+                },
+              };
+            },
+          };
+          const codingRuntime = new SandboxedCodingRuntimeAdapter({
+            sandboxRunner: rdSandboxRunner,
+            artifactStore,
+          });
+          const rdRes = await runSandboxedRdTask(
+            bus,
+            { codingRuntime, artifactStore },
+            {
+              companyId: co.companyId,
+              actorPrincipalId: coordinatorRes.result.principalId,
+              idempotencyKey: `qa-evo-rd:${randomUUID()}`,
+              proposalId,
+              rdClientRequestKey: `qa-evo-rd-req:${randomUUID()}`,
+              capabilityKind: 'Skill',
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'script_template.py': candidateScriptSource,
+              },
+              outputFilePaths: [entryScriptPath, 'patch.diff', 'receipt.json'],
+              entryScriptPath,
+              rdCostMicroUsd: microUsd(120_000n),
+              worstCaseCostMicroUsd: microUsd(1_200n),
+            },
+          );
+          if (rdRes.result.status !== 'completed' || rdRes.result.capability === null) {
+            throw new Error(
+              `Expected runSandboxedRdTask to complete with candidate capability, got status=${rdRes.result.status} reason=${rdRes.result.reason}`,
+            );
+          }
+          const candidateCapability = rdRes.result.capability;
+          const candidateVersionId = candidateCapability.version.versionId;
+
+          const verifySandboxRunner: SandboxRunnerPort = {
+            async run(req: SandboxRunRequest) {
+              const scriptInput = req.inputFiles?.['script.py'];
+              const inputJson = req.inputFiles?.['input.json'];
+              if (scriptInput === undefined || inputJson === undefined) {
+                return {
+                  runId: req.runId,
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: 'Missing required script.py or input.json',
+                  timedOut: false,
+                  durationMs: 1,
+                  outputs: {},
+                };
+              }
+              return {
+                runId: req.runId,
+                exitCode: 0,
+                stdout: '',
+                stderr: '',
+                timedOut: false,
+                durationMs: 15,
+                outputs: {
+                  'output.json': canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput),
+                },
+              };
+            },
+          };
+          const verifyRes = await verifyChangeCandidate(
+            bus,
+            { sandboxRunner: verifySandboxRunner, artifactStore },
+            {
+              companyId: co.companyId,
+              actorPrincipalId: evaluatorPrincipalId,
+              idempotencyKey: `qa-evo-verify:${randomUUID()}`,
+              proposalId,
+              datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+              holdoutItems: HOLDOUT_NEWS_BATCH_V1.items,
+              expectedContentSha256: HOLDOUT_NEWS_BATCH_V1.expectedContentSha256,
+              rubricHash,
+              evalCostMicroUsd: microUsd(30_000n),
+            },
+          );
+          if (
+            verifyRes.result.verdict !== 'PASS' ||
+            verifyRes.result.capabilityVersion.status !== 'EVALUATING' ||
+            verifyRes.result.capabilityVersion.lastEvaluationId !==
+              verifyRes.result.evaluation.evaluationId
+          ) {
+            throw new Error(
+              `Expected verifyChangeCandidate PASS with EVALUATING candidate v2, got verdict=${verifyRes.result.verdict} versionStatus=${verifyRes.result.capabilityVersion.status} lastEvaluationId=${String(verifyRes.result.capabilityVersion.lastEvaluationId)}`,
+            );
+          }
+
+          // 3. Assert persisted opc.change_proposal promotion-ready invariants before returning
+          const persistedPropRes = await pool.query<{
+            readonly status: string;
+            readonly proposer_principal_id: string;
+            readonly implementer_principal_id: string | null;
+            readonly evaluator_principal_id: string | null;
+            readonly target_capability_version_id: string | null;
+            readonly rd_cost_micro_usd: string;
+            readonly eval_cost_micro_usd: string;
+            readonly cost_cap_micro_usd: string;
+          }>(
+            `SELECT status, proposer_principal_id, implementer_principal_id,
+                    evaluator_principal_id, target_capability_version_id,
+                    rd_cost_micro_usd, eval_cost_micro_usd, cost_cap_micro_usd
+             FROM opc.change_proposal
+             WHERE company_id = $1 AND id = $2`,
+            [co.companyId, proposalId],
+          );
+          const persistedProp = persistedPropRes.rows[0];
+          if (persistedProp === undefined) {
+            throw new Error(`Persisted Goal K change_proposal ${proposalId} missing from PostgreSQL`);
+          }
+          const totalEvolutionCost =
+            BigInt(persistedProp.rd_cost_micro_usd) + BigInt(persistedProp.eval_cost_micro_usd);
+          const evolutionCostCap = BigInt(persistedProp.cost_cap_micro_usd);
+          if (
+            persistedProp.status !== 'EXPERIMENT' ||
+            persistedProp.proposer_principal_id === co.founderPrincipalId ||
+            persistedProp.implementer_principal_id === null ||
+            persistedProp.implementer_principal_id === co.founderPrincipalId ||
+            persistedProp.evaluator_principal_id === null ||
+            persistedProp.evaluator_principal_id === co.founderPrincipalId ||
+            persistedProp.evaluator_principal_id === persistedProp.proposer_principal_id ||
+            persistedProp.evaluator_principal_id === persistedProp.implementer_principal_id ||
+            persistedProp.target_capability_version_id !== candidateVersionId ||
+            totalEvolutionCost > evolutionCostCap
+          ) {
+            throw new Error(
+              `Goal K change_proposal ${proposalId} failed promotion-ready invariants: status=${persistedProp.status}, proposer=${persistedProp.proposer_principal_id}, implementer=${String(persistedProp.implementer_principal_id)}, evaluator=${String(persistedProp.evaluator_principal_id)}, founder=${co.founderPrincipalId}, targetCapVer=${String(persistedProp.target_capability_version_id)} (expected ${candidateVersionId}), cost=${totalEvolutionCost.toString()}/${evolutionCostCap.toString()}`,
+            );
+          }
+
+          // 4. Create controlled A/B/C experiment with baseline + variant arms, frozen assignments,
+          //    and recorded outcomes so GET /api/experiments/:id/report returns real report rows
+          const baselineArmCode = 'arm-a-baseline';
+          const variantArmCode = 'arm-b-candidate';
+          const expRes = await createExperiment(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-exp:${randomUUID()}`,
+            name: experimentName,
+            protocolHash: sha256Hex(`protocol:${experimentName}`),
+            datasetRef: 'dataset://qa-channel-scoring-holdout',
+            holdoutHash: dsHash,
+            rubricHash,
+            maxAllowedRegressionBps: 200,
+            amortizationRuns: 10,
+          });
+          const expId = expRes.result.experimentId;
+          const baseVar = await registerExperimentVariant(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-exp-base:${randomUUID()}`,
+            experimentId: expId,
+            armCode: baselineArmCode,
+            role: 'BASELINE',
+            namespaceKey: `ns:${expId}:baseline`,
+            capabilityId: v1Reg.result.capability.capabilityId,
+            capabilityVersionId: v1Reg.result.version.versionId,
+            rdCostMicroUsd: microUsd(0n),
+            maintenanceCostMicroUsd: microUsd(5_000n),
+          });
+          const candVar = await registerExperimentVariant(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-exp-cand:${randomUUID()}`,
+            experimentId: expId,
+            armCode: variantArmCode,
+            role: 'VARIANT',
+            namespaceKey: `ns:${expId}:candidate`,
+            capabilityId: candidateCapability.capability.capabilityId,
+            capabilityVersionId: candidateVersionId,
+            rdCostMicroUsd: microUsd(10_000n),
+            maintenanceCostMicroUsd: microUsd(2_000n),
+          });
+          const assigned = await assignExperimentSamples(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-exp-assign:${randomUUID()}`,
+            experimentId: expId,
+            sampleKeys: ['sample-east-1', 'sample-east-2', 'sample-east-3'],
+          });
+
+          const armSpecs = [
+            {
+              variantId: baseVar.result.variantId,
+              namespaceKey: `ns:${expId}:baseline`,
+              directCost: microUsd(5_000n),
+              durationMs: 260,
+            },
+            {
+              variantId: candVar.result.variantId,
+              namespaceKey: `ns:${expId}:candidate`,
+              directCost: microUsd(2_200n),
+              durationMs: 140,
+            },
+          ] as const;
+
+          for (const armSpec of armSpecs) {
+            const armAssignments = assigned.result.assignments.filter(
+              (a) => a.variantId === armSpec.variantId,
+            );
+            for (let idx = 0; idx < armAssignments.length; idx += 1) {
+              const assignment = armAssignments[idx]!;
+              const exec = await executeExperimentAssignment(
+                bus,
+                {
+                  armRunner: {
+                    executeArm: async () => ({
+                      outputBytes: `${armSpec.namespaceKey}:${idx}:ok`,
+                      directInferenceMicroUsd: armSpec.directCost,
+                      durationMs: armSpec.durationMs,
+                    }),
+                  },
+                  outputEvaluator: {
+                    evaluateOutput: () => 'PASS',
+                  },
+                },
+                {
+                  companyId: co.companyId,
+                  actorPrincipalId: coordinatorRes.result.principalId,
+                  idempotencyKey: `qa-evo-exp-exec:${armSpec.variantId}:${idx}:${randomUUID()}`,
+                  experimentId: expId,
+                  assignmentId: assignment.assignmentId,
+                },
+              );
+              await recordExperimentOutcome(bus, {
+                companyId: co.companyId,
+                actorPrincipalId: coordinatorRes.result.principalId,
+                idempotencyKey: `qa-evo-exp-out:${armSpec.variantId}:${idx}:${randomUUID()}`,
+                experimentId: expId,
+                variantId: armSpec.variantId,
+                assignmentId: assignment.assignmentId,
+                executionId: exec.result.executionId,
+                namespaceKey: armSpec.namespaceKey,
+                verdict: 'PASS',
+                directInferenceMicroUsd: armSpec.directCost,
+                durationMs: armSpec.durationMs,
+              });
+            }
+          }
+          await completeExperiment(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-exp-complete:${randomUUID()}`,
+            experimentId: expId,
+            targetStatus: 'COMPLETED',
+          });
+
+          // 5. Open an identifiable active budget envelope for #/ops/governance?subTab=budgets
+          const budgetEnv = await openEnvelope(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-evo-budget-env:${randomUUID()}`,
+            accountId: co.budgetAccountId,
+            orgId: orgId(co.rootOrgId),
+            ownerPrincipalId: co.founderPrincipalId,
+            label: budgetEnvelopeLabel,
+            capMicroUsd: nonNegativeMicroUsd(12_500_000n),
+          });
+
+          return {
+            evaluatorPrincipalId,
+            capabilityId: v1Reg.result.capability.capabilityId,
+            targetCapabilitySlug,
+            baselineVersionId: v1Reg.result.version.versionId,
+            candidateVersionId,
+            evaluationId: verifyRes.result.evaluation.evaluationId,
+            proposalId,
+            proposalTitle,
+            baselineHash: v1Hash,
+            experimentId: expId,
+            experimentName,
+            baselineArmCode,
+            variantArmCode,
+            budgetEnvelopeId: budgetEnv.result.envelopeId,
+            budgetEnvelopeLabel,
           };
         },
 

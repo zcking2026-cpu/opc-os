@@ -369,6 +369,16 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
         await deliverablesPreviewDialog.locator('.ds-file-preview-body').innerText()
       ).trim();
       expect(deliverablesPreviewBodyText).toBe(detailPreviewBodyText);
+
+      // Regression (UX-531-08): open preview drawer keeps 复制内容 and strictly 1 primary download button
+      await expect(
+        deliverablesPreviewDialog.getByRole('button', { name: '复制内容' }),
+      ).toBeVisible();
+      await expect(deliverablesPreviewDialog.getByRole('button', { name: /下载/ })).toHaveCount(1);
+      await expect(
+        deliverablesPreviewDialog.getByRole('button', { name: '下载文档' }),
+      ).toBeVisible();
+
       await page.waitForTimeout(250);
       await maybeCapture(page, 'journey-a-05-deliverables.png');
     } finally {
@@ -597,6 +607,52 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       // Inspect Execution & Runtime (#/ops/execution) and confirm seeded failed task anomaly is observable
       await page.goto(`${opcApp.origin}/#/ops/execution`, { waitUntil: 'domcontentloaded' });
       await expect(page.getByText(failedSeed.title).first()).toBeVisible({ timeout: 15_000 });
+
+      // Regression (UX-531-04 / F-004): at 1440x900, live Tasks & Steps table and seeded FAILED status cell
+      // render strictly above Create Task form and within the 1440x900 viewport BEFORE any scrolling
+      const tasksTableWrap = page.getByTestId('ops-tasks-table');
+      const createTaskForm = page.getByTestId('ops-create-task-form');
+      await expect(tasksTableWrap).toBeVisible({ timeout: 10_000 });
+      await expect(createTaskForm).toBeVisible({ timeout: 10_000 });
+
+      const failedTaskRow = tasksTableWrap
+        .locator('tbody tr', { hasText: failedSeed.taskId })
+        .first();
+      await expect(failedTaskRow).toBeVisible({ timeout: 10_000 });
+      await expect(failedTaskRow).toContainText(failedSeed.title);
+      const taskStatusCell = failedTaskRow.locator('td').nth(1);
+      const failedStepStatusCell = failedTaskRow.locator('td').nth(2);
+      const failedStatusBadge = failedStepStatusCell.getByText('FAILED', { exact: true });
+      await expect(taskStatusCell).toBeVisible({ timeout: 10_000 });
+      await expect(failedStatusBadge).toBeVisible({ timeout: 10_000 });
+
+      const scrollYBeforeMeasure = await page.evaluate(() => {
+        const g = globalThis as unknown as { readonly scrollY?: number };
+        return g.scrollY ?? 0;
+      });
+      expect(scrollYBeforeMeasure).toBe(0);
+
+      const tasksTableBox = await tasksTableWrap.boundingBox();
+      const taskStatusBox = await taskStatusCell.boundingBox();
+      const failedStatusCellBox = await failedStepStatusCell.boundingBox();
+      const failedStatusBadgeBox = await failedStatusBadge.boundingBox();
+      const createTaskFormBox = await createTaskForm.boundingBox();
+      expect(tasksTableBox).not.toBeNull();
+      expect(taskStatusBox).not.toBeNull();
+      expect(failedStatusCellBox).not.toBeNull();
+      expect(failedStatusBadgeBox).not.toBeNull();
+      expect(createTaskFormBox).not.toBeNull();
+      expect(tasksTableBox!.y).toBeLessThan(createTaskFormBox!.y);
+      for (const box of [taskStatusBox!, failedStatusCellBox!, failedStatusBadgeBox!]) {
+        expect(box.y + box.height).toBeLessThanOrEqual(createTaskFormBox!.y);
+        expect(box.width).toBeGreaterThan(0);
+        expect(box.height).toBeGreaterThan(0);
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(1440);
+        expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.y + box.height).toBeLessThanOrEqual(900);
+      }
+
       await maybeCapture(page, 'journey-c-04-ops-execution.png');
     } finally {
       await context.close();
@@ -688,6 +744,8 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await expect(approvedHistoryCard).toContainText('已批准');
       await expect(approvedHistoryCard).toContainText('Founder QA');
       await expect(approvedHistoryCard).toContainText('外部合作简报邮件审批任务');
+      // Regression (UX-531-05): rendered archive card visibly displays the sanitized email subject
+      await expect(approvedHistoryCard).toContainText('Q4 竞品调研摘要同步');
       await maybeCapture(page, 'journey-d-02b-approval-history.png');
 
       // 2. Switch to Verifications tab -> verify Reject ConfirmDialog opens & cancels safely, then submit RETRY with explicit notes
@@ -719,6 +777,22 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await maybeCapture(page, 'journey-d-03b-verification-retry-confirm.png');
       await verifyCard.getByRole('button', { name: '要求修改重试' }).click();
       await expect(verifyCard).toBeHidden({ timeout: 15_000 });
+
+      // 2b. Regression (UX-531-05): once all pending queues are empty, #/approvals?tab=history displays
+      //     the unambiguous '待办队列已清空' badge AND continues showing the sanitized email subject on the archive card
+      await page.goto(`${opcApp.origin}/#/approvals?tab=history`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await expect(page.locator('.appr-title-row .ds-badge')).toHaveText('待办队列已清空', {
+        timeout: 15_000,
+      });
+      const historyEmailCardAfterClear = page
+        .locator(
+          `article[data-history-category="action"][data-history-task-id="${seededApproval.taskId}"]`,
+        )
+        .first();
+      await expect(historyEmailCardAfterClear).toBeVisible({ timeout: 15_000 });
+      await expect(historyEmailCardAfterClear).toContainText('Q4 竞品调研摘要同步');
 
       // 3. Return to Operations -> Governance & Security (#/ops/governance), force a fresh HTTP 200 load,
       //    and assert zero error state plus exact approved item is ABSENT from the pending queue
@@ -1009,6 +1083,92 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await expect(page.getByRole('heading', { name: '登录 OPC OS' })).toHaveCount(0);
     } finally {
       await context.close();
+    }
+  });
+
+  test('F-005 Regression: Approvals header badge never shows 待办队列已清空 when initial overview fails (503/403), and shows it only after a successful zero-pending load', async () => {
+    const freshFounderToken = await opcApp.issueFreshFounderToken();
+
+    // 1. Initial 503 failure on GET /api/overview -> badge shows '待办状态暂不可用' (NEVER '待办队列已清空'),
+    //    then recovers to '待办队列已清空' after fault removal + retry
+    const ctx503 = await createGuardedContext(browser, opcApp.origin);
+    try {
+      await ctx503.addInitScript((tok: string) => {
+        (
+          globalThis as unknown as {
+            readonly sessionStorage: { setItem(k: string, v: string): void };
+          }
+        ).sessionStorage.setItem('opc_founder_token', tok);
+      }, freshFounderToken);
+      const page = await ctx503.newPage();
+      const fail503Handler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'SERVICE_UNAVAILABLE', message: 'Overview temporarily unavailable' },
+          }),
+        });
+      };
+      await page.route('**/api/overview**', fail503Handler);
+      const overview503Promise = page.waitForResponse(
+        (res) => res.url().includes('/api/overview') && res.status() === 503,
+        { timeout: 15_000 },
+      );
+      await page.goto(`${opcApp.origin}/#/approvals?tab=history`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await overview503Promise;
+
+      const headerBadge = page.locator('.appr-title-row .ds-badge');
+      await expect(headerBadge).toHaveText('待办状态暂不可用', { timeout: 10_000 });
+      await expect(headerBadge).not.toHaveText('待办队列已清空');
+
+      // Remove 503 fault and retry -> successful zero-pending load shows '待办队列已清空'
+      await page.unroute('**/api/overview**', fail503Handler);
+      const overview200Promise = page.waitForResponse(
+        (res) => res.url().includes('/api/overview') && res.status() === 200,
+        { timeout: 15_000 },
+      );
+      await page.getByRole('button', { name: '刷新待办队列' }).click();
+      await overview200Promise;
+      await expect(headerBadge).toHaveText('待办队列已清空', { timeout: 15_000 });
+    } finally {
+      await ctx503.close();
+    }
+
+    // 2. Initial 403 FORBIDDEN on GET /api/overview -> badge shows '待办状态暂不可用' (NEVER '待办队列已清空')
+    const ctx403 = await createGuardedContext(browser, opcApp.origin);
+    try {
+      await ctx403.addInitScript((tok: string) => {
+        (
+          globalThis as unknown as {
+            readonly sessionStorage: { setItem(k: string, v: string): void };
+          }
+        ).sessionStorage.setItem('opc_founder_token', tok);
+      }, freshFounderToken);
+      const page = await ctx403.newPage();
+      await page.route('**/api/overview**', async (route) => {
+        await route.fulfill({
+          status: 403,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'FORBIDDEN', message: 'Missing view.query permission' },
+          }),
+        });
+      });
+      const overview403Promise = page.waitForResponse(
+        (res) => res.url().includes('/api/overview') && res.status() === 403,
+        { timeout: 15_000 },
+      );
+      await page.goto(`${opcApp.origin}/#/approvals`, { waitUntil: 'domcontentloaded' });
+      await overview403Promise;
+
+      const headerBadge = page.locator('.appr-title-row .ds-badge');
+      await expect(headerBadge).toHaveText('待办状态暂不可用', { timeout: 10_000 });
+      await expect(headerBadge).not.toHaveText('待办队列已清空');
+    } finally {
+      await ctx403.close();
     }
   });
 });

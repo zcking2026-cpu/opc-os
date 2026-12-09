@@ -92,6 +92,49 @@ function getMcpStatusPillClass(status: ExternalMcpServerDto['status']): string {
   }
 }
 
+function buildMcpConnectNotice(
+  transportLabel: string,
+  server: ExternalMcpServerDto,
+): { readonly tone: 'info' | 'warn'; readonly text: string } {
+  if (server.status === 'connected') {
+    return {
+      tone: 'info',
+      text: `已连接 ${transportLabel} MCP「${server.displayName}」(${server.serverId})，注册 ${server.toolCount} 个工具。`,
+    };
+  }
+  const statusLabel = server.status === 'error' ? '连接失败' : `未连接（${server.status}）`;
+  const detail =
+    typeof server.lastError === 'string' && server.lastError.trim().length > 0
+      ? `：${server.lastError.trim()}`
+      : '';
+  return {
+    tone: 'warn',
+    text: `${transportLabel} MCP「${server.displayName}」(${server.serverId})${statusLabel}${detail}`,
+  };
+}
+
+function describeCapabilityRiskTierHint(riskTier: string): string {
+  switch (riskTier.trim().toUpperCase()) {
+    case 'T0':
+      return '本地只读';
+    case 'T1':
+      return '低风险';
+    case 'T2':
+      return '中风险';
+    case 'T3':
+      return '高风险需审批';
+    case 'T4':
+    case 'T5':
+      return '极高风险需审批';
+    default:
+      return '需核验风险';
+  }
+}
+
+function describeCapabilitySideEffectHint(sideEffect: string): string {
+  return sideEffect.trim().toLowerCase() === 'write' ? '可写入' : '只读';
+}
+
 export function CapabilitiesTab(props: CapabilitiesTabProps) {
   const {
     capabilities,
@@ -183,13 +226,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
       browser: browserKind,
     });
     if (server !== null) {
-      setMcpNotice({
-        tone: server.status === 'connected' ? 'info' : 'warn',
-        text:
-          server.status === 'connected'
-            ? `已启动托管浏览器 MCP「${server.displayName}」(${server.serverId})，发现 ${server.toolCount} 个工具。`
-            : `托管浏览器 MCP「${server.serverId}」状态：${server.status}${server.lastError ? ` — ${server.lastError}` : ''}`,
-      });
+      setMcpNotice(buildMcpConnectNotice('托管浏览器', server));
     }
   };
 
@@ -221,14 +258,13 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
         ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
       });
       if (server !== null) {
-        setCustomServerId('');
-        setCustomDisplayName('');
-        setCustomCommand('');
-        setCustomArgsRaw('');
-        setMcpNotice({
-          tone: server.status === 'connected' ? 'info' : 'warn',
-          text: `已连接 Stdio MCP「${server.displayName}」(${server.serverId})，注册 ${server.toolCount} 个工具。`,
-        });
+        if (server.status === 'connected') {
+          setCustomServerId('');
+          setCustomDisplayName('');
+          setCustomCommand('');
+          setCustomArgsRaw('');
+        }
+        setMcpNotice(buildMcpConnectNotice('Stdio', server));
       }
       return;
     }
@@ -245,13 +281,12 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
       url,
     });
     if (server !== null) {
-      setCustomServerId('');
-      setCustomDisplayName('');
-      setCustomUrl('');
-      setMcpNotice({
-        tone: server.status === 'connected' ? 'info' : 'warn',
-        text: `已连接 HTTP MCP「${server.displayName}」(${server.serverId})，注册 ${server.toolCount} 个工具。`,
-      });
+      if (server.status === 'connected') {
+        setCustomServerId('');
+        setCustomDisplayName('');
+        setCustomUrl('');
+      }
+      setMcpNotice(buildMcpConnectNotice('HTTP', server));
     }
   };
 
@@ -304,6 +339,8 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
         {mcpNotice !== null && (
           <div
             className={mcpNotice.tone === 'info' ? 'banner-info' : 'banner-warn'}
+            role={mcpNotice.tone === 'warn' ? 'alert' : 'status'}
+            data-testid="mcp-connect-notice"
             style={{ marginBottom: '12px' }}
           >
             {mcpNotice.text}
@@ -641,7 +678,9 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                                     </td>
                                     <td>
                                       <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                                        <span className="pill pill-muted">{tool.riskTier}</span>
+                                        <span className="pill pill-muted">
+                                          {tool.riskTier} {describeCapabilityRiskTierHint(tool.riskTier)}
+                                        </span>
                                         <span
                                           className={`pill ${
                                             tool.sideEffect === 'write'
@@ -649,11 +688,17 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                                               : 'pill-sky'
                                           }`}
                                         >
-                                          {tool.sideEffect}
+                                          {tool.sideEffect} ({describeCapabilitySideEffectHint(tool.sideEffect)})
                                         </span>
                                       </div>
                                     </td>
-                                    <td style={{ fontSize: '12px', color: '#cbd5e1' }}>
+                                    <td
+                                      data-testid="mcp-tool-description"
+                                      style={{
+                                        fontSize: '12px',
+                                        color: 'var(--ds-text-secondary, #475569)',
+                                      }}
+                                    >
                                       {tool.description || '—'}
                                     </td>
                                   </tr>

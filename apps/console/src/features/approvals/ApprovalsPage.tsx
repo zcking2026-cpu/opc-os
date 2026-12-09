@@ -1187,6 +1187,20 @@ export function ApprovalsPage(): React.JSX.Element {
   const totalPendingCount =
     approvals.length + verifyingQueue.badgeCount + clarificationQueue.items.length;
 
+  const hasSuccessfulOverview = overview !== null && !coreForbidden && coreError === null;
+
+  const isPendingQueueHydrating =
+    (overview === null && !coreForbidden && coreError === null) ||
+    (overview === null && refreshing) ||
+    verifyingQueue.loadingTasks.length > 0 ||
+    clarificationQueue.running;
+
+  const isPendingQueueUnavailable =
+    !isPendingQueueHydrating &&
+    (!hasSuccessfulOverview ||
+      verifyingQueue.erroredTasks.length > 0 ||
+      clarificationQueue.erroredCandidateCount > 0);
+
   const syncPercent =
     hydrationProgress.total > 0
       ? Math.min(100, Math.round((hydrationProgress.checked / hydrationProgress.total) * 100))
@@ -1226,8 +1240,24 @@ export function ApprovalsPage(): React.JSX.Element {
         <div className="appr-header-text">
           <div className="appr-title-row">
             <h1 className="appr-title">待我审批</h1>
-            <Badge tone={totalPendingCount > 0 ? 'warning' : 'success'} size="sm" dot>
-              {totalPendingCount > 0 ? `共 ${totalPendingCount} 项待处理` : '当前队列已清空'}
+            <Badge
+              tone={
+                totalPendingCount > 0
+                  ? 'warning'
+                  : isPendingQueueHydrating || isPendingQueueUnavailable
+                    ? 'neutral'
+                    : 'success'
+              }
+              size="sm"
+              dot
+            >
+              {totalPendingCount > 0
+                ? `共 ${totalPendingCount} 项待处理`
+                : isPendingQueueHydrating
+                  ? '待办加载中…'
+                  : isPendingQueueUnavailable
+                    ? '待办状态暂不可用'
+                    : '待办队列已清空'}
             </Badge>
           </div>
           <p className="appr-subtitle">

@@ -932,6 +932,7 @@ export function DeliverablesPage(): React.JSX.Element {
                 attachment={activePreviewEntry.attachment}
                 kind={activePreviewEntry.kind}
                 title={activePreviewEntry.title}
+                hideDownload
               />
             ) : (
               <FilePreview
@@ -939,7 +940,7 @@ export function DeliverablesPage(): React.JSX.Element {
                 title={activePreviewEntry.title}
                 textContent={activePreviewEntry.textContent}
                 language={activePreviewEntry.language}
-                onDownload={() => void handleDownloadEntry(activePreviewEntry)}
+                hideDownload
               />
             )}
 

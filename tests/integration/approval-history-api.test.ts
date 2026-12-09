@@ -5,6 +5,7 @@ import { createOpcServer } from '../../apps/server/src/app.js';
 import type {
   ApprovalHistoryItemDto,
   ApprovalHistoryResponse,
+  OverviewResponse,
 } from '../../apps/server/src/routes.js';
 import {
   CommandBus,
@@ -1054,8 +1055,8 @@ describe('UX-011: PG16-backed GET /api/approvals/history API', () => {
           notes: 'Approved email window',
           capabilityRef: 'email.send',
           targetRef: 'finance@partner.example',
-          title: '发送外部邮件（对象：finance@partner.example，预算上限约 $0.05）',
-          summary: '发送外部邮件（对象：finance@partner.example，预算上限约 $0.05）',
+          title: '发送外部邮件（主题：Invoice Copy，对象：finance@partner.example，预算上限约 $0.05）',
+          summary: '发送外部邮件（主题：Invoice Copy，对象：finance@partner.example，预算上限约 $0.05）',
         });
 
         // --- Action 4: Unapproved time-expired PENDING request ---
@@ -1552,6 +1553,395 @@ describe('UX-011: PG16-backed GET /api/approvals/history API', () => {
           title: '调用外部服务接口（对象：hooks.clean-partner.example，预算上限约 $0.25）',
           summary: '调用外部服务接口（对象：hooks.clean-partner.example，预算上限约 $0.25）',
         });
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('UX-531-05: extracts and sanitizes email subject into businessSummary, redacts inline secrets in subject, and preserves 401/403/tenant isolation', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+
+      const coA = await bootstrapCompany(pool, {
+        companyName: 'Email Subject Tenant A',
+        founderName: 'Founder A',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 6, maxQueued: 12, maxWaitMs: 5_000 },
+        idempotencyKey: `boot-email-subj-a:${randomUUID()}`,
+      });
+      const coB = await bootstrapCompany(pool, {
+        companyName: 'Email Subject Tenant B',
+        founderName: 'Founder B',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 6, maxQueued: 12, maxWaitMs: 5_000 },
+        idempotencyKey: `boot-email-subj-b:${randomUUID()}`,
+      });
+
+      const workerA = await createPrincipal(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `worker-email-a:${randomUUID()}`,
+        kind: 'service',
+        name: 'Email Worker A',
+        orgId: coA.rootOrgId,
+        permissions: ['step.claim', 'action.prepare'],
+      });
+      const noViewUserA = await createPrincipal(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `noview-email-a:${randomUUID()}`,
+        kind: 'human',
+        name: 'No View Human A',
+        orgId: coA.rootOrgId,
+        permissions: ['task.create'],
+        issueApiToken: true,
+      });
+
+      const taskA = await createTask(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `task-email-a:${randomUUID()}`,
+        title: 'External Email Briefing Task',
+        goal: 'Send sanitized briefing emails after approval',
+        steps: [{ stepKey: 'send-email', title: 'Send Briefing Email', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `task-email-a-ready:${randomUUID()}`,
+        taskId: taskA.result.taskId,
+        expectedVersion: taskA.result.version,
+        targetStatus: 'READY',
+      });
+      const stepA = taskA.result.steps[0]!;
+      const claimedA = await claimStep(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        idempotencyKey: `claim-email-a:${randomUUID()}`,
+        stepId: stepA.stepId,
+      });
+
+      // 1) Clean Chinese + English subject email action
+      const prepCleanEmail = await prepareAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        idempotencyKey: `prep-clean-email:${randomUUID()}`,
+        taskId: taskA.result.taskId,
+        stepId: stepA.stepId,
+        runId: claimedA.result.runId,
+        capabilityRef: 'email.send',
+        businessKey: 'bk-email-clean-1',
+        params: {
+          recipient: 'partner-qa@example.invalid',
+          subject: 'Q4 竞品调研摘要同步',
+          body: '请查收 Q4 调研摘要。',
+        },
+        estimatedCostMicroUsd: microUsd(10_000n),
+        requiresApproval: true,
+      });
+      await approveAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `appr-clean-email:${randomUUID()}`,
+        approvalId: prepCleanEmail.result.approvalId!,
+        expectedParamsHash: prepCleanEmail.result.paramsHash,
+        reason: 'Approved clean briefing email',
+      });
+
+      // 2) Email action whose subject embeds multiple inline secrets/tokens/URL credentials
+      const leakedSk = 'sk-proj-secretEmailSubject99999';
+      const leakedBearer = 'Bearer super_secret_bearer_token_abc';
+      const leakedApiKey = 'mySecretApiKeyValue42';
+      const leakedHex = 'abcdef0123456789abcdef0123456789';
+      const prepSecretSubjectEmail = await prepareAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        idempotencyKey: `prep-secret-email:${randomUUID()}`,
+        taskId: taskA.result.taskId,
+        stepId: stepA.stepId,
+        runId: claimedA.result.runId,
+        capabilityRef: 'email.send',
+        businessKey: 'bk-email-secret-2',
+        params: {
+          recipient: 'security@partner.example',
+          subject: `合作同步 ${leakedSk} ${leakedBearer} api_key=${leakedApiKey} ${leakedHex} https://alice:toppass@portal.partner.example/doc?token=tok123`,
+          body: 'Secret test body',
+        },
+        estimatedCostMicroUsd: microUsd(20_000n),
+        requiresApproval: true,
+      });
+      await approveAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `appr-secret-email:${randomUUID()}`,
+        approvalId: prepSecretSubjectEmail.result.approvalId!,
+        expectedParamsHash: prepSecretSubjectEmail.result.paramsHash,
+        reason: 'Approved secret-subject test email',
+      });
+
+      // 3) F-001: Email action whose subject embeds single-quoted and double-quoted credential assignments
+      //    (including spaces & escaped quotes inside quotes) alongside readable subject context
+      const sqSecretMarker = 'SYNTH_SQ_SECRET_991';
+      const dqSecretMarker = 'SYNTH_DQ_SECRET_882';
+      const dqSpaceMarker = 'SYNTH_DQ_SPACE_773';
+      const sqEscMarker = 'SYNTH_SQ_ESC_664';
+      const prepQuotedSecretEmail = await prepareAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        idempotencyKey: `prep-quoted-secret-email:${randomUUID()}`,
+        taskId: taskA.result.taskId,
+        stepId: stepA.stepId,
+        runId: claimedA.result.runId,
+        capabilityRef: 'email.send',
+        businessKey: 'bk-email-quoted-secret-3',
+        params: {
+          recipient: 'audit@partner.example',
+          subject: `季度财务复核 password='${sqSecretMarker}' api_key="${dqSecretMarker}" pwd="${dqSpaceMarker} \\"q\\"" secret='it\\'s ${sqEscMarker}' 请核对`,
+          body: 'Quoted credential redaction test body',
+        },
+        estimatedCostMicroUsd: microUsd(15_000n),
+        requiresApproval: true,
+      });
+      await approveAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `appr-quoted-secret-email:${randomUUID()}`,
+        approvalId: prepQuotedSecretEmail.result.approvalId!,
+        expectedParamsHash: prepQuotedSecretEmail.result.paramsHash,
+        reason: 'Approved quoted-secret-subject test email',
+      });
+
+      // 4) F-001 Round 2: Empty assignment immediately preceding a quoted credential
+      //    (both space-separated and adjacent) must never allow the empty key to swallow the next key name.
+      const emptyThenDqMarker = 'SYNTH_AFTER_EMPTY_DQ_551';
+      const emptyThenSqMarker = 'SYNTH_AFTER_EMPTY_SQ_442';
+      const prepEmptyThenQuotedEmail = await prepareAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        idempotencyKey: `prep-empty-then-quoted-email:${randomUUID()}`,
+        taskId: taskA.result.taskId,
+        stepId: stepA.stepId,
+        runId: claimedA.result.runId,
+        capabilityRef: 'email.send',
+        businessKey: 'bk-email-empty-then-quoted-4',
+        params: {
+          recipient: 'audit-empty@partner.example',
+          subject: `空值边界巡检 password= api_key="${emptyThenDqMarker}" token=secret='${emptyThenSqMarker}' 确认完成`,
+          body: 'Empty assignment boundary redaction test body',
+        },
+        estimatedCostMicroUsd: microUsd(12_000n),
+        requiresApproval: true,
+      });
+      await approveAction(bus, {
+        companyId: coA.companyId,
+        actorPrincipalId: coA.founderPrincipalId,
+        idempotencyKey: `appr-empty-then-quoted-email:${randomUUID()}`,
+        approvalId: prepEmptyThenQuotedEmail.result.approvalId!,
+        expectedParamsHash: prepEmptyThenQuotedEmail.result.paramsHash,
+        reason: 'Approved empty-then-quoted-secret test email',
+      });
+
+      const app = createOpcServer({ pool, bus });
+      try {
+        // 401 unauthorized still enforced
+        const unauthRes = await app.inject({
+          method: 'GET',
+          url: '/api/approvals/history',
+        });
+        expect(unauthRes.statusCode).toBe(401);
+
+        // 403 missing view.query still enforced
+        const forbiddenRes = await app.inject({
+          method: 'GET',
+          url: '/api/approvals/history',
+          headers: { authorization: `Bearer ${noViewUserA.result.apiToken!}` },
+        });
+        expect(forbiddenRes.statusCode).toBe(403);
+
+        // Tenant A sees sanitized email subjects
+        const resA = await app.inject({
+          method: 'GET',
+          url: '/api/approvals/history?category=action',
+          headers: { authorization: `Bearer ${coA.founderToken!}` },
+        });
+        expect(resA.statusCode).toBe(200);
+        const bodyA = resA.json<ApprovalHistoryResponse>();
+        expect(bodyA.counts.action).toBe(4);
+
+        const byId = new Map<string, ApprovalHistoryItemDto>(
+          bodyA.items.map((item) => [item.id, item]),
+        );
+
+        const cleanItem = byId.get(prepCleanEmail.result.approvalId!)!;
+        expect(cleanItem).toMatchObject({
+          category: 'action',
+          capabilityRef: 'email.send',
+          targetRef: 'partner-qa@example.invalid',
+          title: '发送外部邮件（主题：Q4 竞品调研摘要同步，对象：partner-qa@example.invalid，预算上限约 $0.01）',
+          summary:
+            '发送外部邮件（主题：Q4 竞品调研摘要同步，对象：partner-qa@example.invalid，预算上限约 $0.01）',
+        });
+
+        const secretItem = byId.get(prepSecretSubjectEmail.result.approvalId!)!;
+        expect(secretItem.title).toContain('发送外部邮件（主题：合作同步');
+        expect(secretItem.title).toContain('[REDACTED]');
+        expect(secretItem.title).toBe(secretItem.summary);
+
+        // F-001 assertions: BOTH single-quoted and double-quoted secrets must be redacted in title & summary
+        // while readable non-secret subject context remains intact
+        const quotedSecretItem = byId.get(prepQuotedSecretEmail.result.approvalId!)!;
+        expect(quotedSecretItem).toBeDefined();
+        expect(quotedSecretItem.title).toBe(quotedSecretItem.summary);
+        expect(quotedSecretItem.title).toContain('发送外部邮件（主题：季度财务复核');
+        expect(quotedSecretItem.title).toContain('请核对');
+        expect(quotedSecretItem.title).toContain('password=[REDACTED]');
+        expect(quotedSecretItem.title).toContain('api_key=[REDACTED]');
+        expect(quotedSecretItem.title).toContain('pwd=[REDACTED]');
+        expect(quotedSecretItem.title).toContain('secret=[REDACTED]');
+        for (const marker of [sqSecretMarker, dqSecretMarker, dqSpaceMarker, sqEscMarker]) {
+          expect(quotedSecretItem.title).not.toContain(marker);
+          expect(quotedSecretItem.summary).not.toContain(marker);
+        }
+
+        const emptyThenQuotedItem = byId.get(prepEmptyThenQuotedEmail.result.approvalId!)!;
+        expect(emptyThenQuotedItem).toBeDefined();
+        expect(emptyThenQuotedItem.title).toBe(emptyThenQuotedItem.summary);
+        expect(emptyThenQuotedItem.title).toContain('发送外部邮件（主题：空值边界巡检');
+        expect(emptyThenQuotedItem.title).toContain('确认完成');
+        expect(emptyThenQuotedItem.title).toContain('api_key=[REDACTED]');
+        expect(emptyThenQuotedItem.title).toContain('secret=[REDACTED]');
+        const serializedEmptyCheck = JSON.stringify(bodyA);
+        for (const marker of [emptyThenDqMarker, emptyThenSqMarker]) {
+          expect(emptyThenQuotedItem.title).not.toContain(marker);
+          expect(emptyThenQuotedItem.summary).not.toContain(marker);
+          expect(serializedEmptyCheck).not.toContain(marker);
+        }
+
+        const serializedA = JSON.stringify(bodyA);
+        expect(serializedA).not.toContain(leakedSk);
+        expect(serializedA).not.toContain('super_secret_bearer_token_abc');
+        expect(serializedA).not.toContain(leakedApiKey);
+        expect(serializedA).not.toContain(leakedHex);
+        expect(serializedA).not.toContain('toppass');
+        expect(serializedA).not.toContain('tok123');
+        expect(serializedA).not.toContain(sqSecretMarker);
+        expect(serializedA).not.toContain(dqSecretMarker);
+        expect(serializedA).not.toContain(dqSpaceMarker);
+        expect(serializedA).not.toContain(sqEscMarker);
+
+        // Tenant B sees ZERO rows from Tenant A (strict tenant isolation)
+        const resB = await app.inject({
+          method: 'GET',
+          url: '/api/approvals/history',
+          headers: { authorization: `Bearer ${coB.founderToken!}` },
+        });
+        expect(resB.statusCode).toBe(200);
+        expect(resB.json()).toEqual({
+          items: [],
+          counts: { action: 0, verification: 0, clarification: 0, total: 0 },
+        });
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('F-002: GET /api/overview returns company-scoped newest-first recentTasks across >100 older same-priority tasks while keeping priority-first overview.tasks', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const coA = await bootstrapCompany(pool, {
+        companyName: 'Recent Tasks Tenant A',
+        founderName: 'Founder Recent A',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 4, maxRequests: 4, maxQueued: 8, maxWaitMs: 5_000 },
+        idempotencyKey: `boot-recent-a:${randomUUID()}`,
+      });
+      const coB = await bootstrapCompany(pool, {
+        companyName: 'Recent Tasks Tenant B',
+        founderName: 'Founder Recent B',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 4, maxRequests: 4, maxQueued: 8, maxWaitMs: 5_000 },
+        idempotencyKey: `boot-recent-b:${randomUUID()}`,
+      });
+
+      // Seed 105 older same-priority tasks in Tenant A (exceeding both the 12-item picker and 100-row overview.tasks cap)
+      const olderIds: string[] = [];
+      for (let i = 1; i <= 105; i += 1) {
+        olderIds.push(randomUUID());
+      }
+      await pool.query(
+        `INSERT INTO opc.task (
+           company_id, id, created_by_principal_id, title, goal, status, priority, created_at, updated_at
+         )
+         SELECT
+           $1::uuid,
+           u.id,
+           $2::uuid,
+           'Older Batch Task #' || u.ord,
+           'Seeded older same-priority task',
+           'DRAFT',
+           500,
+           clock_timestamp() - interval '3 hours' + make_interval(secs => u.ord),
+           clock_timestamp() - interval '3 hours' + make_interval(secs => u.ord)
+         FROM unnest($3::uuid[]) WITH ORDINALITY AS u(id, ord)`,
+        [coA.companyId, coA.founderPrincipalId, olderIds],
+      );
+
+      // Seed 1 newest task in Tenant A with the SAME priority (500) -> omitted from overview.tasks (LIMIT 100 ASC), MUST be #1 in recentTasks!
+      const newestTaskAId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.task (
+           company_id, id, created_by_principal_id, title, goal, status, priority, created_at, updated_at
+         )
+         VALUES (
+           $1::uuid, $2::uuid, $3::uuid, 'Newest Replay Target Task A', 'Newest task for replay picker', 'READY', 500,
+           clock_timestamp() + interval '1 minute',
+           clock_timestamp() + interval '1 minute'
+         )`,
+        [coA.companyId, newestTaskAId, coA.founderPrincipalId],
+      );
+
+      // Seed an even newer task in Tenant B -> MUST NEVER leak into Tenant A's recentTasks
+      const tenantBTaskId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.task (
+           company_id, id, created_by_principal_id, title, goal, status, priority, created_at, updated_at
+         )
+         VALUES (
+           $1::uuid, $2::uuid, $3::uuid, 'Tenant B Secret Newest Task', 'Cross-tenant isolation check', 'READY', 999,
+           clock_timestamp() + interval '5 minutes',
+           clock_timestamp() + interval '5 minutes'
+         )`,
+        [coB.companyId, tenantBTaskId, coB.founderPrincipalId],
+      );
+
+      const app = createOpcServer({ pool, bus });
+      try {
+        const resA = await app.inject({
+          method: 'GET',
+          url: '/api/overview',
+          headers: { authorization: `Bearer ${coA.founderToken!}` },
+        });
+        expect(resA.statusCode).toBe(200);
+        const bodyA = resA.json<OverviewResponse>();
+
+        // overview.tasks preserves exact priority DESC, created_at ASC LIMIT 100 contract
+        expect(bodyA.tasks).toHaveLength(100);
+        expect(bodyA.tasks[0]?.taskId).toBe(olderIds[0]);
+        expect(bodyA.tasks.some((t) => t.taskId === newestTaskAId)).toBe(false);
+
+        // overview.recentTasks is bounded to 12, strictly newest-first, and company-scoped
+        expect(bodyA.recentTasks).toHaveLength(12);
+        expect(bodyA.recentTasks[0]).toMatchObject({
+          taskId: newestTaskAId,
+          title: 'Newest Replay Target Task A',
+          status: 'READY',
+          priority: 500,
+        });
+        expect(bodyA.recentTasks[1]?.taskId).toBe(olderIds[104]);
+        expect(bodyA.recentTasks.some((t) => t.taskId === tenantBTaskId)).toBe(false);
+        expect(JSON.stringify(bodyA)).not.toContain('Tenant B Secret Newest Task');
       } finally {
         await app.close();
       }

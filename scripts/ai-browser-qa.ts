@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,22 +33,36 @@ import {
   type RecordedMcpCallEntry,
 } from '../tests/browser/fixtures/playwright-mcp-launch.js';
 import {
+  AI_QA_GOAL_IDS,
   AI_QA_GOALS,
   ALL_AI_QA_GOAL_IDS,
   ALL_NAMED_QA_ROUTES,
+  CORE_AI_QA_GOAL_IDS,
+  DEEP_AI_QA_GOAL_IDS,
   buildQaMcpIsolationPolicy,
   computeNormalizedMainContentHash,
   createPostClaimWorkerTicker,
   createScopedExternalMcpFetchFn,
+  extractDialogSnapshotLines,
   extractMainViewSnapshotLines,
   formatAll16RoutesMentalMapForPrompt,
   hasValidCanonicalHashRouteShape,
   parseRouterFaithfulPageIdentity,
   startEphemeralLoopbackMcpServer,
+  verifyGoalADeliverablesPreviewControlsUi,
+  verifyGoalCApprovalHistoryUi,
+  verifyGoalEFixSurfacesUi,
+  verifyGoalFEvolutionEmptyGuidanceUi,
+  verifyGoalHStateAndUi,
+  verifyGoalIRecoveryStateAndUi,
+  verifyGoalJStateAndUi,
+  verifyGoalKStateAndUi,
   verifyObservedRouteMainContent,
   type AiQaGoalDefinition,
   type AiQaGoalId,
   type AiQaGoalVerificationResult,
+  type CoreAiQaGoalId,
+  type DeepAiQaGoalId,
   type ObservedQaRouteId,
   type ObservedRouteMainContentVerification,
   type ParsedRouterPageIdentity,
@@ -56,22 +71,36 @@ import {
 } from './ai-browser-qa-goals.js';
 
 export {
+  AI_QA_GOAL_IDS,
   AI_QA_GOALS,
   ALL_AI_QA_GOAL_IDS,
   ALL_NAMED_QA_ROUTES,
+  CORE_AI_QA_GOAL_IDS,
+  DEEP_AI_QA_GOAL_IDS,
   buildQaMcpIsolationPolicy,
   computeNormalizedMainContentHash,
   createPostClaimWorkerTicker,
   createScopedExternalMcpFetchFn,
+  extractDialogSnapshotLines,
   extractMainViewSnapshotLines,
   formatAll16RoutesMentalMapForPrompt,
   hasValidCanonicalHashRouteShape,
   parseRouterFaithfulPageIdentity,
   startEphemeralLoopbackMcpServer,
+  verifyGoalADeliverablesPreviewControlsUi,
+  verifyGoalCApprovalHistoryUi,
+  verifyGoalEFixSurfacesUi,
+  verifyGoalFEvolutionEmptyGuidanceUi,
+  verifyGoalHStateAndUi,
+  verifyGoalIRecoveryStateAndUi,
+  verifyGoalJStateAndUi,
+  verifyGoalKStateAndUi,
   verifyObservedRouteMainContent,
   type AiQaGoalDefinition,
   type AiQaGoalId,
   type AiQaGoalVerificationResult,
+  type CoreAiQaGoalId,
+  type DeepAiQaGoalId,
   type ObservedQaRouteId,
   type ObservedRouteMainContentVerification,
   type ParsedRouterPageIdentity,
@@ -80,6 +109,14 @@ export {
 };
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+/**
+ * Computes a lowercase 64-hex SHA-256 digest for PNG capture bytes.
+ */
+export function computePngSha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
 
 export interface AiBrowserQaFinding {
   readonly id: string;
@@ -92,8 +129,52 @@ export interface AiBrowserQaFinding {
   readonly expectedBehavior?: string;
   readonly actualBehavior?: string;
   readonly evidenceCallIds: readonly string[];
+  readonly snapshotCallId?: string | null;
   readonly screenshotCallId?: string | null;
+  readonly screenshotSha256?: string | null;
   readonly screenshotPath: string | null;
+}
+
+export interface ReviewedQaFinding extends AiBrowserQaFinding {
+  readonly userAction: string;
+  readonly expectedBehavior: string;
+  readonly actualBehavior: string;
+  readonly snapshotCallId: string;
+  readonly screenshotCallId: string;
+  readonly screenshotSha256: string;
+  readonly screenshotPath: string;
+  readonly findingKind: 'interactive' | 'static-observation';
+  readonly verificationSummary: string;
+}
+
+export interface NeedsHumanReviewQaFinding {
+  readonly index: number;
+  readonly finding: AiBrowserQaFinding & {
+    readonly userAction: string;
+    readonly expectedBehavior: string;
+    readonly actualBehavior: string;
+    readonly snapshotCallId: string;
+    readonly screenshotCallId: string;
+    readonly screenshotSha256: string;
+    readonly screenshotPath: string;
+  };
+  readonly findingKind: 'interactive' | 'static-observation';
+  readonly humanReviewReasons: readonly string[];
+}
+
+export interface RejectedQaFinding {
+  readonly index: number;
+  readonly findingId: string | null;
+  readonly rawCandidate: unknown;
+  readonly rejectionReasons: readonly string[];
+}
+
+export interface QaFindingReviewReport {
+  readonly reviewerType: 'deterministic-evidence-auditor';
+  readonly totalCandidates: number;
+  readonly verifiedFindings: readonly ReviewedQaFinding[];
+  readonly needsHumanReviewFindings: readonly NeedsHumanReviewQaFinding[];
+  readonly rejectedFindings: readonly RejectedQaFinding[];
 }
 
 export interface SavedQaScreenshot {
@@ -101,6 +182,7 @@ export interface SavedQaScreenshot {
   readonly path: string;
   readonly byteLength: number;
   readonly mimeType?: 'image/png' | 'image/jpeg' | 'image/webp';
+  readonly sha256?: string;
 }
 
 export interface ObservedVisitedPage {
@@ -114,6 +196,7 @@ export interface ObservedVisitedPage {
   readonly title: string | null;
   readonly snapshotCallId: string;
   readonly screenshotCallId: string | null;
+  readonly screenshotSha256?: string | null;
   readonly screenshotPath: string | null;
   readonly expectedRoute: string;
   readonly routeMatched: boolean;
@@ -144,6 +227,8 @@ export interface AiBrowserQaRunResult {
   readonly toolCalls: readonly RecordedMcpCallEntry[];
   readonly savedScreenshots: readonly SavedQaScreenshot[];
   readonly findings: readonly AiBrowserQaFinding[];
+  readonly verifiedFindings?: readonly ReviewedQaFinding[];
+  readonly findingReview?: QaFindingReviewReport;
   readonly goalOutcome?: LiveQaGoalOutcome;
   readonly goalVerification?: AiQaGoalVerificationResult;
   readonly spendMicroUsd?: string;
@@ -365,6 +450,7 @@ export interface BoundQaScreenshot {
   readonly path: string;
   readonly byteLength: number;
   readonly mimeType: 'image/png';
+  readonly sha256?: string;
   readonly url: string;
   readonly hashRoute: string;
   readonly pageKey: string;
@@ -465,6 +551,7 @@ export function correlateLiveObservedPagesAndScreenshots(
     readonly matchedLandmark: string | null;
     readonly outputText: string;
     boundScreenshotCallId: string | null;
+    boundScreenshotSha256: string | null;
     boundScreenshotPath: string | null;
     bindingConfidence: 'bracketed' | 'single_sided' | 'unbound';
   }
@@ -547,6 +634,7 @@ export function correlateLiveObservedPagesAndScreenshots(
           matchedLandmark: mainCheck !== null ? mainCheck.matchedLandmark : null,
           outputText: call.outputText,
           boundScreenshotCallId: null,
+          boundScreenshotSha256: null,
           boundScreenshotPath: null,
           bindingConfidence: 'unbound',
         });
@@ -626,7 +714,9 @@ export function correlateLiveObservedPagesAndScreenshots(
         mainCheck !== null ? mainCheck.verified : postText.trim().length > 0;
       const matchedLandmark = mainCheck !== null ? mainCheck.matchedLandmark : null;
 
-      // Pair 1-to-1 with an unbound explicit snapshot in the exact same epoch/viewport/pageKey/hash
+      // Pair 1-to-1 ONLY with an unbound explicit snapshot strictly preceding the screenshot
+      // capture in the exact same epoch/viewport/pageKey/hash so `boundShot.snapshotCallId`
+      // never points to a chronologically later tool call (F-003).
       const sameEpochMatching = explicitSnapshots.filter(
         (snap) =>
           snap.epoch === shot.epoch &&
@@ -638,11 +728,15 @@ export function correlateLiveObservedPagesAndScreenshots(
       const nearestPreceding = [...sameEpochMatching]
         .reverse()
         .find((snap) => snap.callIndex < shot.callIndex);
-      const nearestFollowing = sameEpochMatching.find((snap) => snap.callIndex > shot.callIndex);
-      const pairedExplicit = nearestPreceding ?? nearestFollowing ?? null;
+      const pairedExplicit = nearestPreceding ?? null;
+
+      const savedSha256 = isNonEmptyTrimmedString(savedPng.sha256)
+        ? savedPng.sha256.trim().toLowerCase()
+        : undefined;
 
       if (pairedExplicit !== null) {
         pairedExplicit.boundScreenshotCallId = shot.call.callId;
+        pairedExplicit.boundScreenshotSha256 = savedSha256 ?? null;
         pairedExplicit.boundScreenshotPath = portablePath;
         pairedExplicit.bindingConfidence = 'bracketed';
         boundScreenshotsByCallId.set(shot.call.callId, {
@@ -650,6 +744,7 @@ export function correlateLiveObservedPagesAndScreenshots(
           path: portablePath,
           byteLength: savedPng.byteLength,
           mimeType: 'image/png',
+          ...(savedSha256 !== undefined ? { sha256: savedSha256 } : {}),
           url: postInfo.url,
           hashRoute: postIdentity.hashRoute,
           pageKey: postIdentity.pageKey,
@@ -677,6 +772,7 @@ export function correlateLiveObservedPagesAndScreenshots(
             title: postInfo.title,
             snapshotCallId: shot.call.callId,
             screenshotCallId: shot.call.callId,
+            ...(savedSha256 !== undefined ? { screenshotSha256: savedSha256 } : {}),
             screenshotPath: portablePath,
             expectedRoute: postIdentity.hashRoute,
             routeMatched: postIdentity.hashRoute.length > 0,
@@ -689,6 +785,7 @@ export function correlateLiveObservedPagesAndScreenshots(
           path: portablePath,
           byteLength: savedPng.byteLength,
           mimeType: 'image/png',
+          ...(savedSha256 !== undefined ? { sha256: savedSha256 } : {}),
           url: postInfo.url,
           hashRoute: postIdentity.hashRoute,
           pageKey: postIdentity.pageKey,
@@ -730,14 +827,14 @@ export function correlateLiveObservedPagesAndScreenshots(
         continue;
       }
 
-      const targetSnap =
-        precedingSnap.boundScreenshotCallId === null
-          ? precedingSnap
-          : followingSnap.boundScreenshotCallId === null
-            ? followingSnap
-            : null;
+      const savedSha256 = isNonEmptyTrimmedString(savedPng.sha256)
+        ? savedPng.sha256.trim().toLowerCase()
+        : undefined;
+      // Never promote `followingSnap` into `boundShot.snapshotCallId` so snapshotCallIndex <= captureCallIndex (F-003).
+      const targetSnap = precedingSnap.boundScreenshotCallId === null ? precedingSnap : null;
       if (targetSnap !== null) {
         targetSnap.boundScreenshotCallId = shot.call.callId;
+        targetSnap.boundScreenshotSha256 = savedSha256 ?? null;
         targetSnap.boundScreenshotPath = portablePath;
         targetSnap.bindingConfidence = 'bracketed';
       } else {
@@ -754,6 +851,7 @@ export function correlateLiveObservedPagesAndScreenshots(
             title: precedingSnap.title,
             snapshotCallId: precedingSnap.callId,
             screenshotCallId: shot.call.callId,
+            ...(savedSha256 !== undefined ? { screenshotSha256: savedSha256 } : {}),
             screenshotPath: portablePath,
             expectedRoute: precedingSnap.hashRoute,
             routeMatched: precedingSnap.hashRoute.length > 0,
@@ -763,12 +861,13 @@ export function correlateLiveObservedPagesAndScreenshots(
         });
       }
 
-      const anchor = targetSnap ?? precedingSnap;
+      const anchor = precedingSnap;
       boundScreenshotsByCallId.set(shot.call.callId, {
         callId: shot.call.callId,
         path: portablePath,
         byteLength: savedPng.byteLength,
         mimeType: 'image/png',
+        ...(savedSha256 !== undefined ? { sha256: savedSha256 } : {}),
         url: anchor.url,
         hashRoute: anchor.hashRoute,
         pageKey: anchor.pageKey,
@@ -785,15 +884,20 @@ export function correlateLiveObservedPagesAndScreenshots(
       continue;
     }
 
-    // Single-sided explicit snapshot in the same stateEpoch
-    if (requireBracketed) {
+    // Single-sided explicit snapshot in the same stateEpoch: still require a preceding snapshot
+    // so `boundShot.snapshotCallId` never points to a chronologically later tool call (F-003).
+    if (requireBracketed || precedingSnap === undefined) {
       unboundScreenshotCallIds.push(shot.call.callId);
       continue;
     }
 
-    const onlySnap = (precedingSnap ?? followingSnap)!;
+    const savedSha256 = isNonEmptyTrimmedString(savedPng.sha256)
+      ? savedPng.sha256.trim().toLowerCase()
+      : undefined;
+    const onlySnap = precedingSnap;
     if (onlySnap.boundScreenshotCallId === null) {
       onlySnap.boundScreenshotCallId = shot.call.callId;
+      onlySnap.boundScreenshotSha256 = savedSha256 ?? null;
       onlySnap.boundScreenshotPath = portablePath;
       onlySnap.bindingConfidence = 'single_sided';
     } else {
@@ -810,6 +914,7 @@ export function correlateLiveObservedPagesAndScreenshots(
           title: onlySnap.title,
           snapshotCallId: onlySnap.callId,
           screenshotCallId: shot.call.callId,
+          ...(savedSha256 !== undefined ? { screenshotSha256: savedSha256 } : {}),
           screenshotPath: portablePath,
           expectedRoute: onlySnap.hashRoute,
           routeMatched: onlySnap.hashRoute.length > 0,
@@ -824,6 +929,7 @@ export function correlateLiveObservedPagesAndScreenshots(
       path: portablePath,
       byteLength: savedPng.byteLength,
       mimeType: 'image/png',
+      ...(savedSha256 !== undefined ? { sha256: savedSha256 } : {}),
       url: onlySnap.url,
       hashRoute: onlySnap.hashRoute,
       pageKey: onlySnap.pageKey,
@@ -853,6 +959,9 @@ export function correlateLiveObservedPagesAndScreenshots(
         title: snap.title,
         snapshotCallId: snap.callId,
         screenshotCallId: snap.boundScreenshotCallId,
+        ...(snap.boundScreenshotSha256 !== null
+          ? { screenshotSha256: snap.boundScreenshotSha256 }
+          : {}),
         screenshotPath: snap.boundScreenshotPath,
         expectedRoute: snap.hashRoute,
         routeMatched: snap.hashRoute.length > 0,
@@ -915,6 +1024,8 @@ const ROUTE_LABEL_HINTS: Readonly<Record<ObservedQaRouteId, readonly string[]>> 
     'ops-agents',
     'ops agents',
     'agents & org',
+    'agent & organization',
+    'operations — agent & organization',
     '智能体与组织',
     '智能体与组织架构',
     '运维：智能体与组织',
@@ -1100,15 +1211,30 @@ function hasEntityQueryParams(pageKey: string): boolean {
   return false;
 }
 
+export interface MatchFindingPageOptions {
+  /**
+   * When `true` (enforced by the authoritative `reviewQaFindingsIndependently` gate),
+   * requires exact complete canonical `pageKey` equality (preserving `?tab=...`,
+   * `?subTab=...`, `?filter=...`, `?taskId=...`, `?threadId=...`) and rejects
+   * query-omitted hash routes or label-only claims whenever `bound.pageKey` carries
+   * any query parameter.
+   */
+  readonly requireExactPageKey?: boolean;
+}
+
 function doesParsedHashRouteMatchBound(
   parsedFinding: ParsedRouterPageIdentity,
   bound: BoundQaScreenshot,
   isBoundConcreteEntityRoute: boolean,
   boundHasEntityQuery: boolean,
   rawClaimHadQuery: boolean,
+  requireExactPageKey: boolean,
 ): boolean {
   if (parsedFinding.pageKey === bound.pageKey) {
     return true;
+  }
+  if (requireExactPageKey) {
+    return false;
   }
   // Concrete entity routes (`#/tasks/<id>`, `#/conversations/<threadId>`) and any bound
   // canonical pageKey carrying entity-bearing query parameters (`taskId` or `threadId`,
@@ -1201,12 +1327,14 @@ function extractEntityIdsFromParsedHashRoute(
 export function doesFindingPageMatchBoundScreenshot(
   findingPage: string,
   bound: BoundQaScreenshot,
+  options?: MatchFindingPageOptions,
 ): boolean {
   const normalized = findingPage.trim().replace(/\s+/g, ' ');
   if (normalized.length === 0) {
     return false;
   }
 
+  const requireExactPageKey = options?.requireExactPageKey === true;
   const isBoundConcreteEntityRoute =
     bound.routeId !== null && CONCRETE_ENTITY_ROUTE_IDS.has(bound.routeId);
   const boundHasEntityQuery = hasEntityQueryParams(bound.pageKey);
@@ -1237,6 +1365,7 @@ export function doesFindingPageMatchBoundScreenshot(
         isBoundConcreteEntityRoute,
         boundHasEntityQuery,
         rawClaimHadQuery,
+        requireExactPageKey,
       )
     ) {
       return false;
@@ -1252,7 +1381,16 @@ export function doesFindingPageMatchBoundScreenshot(
 
   // Case C: no explicit `#/...` token.
   if (bound.routeId === null) {
-    return normalized === bound.pageKey || normalized === bound.hashRoute;
+    return requireExactPageKey
+      ? normalized === bound.pageKey
+      : normalized === bound.pageKey || normalized === bound.hashRoute;
+  }
+
+  // Under strict authoritative review (`requireExactPageKey`), ANY bound canonical pageKey
+  // carrying query parameters (`?tab=...`, `?subTab=...`, `?filter=...`, `?taskId=...`, etc.)
+  // MUST NOT match a query-omitting label-only claim.
+  if (requireExactPageKey && bound.pageKey.includes('?')) {
+    return false;
   }
 
   // Any bound canonical pageKey carrying entity-bearing query parameters (`taskId`/`threadId`,
@@ -1287,7 +1425,7 @@ export function formatObservationLedgerForPrompt(
   return entries
     .map(
       (entry) =>
-        `- screenshotCallId="${entry.callId}" | page="${entry.pageKey}" | hashRoute="${entry.hashRoute}" | routeId="${entry.routeId ?? 'unknown'}" | viewport="${entry.viewport}" | snapshotCallId="${entry.snapshotCallId}" | confidence="${entry.bindingConfidence}"`,
+        `- screenshotCallId="${entry.callId}" | page="${entry.pageKey}" | hashRoute="${entry.hashRoute}" | routeId="${entry.routeId ?? 'unknown'}" | viewport="${entry.viewport}" | snapshotCallId="${entry.snapshotCallId}" | screenshotSha256="${entry.sha256 ?? ''}" | confidence="${entry.bindingConfidence}"`,
     )
     .join('\n');
 }
@@ -1447,7 +1585,9 @@ export function parseAndValidateLiveQaOutput(
     const expectedBehavior = raw['expectedBehavior'];
     const actualBehavior = raw['actualBehavior'];
     const evidenceCallIdsRaw = raw['evidenceCallIds'];
+    const snapshotCallIdRaw = raw['snapshotCallId'];
     const screenshotCallIdRaw = raw['screenshotCallId'];
+    const screenshotSha256Raw = raw['screenshotSha256'];
     const screenshotPathRaw = raw['screenshotPath'];
 
     if (!isNonEmptyTrimmedString(id)) {
@@ -1630,6 +1770,61 @@ export function parseAndValidateLiveQaOutput(
       resolvedScreenshotPath = toPortablePath(callShots[0]!.path);
     }
 
+    if (snapshotCallIdRaw !== undefined && snapshotCallIdRaw !== null) {
+      if (!isNonEmptyTrimmedString(snapshotCallIdRaw)) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Live QA finding[${idx}] ("${id}") has invalid "snapshotCallId".`,
+          { index: idx, findingId: id },
+        );
+      }
+      if (snapshotCallIdRaw.trim() !== boundShot.snapshotCallId) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Live QA finding[${idx}] ("${id}") claims snapshotCallId "${snapshotCallIdRaw.trim()}" which does not match bound screenshot "${screenshotCallId}" snapshotCallId "${boundShot.snapshotCallId}".`,
+          {
+            index: idx,
+            findingId: id,
+            screenshotCallId,
+            claimedSnapshotCallId: snapshotCallIdRaw.trim(),
+            boundSnapshotCallId: boundShot.snapshotCallId,
+          },
+        );
+      }
+    }
+
+    let resolvedScreenshotSha256 = boundShot.sha256 ?? callShots[0]!.sha256;
+    if (screenshotSha256Raw !== undefined && screenshotSha256Raw !== null) {
+      if (
+        !isNonEmptyTrimmedString(screenshotSha256Raw) ||
+        !SHA256_HEX_REGEX.test(screenshotSha256Raw.trim())
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Live QA finding[${idx}] ("${id}") has invalid "screenshotSha256" (must be a 64-character hex SHA-256 digest).`,
+          { index: idx, findingId: id },
+        );
+      }
+      const normalizedClaimedSha = screenshotSha256Raw.trim().toLowerCase();
+      if (
+        resolvedScreenshotSha256 !== undefined &&
+        normalizedClaimedSha !== resolvedScreenshotSha256.toLowerCase()
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Live QA finding[${idx}] ("${id}") claims screenshotSha256 "${normalizedClaimedSha}" which does not match bound screenshot SHA-256 "${resolvedScreenshotSha256}".`,
+          {
+            index: idx,
+            findingId: id,
+            screenshotCallId,
+            claimedScreenshotSha256: normalizedClaimedSha,
+            boundScreenshotSha256: resolvedScreenshotSha256,
+          },
+        );
+      }
+      resolvedScreenshotSha256 = normalizedClaimedSha;
+    }
+
     validatedFindings.push({
       id: id.trim(),
       page: page.trim(),
@@ -1641,12 +1836,3468 @@ export function parseAndValidateLiveQaOutput(
       expectedBehavior: expectedBehavior.trim(),
       actualBehavior: actualBehavior.trim(),
       evidenceCallIds,
+      snapshotCallId: boundShot.snapshotCallId,
       screenshotCallId,
+      ...(resolvedScreenshotSha256 !== undefined
+        ? { screenshotSha256: resolvedScreenshotSha256 }
+        : {}),
       screenshotPath: resolvedScreenshotPath,
     });
   }
 
   return validatedFindings;
+}
+
+// ---------------------------------------------------------------------------
+// Independent Per-Finding Evidence Review Gate (F-006, F-007)
+// ---------------------------------------------------------------------------
+
+export interface ReviewQaFindingsInput {
+  readonly rawCandidates?: readonly unknown[];
+  readonly verifiedArtifactText?: string;
+  readonly recordedCalls: readonly RecordedMcpCallEntry[];
+  readonly savedScreenshots: readonly SavedQaScreenshot[];
+  readonly defaultViewport?: string;
+  readonly expectedSnapshotToolName?: string;
+  readonly expectedScreenshotToolName?: string;
+  readonly requireBracketedScreenshots?: boolean;
+  readonly correlation?: CorrelateLiveObservationsResult;
+}
+
+const INTERACTIVE_MCP_ACTION_SUFFIXES = new Set([
+  'browser_click',
+  'browser_type',
+  'browser_fill_form',
+  'browser_select_option',
+  'browser_press_key',
+  'browser_navigate',
+  'browser_navigate_back',
+]);
+
+const INTERACTIVE_USER_ACTION_REGEX =
+  /\b(?:click(?:ed|ing)?|tap(?:ped|ping)?|press(?:ed|ing)?|toggle(?:d|ing)?|expand(?:ed|ing)?|refresh(?:ed|ing)?|submit(?:ted|ting)?|type(?:d|ing)?|fill(?:ed|ing)?|enter(?:ed|ing)?|input(?:ted|ting)?|select(?:ed|ing)?|choose|chose|scroll(?:ed|ing)?|navigate(?:d|ing)?|go\s+back|execute(?:d|ing)?|run|ran|trigger(?:ed|ing)?|drill(?:ed|ing)?|approve(?:d|ing)?|reject(?:ed|ing)?|create(?:d|ing)?|connect(?:ed|ing)?|resolve(?:d|ing)?|suspend(?:ed|ing)?|compile(?:d|ing)?|promote(?:d|ing)?|canary|revise(?:d|ing)?|delete(?:d|ing)?|save(?:d|ing)?|upload(?:ed|ing)?|download(?:ed|ing)?)\b|(?:点击|按下|输入|填写|提交|选择|切换|展开|收起|刷新|勾选|滚动|导航|跳转|返回|执行|触发|演练|批准|审批|拒绝|创建|连接|解决|暂停|编译|发布|修改|保存|下载|上传)/i;
+
+const INTERACTIVE_CLICK_INTENT_REGEX =
+  /\b(?:click(?:ed|ing)?|tap(?:ped|ping)?|toggle(?:d|ing)?|expand(?:ed|ing)?|refresh(?:ed|ing)?|submit(?:ted|ting)?|execute(?:d|ing)?|run|ran|trigger(?:ed|ing)?|drill(?:ed|ing)?|approve(?:d|ing)?|reject(?:ed|ing)?|create(?:d|ing)?|connect(?:ed|ing)?|resolve(?:d|ing)?|suspend(?:ed|ing)?|compile(?:d|ing)?|promote(?:d|ing)?|canary|delete(?:d|ing)?|save(?:d|ing)?|download(?:ed|ing)?)\b|(?:点击|切换|展开|收起|刷新|提交|执行|触发|演练|批准|审批|拒绝|创建|连接|解决|暂停|编译|发布|保存|下载)/i;
+const INTERACTIVE_TYPE_INTENT_REGEX =
+  /\b(?:type(?:d|ing)?|fill(?:ed|ing)?|enter(?:ed|ing)?|input(?:ted|ting)?)\b|(?:输入|填写|键入)/i;
+const INTERACTIVE_SELECT_INTENT_REGEX = /\b(?:select(?:ed|ing)?|choose|chose|dropdown)\b|(?:选择|下拉)/i;
+const INTERACTIVE_PRESS_INTENT_REGEX =
+  /\b(?:press(?:ed|ing)?|key|pagedown|pageup|escape|scroll(?:ed|ing)?)\b|(?:按键|回车|翻页|滚动)/i;
+const INTERACTIVE_NAVIGATE_INTENT_REGEX =
+  /\b(?:navigate(?:d|ing)?|go\s+back|go\s+to)\b|(?:导航|跳转|返回)/i;
+
+const POSITIVE_EXECUTION_CLAIM_REGEX =
+  /(?:\b(?:executed|ran|triggered|started|created|succeeded|completed|submitted|dispatched|performed|produced|inserted|added|recorded)\b|(?:已执行|成功执行|触发了|创建了|生成了|新增了|完成了|运行了|立即执行|执行成功))/i;
+const NEGATED_OR_BLOCKED_EXECUTION_REGEX =
+  /(?:\b(?:disabled|blocked|prevented|cannot|can't|could\s+not|unable|failed\s+to|not\s+clickable|unclickable|refused|no-op|did\s+not|didn't|never\s+(?:ran|executed|created))\b|(?:禁用|不可点击|无法点击|未执行|未能|被阻止|没有创建|未创建|失败|无法执行|未触发))/i;
+const POSITIVE_RECORD_CREATION_CLAIM_REGEX =
+  /(?:\b(?:created|added|inserted|generated|recorded|produced)\b[\s\S]{0,40}\b(?:record|drill|backup|item|entry|task|proposal|experiment|manifest|blueprint|server)\b|(?:创建了|新增了|生成了|产生了)[^\n。；;]{0,24}(?:记录|演练|备份|条目|任务|提案|实验|清单|蓝图))/i;
+const NEGATED_RECORD_CREATION_REGEX =
+  /(?:\b(?:did\s+not|didn't|never|not|failed\s+to|unable\s+to)\s+(?:create|add|insert|generate|record|produce|created|added|inserted|generated|recorded)\b|\bno\s+(?:new\s+)?(?:dr\s+)?(?:recovery\s+)?(?:record|drill|backup|item|entry)\s+(?:was\s+)?(?:created|added|inserted|generated|recorded)\b|(?:没有|未|未能|不曾)(?:创建|新增|生成|产生))/i;
+const SNAPSHOT_EMPTY_STATE_REGEX =
+  /(?:\b(?:no\s+backups?|no\s+dr\s+(?:recovery\s+)?drills?|no\s+recovery\s+drills?|no\s+records?|no\s+experiments?|0\s+backups?|0\s+drills?|0\s+records?)\b|(?:暂无备份|暂无演练|暂无记录|没有备份|0\s*个备份|0\s*条记录|暂无实验|当前尚无))/i;
+
+const ABSENCE_CLAIM_REGEX =
+  /(?:\b(?:missing|absent|lacks?|lacking|without|not\s+found|not\s+visible|not\s+displayed|not\s+shown|no\s+clear|does\s+not\s+(?:show|display|have|include|provide)|untranslated)\b|(?:缺少|缺失|未显示|未展示|找不到|不存在|没有显示|没有提供|未提供|无明确|未中文化|缺乏))/i;
+const NORMATIVE_EXPECTED_DIRECTIVE_REGEX =
+  /(?:\b(?:should|must|need(?:s)?|expect(?:ed|s)?|require(?:d|s)?|avoid|prevent|disable(?:d)?|enable(?:d)?|provide|display|show|hide|keep|render|sync(?:hroniz\w*)?)\b|(?:应|应该|应当|必须|需要|需|不得|不应|禁止|避免|提供|展示|显示|保持|同步|引导))/i;
+const CONCRETE_UX_CRITERION_REGEX =
+  /(?:\b(?:chinese|bilingual|localized|localised|translated|untranslated|consistent\s+language|human[- ]?readable|plain\s+language|uuid|stack\s*trace|status\s+enum|technical\s+identifier|readable\s+(?:name|title|label)|warning|risk|impact|guidance|explanation|hint|helper|tooltip|units?|next[- ]?step|read\/write|read[- ]?only|disable[ds]?|enable[ds]?|clickable|prevent|block(?:ed)?|confirm(?:ation)?|guard|prerequisite|not\s+clickable|unclickable|synchroniz\w*|state\s+sync|status\s+indicator|consistent\s+status|no\s+contradict\w*|accurat\w*|reflect(?:s|ed)?|refresh(?:es|ed)?|update[ds]?|error\s+recovery|retry|empty\s+state|actionable|primary\s+(?:entry|cta|action|nav)|navigation|single\s+primary|deduplicat\w*|no\s+duplicate|unique\s+(?:cta|button)|contrast|wcag|accessibility|a11y|aria|keyboard|focus|no\s+(?:horizontal\s+)?overflow|without\s+overflow|no\s+clipping|without\s+clipping|above\s+the\s+fold|within\s+viewport)\b|(?:中文|中文化|未中文化|英文标签|语言一致|自然语言|中英|人类可读|可读名称|名称|标题|原始\s*uuid|uuid|异常堆栈|堆栈|状态枚举|内部状态|技术标识符|风险|警告|警示|脑裂|影响|说明|引导|提示|单位|读写|分级|下一步|禁用|启用|置灰|不可点击|可点击|防误触|二次确认|前置条件|禁止点击|阻止|状态同步|同步更新|状态反馈|运行状态|状态指示|无矛盾|矛盾状态|状态一致|准确|实时更新|刷新|错误恢复|重试|空态|主操作|操作入口|一级入口|主导航|可交互|单一|唯一|去重|不重复|避免重复|对比度|无障碍|完整渲染|横向溢出|边界裁切|裁切|截断|遮挡|首屏|键盘))/i;
+
+const VISUAL_GEOMETRY_CLAIM_REGEX =
+  /(?:\b(?:clip(?:ped|ping)?|truncat(?:ed|ing|ion)?|cut[\s-]*off|cutoff|ellipsi[sz]\w*|ellipsis|scrollwidth|horizontal\s+overflow|overflow(?!(?:\s+menu\b))(?:s|ed|ing|-x|-y)?|overlap(?:ped|ping|s)?|occlud(?:ed|ing)|occlusion|obstruct(?:ed|ing)|obscur(?:ed|ing)|covered\s+by|misalign(?:ed|ment)?|out\s+of\s+alignment|layout\s+(?:broken|shift|cutoff|break|glitch|overflow|overlap)|text\s+(?:is\s+)?cut|visually\s+(?:clipped|truncated|cut|broken|hidden|overlapped)|visual\s+(?:clipping|truncation|overlap|glitch))\b|(?:截断|裁切|裁剪|被截|显示不全|展示不全|看不全|文字被截|文本被截|内容被截|横向溢出|水平溢出|页面溢出|内容溢出|边界溢出|溢出|超出视口|超出边界|超出容器|遮挡|遮盖|重叠|对齐错位|排版错位|布局错位|布局溢出|布局塌陷|样式错乱|视觉遮挡|视觉截断|视觉裁切))/i;
+const VISUAL_CONTRAST_PIXEL_CLAIM_REGEX =
+  /(?:\b(?:(?:color|low|poor|weak|insufficient|button|text|label|badge|icon|visual|foreground|background|wcag)\s+contrast|contrast\s+(?:ratio|is\s+(?:low|poor|weak|insufficient|too\s+low)|issue|problem)|wcag\s*(?:aa|aaa)|font\s*size\s+too\s+small|visually\s+indistinguishable|blurry|pixelated|visual\s+polish|styling\s+looks)\b|(?:对比度|色彩对比|低对比|字号过小|字体过小|颜色过浅|颜色过淡|颜色不够|视觉样式|视觉效果))/i;
+const VISUAL_ALIGNMENT_ONLY_REGEX =
+  /(?:\b(?:misalign(?:ed|ment)?|out\s+of\s+alignment)\b|(?:对齐错位|排版错位|布局错位))/i;
+const VISUAL_OVERLAP_ONLY_REGEX =
+  /(?:\b(?:overlap(?:ped|ping|s)?|occlud(?:ed|ing)|occlusion|obstruct(?:ed|ing))\b|(?:遮挡|遮盖|重叠))/i;
+const VISUAL_OVERFLOW_OR_CLIP_REGEX =
+  /(?:\b(?:clip(?:ped|ping)?|truncat(?:ed|ing|ion)?|cut\s*off|cutoff|scrollwidth|overflow(?!(?:\s+menu\b))(?:s|ed|ing|-x|-y)?|text\s+cut)\b|(?:截断|裁切|裁剪|被截|显示不全|展示不全|看不全|溢出|超出视口|超出边界|超出容器))/i;
+
+const GENERIC_QA_CORROBORATION_TOKENS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'that',
+  'this',
+  'from',
+  'into',
+  'when',
+  'where',
+  'while',
+  'after',
+  'before',
+  'should',
+  'must',
+  'need',
+  'needs',
+  'does',
+  'did',
+  'not',
+  'have',
+  'has',
+  'are',
+  'was',
+  'were',
+  'been',
+  'being',
+  'page',
+  'view',
+  'screen',
+  'button',
+  'buttons',
+  'link',
+  'links',
+  'text',
+  'texts',
+  'label',
+  'labels',
+  'status',
+  'state',
+  'user',
+  'users',
+  'item',
+  'items',
+  'list',
+  'table',
+  'panel',
+  'card',
+  'section',
+  'header',
+  'title',
+  'value',
+  'values',
+  'input',
+  'form',
+  'field',
+  'fields',
+  'show',
+  'shows',
+  'shown',
+  'showing',
+  'display',
+  'displays',
+  'displayed',
+  'displaying',
+  'visible',
+  'click',
+  'clicked',
+  'clicking',
+  'action',
+  'actions',
+  'issue',
+  'error',
+  'errors',
+  'warning',
+  'notice',
+  'message',
+  'info',
+  'data',
+  'content',
+  'clear',
+  'clearly',
+  'still',
+  'only',
+  'also',
+  'more',
+  'less',
+  'than',
+  'very',
+  'without',
+  'there',
+  'here',
+  'about',
+  'under',
+  'over',
+  '页面',
+  '界面',
+  '视图',
+  '按钮',
+  '文本',
+  '文字',
+  '内容',
+  '标签',
+  '列表',
+  '表格',
+  '标题',
+  '状态',
+  '用户',
+  '操作',
+  '点击',
+  '显示',
+  '展示',
+  '提示',
+  '信息',
+  '问题',
+  '系统',
+  '当前',
+  '应该',
+  '需要',
+  '可以',
+  '无法',
+  '缺少',
+  '没有',
+  '存在',
+  '导致',
+  '进行',
+  '查看',
+  '检查',
+  '浏览',
+  '页面上',
+  '工作',
+]);
+
+interface FlexibleSnapshotElement {
+  readonly role: string;
+  readonly name: string;
+  readonly ref: string | null;
+  readonly disabled: boolean;
+  readonly ariaHidden: boolean;
+  readonly rawLine: string;
+}
+
+function parseSnapshotControlsFlexible(snapshotText: string): FlexibleSnapshotElement[] {
+  const results: FlexibleSnapshotElement[] = [];
+  const lineRegex = /^\s*-\s+'?([a-zA-Z0-9_-]+)(?:\s+"((?:[^"\\]|\\.)*)")?(.*)$/;
+  const refRegex = /\[ref=([a-zA-Z0-9_-]+)\]/;
+  for (const line of snapshotText.split(/\r?\n/)) {
+    const match = lineRegex.exec(line);
+    if (match === null) {
+      continue;
+    }
+    const role = match[1]!.toLowerCase();
+    const rawName = match[2] ?? '';
+    const name = rawName.replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+    const rest = match[3] ?? '';
+    const refMatch = refRegex.exec(rest);
+    results.push({
+      role,
+      name,
+      ref: refMatch !== null ? refMatch[1]! : null,
+      disabled: line.includes('[disabled]'),
+      ariaHidden: line.includes('[aria-hidden]'),
+      rawLine: line,
+    });
+  }
+  return results;
+}
+
+function extractQuotedUiLiterals(text: string): string[] {
+  const literals: string[] = [];
+  const patterns = [
+    /"([^"\n]{2,80})"/g,
+    /「([^」\n]{2,80})」/g,
+    /『([^』\n]{2,80})』/g,
+    /【([^】\n]{2,80})】/g,
+    /`([^`\n]{2,80})`/g,
+    /(?<![A-Za-z0-9])'([^'\n]{2,80})'(?![A-Za-z0-9])/g,
+  ];
+  for (const re of patterns) {
+    for (const m of text.matchAll(re)) {
+      const val = m[1]!.trim();
+      if (val.length >= 2 && !literals.includes(val)) {
+        literals.push(val);
+      }
+    }
+  }
+  return literals;
+}
+
+function extractSpecificCorroborationTokens(text: string): string[] {
+  const normalized = text.toLowerCase();
+  const tokens = new Set<string>();
+  for (const m of normalized.matchAll(/[a-z][a-z0-9_.-]{2,}|[0-9]+(?:%|ms|px|µusd|usd|bps)/g)) {
+    const tok = m[0]!.replace(/^[._-]+|[._-]+$/g, '');
+    if (tok.length >= 3 && !GENERIC_QA_CORROBORATION_TOKENS.has(tok)) {
+      tokens.add(tok);
+    }
+  }
+  for (const m of text.matchAll(/[\u4e00-\u9fa5]{2,}/g)) {
+    const seg = m[0]!;
+    if (seg.length <= 6 && !GENERIC_QA_CORROBORATION_TOKENS.has(seg)) {
+      tokens.add(seg);
+    }
+    if (seg.length >= 2) {
+      for (let i = 0; i <= seg.length - 2; i += 1) {
+        const bi = seg.slice(i, i + 2);
+        if (!GENERIC_QA_CORROBORATION_TOKENS.has(bi)) {
+          tokens.add(bi);
+        }
+      }
+    }
+  }
+  return [...tokens];
+}
+
+function normalizeTextForSubstrSearch(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ');
+}
+
+function classifyQaFindingKind(userAction: string): 'interactive' | 'static-observation' {
+  return INTERACTIVE_USER_ACTION_REGEX.test(userAction) ? 'interactive' : 'static-observation';
+}
+
+function resolveCallPageIdentity(
+  call: RecordedMcpCallEntry,
+  boundScreenshotsByCallId: ReadonlyMap<string, BoundQaScreenshot>,
+): ParsedRouterPageIdentity | null {
+  const bound = boundScreenshotsByCallId.get(call.callId);
+  if (bound !== undefined) {
+    return {
+      url: bound.url,
+      pageKey: bound.pageKey,
+      hashRoute: bound.hashRoute,
+      routeId: bound.routeId,
+    };
+  }
+  const probeText = isNonEmptyTrimmedString(call.postScreenshotSnapshotText)
+    ? call.postScreenshotSnapshotText
+    : isNonEmptyTrimmedString(call.preScreenshotSnapshotText)
+      ? call.preScreenshotSnapshotText
+      : null;
+  if (probeText !== null) {
+    const info = parseSnapshotPageInfo(probeText);
+    if (info !== null) {
+      return parseRouterFaithfulPageIdentity(info.url);
+    }
+  }
+  // Extract observed `Page URL:` from any recorded MCP tool output (snapshot, click, navigate, navigate_back, etc.)
+  if (isNonEmptyTrimmedString(call.outputText)) {
+    const info = parseSnapshotPageInfo(call.outputText);
+    if (info !== null) {
+      return parseRouterFaithfulPageIdentity(info.url);
+    }
+  }
+  const suffix = extractRemoteToolSuffix(call.toolName);
+  if (suffix === 'browser_navigate' && isNonEmptyTrimmedString(call.arguments['url'])) {
+    return parseRouterFaithfulPageIdentity(call.arguments['url']);
+  }
+  return null;
+}
+
+function isSameNavigationEpisodeIdentity(
+  identity: ParsedRouterPageIdentity,
+  bound: BoundQaScreenshot,
+): boolean {
+  // Authoritative episode boundaries require exact complete canonical `pageKey` equality
+  // (e.g. `#/approvals` and `#/approvals?tab=history` are distinct navigation episodes).
+  return identity.pageKey === bound.pageKey;
+}
+
+function findNearestPrecedingSnapshotText(
+  callIndex: number,
+  recordedCalls: readonly RecordedMcpCallEntry[],
+): string | null {
+  for (let i = callIndex - 1; i >= 0; i -= 1) {
+    const prev = recordedCalls[i];
+    if (prev === undefined || prev.rejectedByPolicy || prev.outerIsError || prev.remoteIsError) {
+      continue;
+    }
+    const prevSuffix = extractRemoteToolSuffix(prev.toolName);
+    if (prevSuffix === 'browser_snapshot' && isNonEmptyTrimmedString(prev.outputText)) {
+      return prev.outputText;
+    }
+    if (isNonEmptyTrimmedString(prev.postScreenshotSnapshotText)) {
+      return prev.postScreenshotSnapshotText;
+    }
+    if (isNonEmptyTrimmedString(prev.preScreenshotSnapshotText)) {
+      return prev.preScreenshotSnapshotText;
+    }
+  }
+  return null;
+}
+
+const LIKELY_NAVIGATION_CLICK_LABEL_REGEX =
+  /(?:#\/|\b(?:nav|tab|back|history|overview|settings|home|tasks|approvals|deliverables|governance|capabilities|models|memory|execution|evolution|system)\b|(?:返回|上一页|切换|进入|查看详情|详情页|首页|工作台|总台|我的任务|待我审批|审批历史|审批记录|交付中心|系统设置|运维|子页))/i;
+
+function isLikelyNavigationClickWithoutUrl(
+  call: RecordedMcpCallEntry,
+  callIndex: number,
+  recordedCalls: readonly RecordedMcpCallEntry[],
+  boundShot: BoundQaScreenshot,
+  boundScreenshotsByCallId: ReadonlyMap<string, BoundQaScreenshot>,
+): boolean {
+  const prevSnapText = findNearestPrecedingSnapshotText(callIndex, recordedCalls);
+  const refs: string[] = [];
+  for (const key of ['ref', 'target'] as const) {
+    const raw = call.arguments[key];
+    if (isNonEmptyTrimmedString(raw)) {
+      refs.push(raw.trim());
+    }
+  }
+  let resolvedRole: string | null = null;
+  let resolvedName = '';
+  if (prevSnapText !== null && refs.length > 0) {
+    const elements = parseAccessibilitySnapshotElements(prevSnapText);
+    const matched = elements.find((el) => refs.includes(el.ref));
+    if (matched !== undefined) {
+      resolvedRole = matched.role;
+      resolvedName = matched.name;
+    }
+  }
+  if (resolvedRole === 'link' || resolvedRole === 'tab' || resolvedRole === 'menuitem') {
+    return true;
+  }
+  const declaredElement = isNonEmptyTrimmedString(call.arguments['element'])
+    ? call.arguments['element'].trim()
+    : '';
+  const candidateLabel = resolvedName.length > 0 ? resolvedName : declaredElement;
+  if (candidateLabel.length > 0 && LIKELY_NAVIGATION_CLICK_LABEL_REGEX.test(candidateLabel)) {
+    return true;
+  }
+
+  // Verify the nearest preceding observable page before this click was ALREADY `boundShot.pageKey`;
+  // otherwise we cannot prove this click stayed within `boundShot.pageKey` (fail-closed).
+  for (let j = callIndex - 1; j >= 0; j -= 1) {
+    const earlier = recordedCalls[j];
+    if (
+      earlier === undefined ||
+      earlier.rejectedByPolicy ||
+      earlier.outerIsError ||
+      earlier.remoteIsError
+    ) {
+      continue;
+    }
+    const earlierSuffix = extractRemoteToolSuffix(earlier.toolName);
+    const earlierIdentity = resolveCallPageIdentity(earlier, boundScreenshotsByCallId);
+    if (earlierIdentity !== null) {
+      return !isSameNavigationEpisodeIdentity(earlierIdentity, boundShot);
+    }
+    if (earlierSuffix === 'browser_navigate_back' || earlierSuffix === 'browser_navigate') {
+      return true;
+    }
+  }
+  return true;
+}
+
+interface StructuredActionTarget {
+  readonly role: string;
+  readonly name: string;
+}
+
+interface StructuredActionFieldEntry {
+  readonly targetLabels: readonly string[];
+  readonly value: string | null;
+}
+
+interface StructuredEpisodeActionDescriptor {
+  readonly callId: string;
+  readonly callIndex: number;
+  readonly suffix: string;
+  readonly resolvedTargets: readonly StructuredActionTarget[];
+  readonly fallbackElementLabels: readonly string[];
+  readonly inputValues: readonly string[];
+  readonly fieldEntries: readonly StructuredActionFieldEntry[];
+  readonly url: string | null;
+  readonly resolvedPageKey: string | null;
+  readonly resolvedHashRoute: string | null;
+  readonly resolvedRouteId: ObservedQaRouteId | null;
+  readonly key: string | null;
+  readonly submit: boolean;
+}
+
+function buildStructuredActionDescriptor(
+  call: RecordedMcpCallEntry,
+  callIndex: number,
+  recordedCalls: readonly RecordedMcpCallEntry[],
+): StructuredEpisodeActionDescriptor {
+  const suffix = extractRemoteToolSuffix(call.toolName);
+  const prevSnapText = findNearestPrecedingSnapshotText(callIndex, recordedCalls);
+  const elementByRef = new Map<string, ParsedSnapshotElement>();
+  if (prevSnapText !== null) {
+    for (const el of parseAccessibilitySnapshotElements(prevSnapText)) {
+      if (!elementByRef.has(el.ref)) {
+        elementByRef.set(el.ref, el);
+      }
+    }
+  }
+
+  const resolvedTargets: StructuredActionTarget[] = [];
+  const fallbackElementLabels: string[] = [];
+  const inputValues: string[] = [];
+  const fieldEntries: StructuredActionFieldEntry[] = [];
+
+  const resolveDirectRef = (): boolean => {
+    let matchedNamed = false;
+    for (const key of ['ref', 'target'] as const) {
+      const raw = call.arguments[key];
+      if (!isNonEmptyTrimmedString(raw)) {
+        continue;
+      }
+      const el = elementByRef.get(raw.trim());
+      if (el !== undefined) {
+        resolvedTargets.push({ role: el.role, name: el.name });
+        if (el.name.trim().length > 0) {
+          matchedNamed = true;
+        }
+      }
+    }
+    return matchedNamed;
+  };
+
+  if (
+    suffix === 'browser_click' ||
+    suffix === 'browser_type' ||
+    suffix === 'browser_select_option'
+  ) {
+    const matchedNamedRef = resolveDirectRef();
+    if (!matchedNamedRef && isNonEmptyTrimmedString(call.arguments['element'])) {
+      fallbackElementLabels.push(call.arguments['element'].trim());
+    }
+    if (suffix === 'browser_type' && isNonEmptyTrimmedString(call.arguments['text'])) {
+      inputValues.push(call.arguments['text'].trim());
+    }
+    if (suffix === 'browser_select_option') {
+      if (Array.isArray(call.arguments['values'])) {
+        for (const v of call.arguments['values']) {
+          if (isNonEmptyTrimmedString(v)) {
+            inputValues.push(v.trim());
+          }
+        }
+      } else if (isNonEmptyTrimmedString(call.arguments['value'])) {
+        inputValues.push(call.arguments['value'].trim());
+      }
+    }
+  } else if (suffix === 'browser_fill_form' && Array.isArray(call.arguments['fields'])) {
+    for (const rawField of call.arguments['fields']) {
+      if (!isPlainRecord(rawField)) {
+        continue;
+      }
+      const fieldTargetLabels: string[] = [];
+      let fieldResolvedNamed = false;
+      for (const refKey of ['ref', 'target'] as const) {
+        const rawRef = rawField[refKey];
+        if (!isNonEmptyTrimmedString(rawRef)) {
+          continue;
+        }
+        const el = elementByRef.get(rawRef.trim());
+        if (el !== undefined) {
+          resolvedTargets.push({ role: el.role, name: el.name });
+          if (el.name.trim().length > 0) {
+            fieldTargetLabels.push(el.name.trim(), `${el.role} ${el.name.trim()}`);
+            fieldResolvedNamed = true;
+          }
+        }
+      }
+      if (!fieldResolvedNamed && isNonEmptyTrimmedString(rawField['name'])) {
+        const fname = rawField['name'].trim();
+        fallbackElementLabels.push(fname);
+        fieldTargetLabels.push(fname);
+      }
+      const val = isNonEmptyTrimmedString(rawField['value']) ? rawField['value'].trim() : null;
+      if (val !== null) {
+        inputValues.push(val);
+      }
+      fieldEntries.push({ targetLabels: fieldTargetLabels, value: val });
+    }
+  }
+
+  const key =
+    suffix === 'browser_press_key' && isNonEmptyTrimmedString(call.arguments['key'])
+      ? call.arguments['key'].trim()
+      : null;
+  const url =
+    suffix === 'browser_navigate' && isNonEmptyTrimmedString(call.arguments['url'])
+      ? call.arguments['url'].trim()
+      : null;
+  const submit = suffix === 'browser_type' && call.arguments['submit'] === true;
+
+  const outputInfo = isNonEmptyTrimmedString(call.outputText)
+    ? parseSnapshotPageInfo(call.outputText)
+    : null;
+  const identitySourceUrl = outputInfo?.url ?? url;
+  const identity =
+    identitySourceUrl !== null ? parseRouterFaithfulPageIdentity(identitySourceUrl) : null;
+
+  return {
+    callId: call.callId,
+    callIndex,
+    suffix,
+    resolvedTargets,
+    fallbackElementLabels,
+    inputValues,
+    fieldEntries,
+    url,
+    resolvedPageKey: identity?.pageKey ?? null,
+    resolvedHashRoute: identity?.hashRoute ?? null,
+    resolvedRouteId: identity?.routeId ?? null,
+    key,
+    submit,
+  };
+}
+
+type ClaimedInteractionKind =
+  | 'click'
+  | 'type'
+  | 'select'
+  | 'press'
+  | 'navigate'
+  | 'navigate_back';
+
+interface ClaimedInteraction {
+  readonly clauseIndex: number;
+  readonly kind: ClaimedInteractionKind;
+  readonly target: string;
+  readonly targetRole: 'control' | 'value' | 'route' | 'key' | 'control_or_value';
+}
+
+interface ExtractedUserActionInteractions {
+  readonly claimedInteractions: readonly ClaimedInteraction[];
+  readonly unresolvedActionClauses: readonly string[];
+}
+
+function splitActionClausesOutsideQuotes(text: string): string[] {
+  const clauses: string[] = [];
+  let current = '';
+  let quoteClose: string | null = null;
+
+  const flush = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) {
+      clauses.push(trimmed);
+    }
+    current = '';
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quoteClose !== null) {
+      current += ch;
+      if (ch === quoteClose) {
+        quoteClose = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === '`') {
+      quoteClose = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '「') {
+      quoteClose = '」';
+      current += ch;
+      continue;
+    }
+    if (ch === '『') {
+      quoteClose = '』';
+      current += ch;
+      continue;
+    }
+    if (ch === '【') {
+      quoteClose = '】';
+      current += ch;
+      continue;
+    }
+    if (ch === "'") {
+      const prevCh = i > 0 ? text[i - 1]! : '';
+      const nextCh = i + 1 < text.length ? text[i + 1]! : '';
+      if (!/[A-Za-z0-9]/.test(prevCh) || !/[A-Za-z0-9]/.test(nextCh)) {
+        quoteClose = "'";
+      }
+      current += ch;
+      continue;
+    }
+
+    // Punctuation separators
+    if (ch === ',' || ch === '，' || ch === ';' || ch === '；' || ch === '。' || ch === '\n' || ch === '→') {
+      flush();
+      continue;
+    }
+    if (ch === '-' && text[i + 1] === '>') {
+      flush();
+      i += 1;
+      continue;
+    }
+
+    const rest = text.slice(i);
+    // Chinese sequential connectors outside quotes
+    const zhSeqMatch = /^(?:然后|并且|接着|随后)/.exec(rest);
+    if (zhSeqMatch !== null) {
+      flush();
+      i += zhSeqMatch[0]!.length - 1;
+      continue;
+    }
+    if (
+      ch === '并' &&
+      (i === 0 || !/[合一]/.test(text[i - 1]!)) &&
+      /^(?:点击|按下|输入|填写|键入|提交|选择|切换|展开|收起|刷新|勾选|滚动|导航|跳转|返回|执行|触发|演练|批准|审批|拒绝|创建|连接|解决|暂停|编译|发布|修改|保存|下载|上传|在|向|对|将|把)/.test(
+        rest.slice(1).trimStart(),
+      )
+    ) {
+      flush();
+      continue;
+    }
+    if (
+      ch === '后' &&
+      /^(?:再)?(?:点击|按下|输入|填写|键入|提交|选择|切换|展开|收起|刷新|勾选|滚动|导航|跳转|返回|执行|触发|演练|批准|审批|拒绝|创建|连接|解决|暂停|编译|发布|修改|保存|下载|上传|在|向|对|将|把)/.test(
+        rest.slice(1).trimStart(),
+      )
+    ) {
+      flush();
+      if (text[i + 1] === '再') {
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      ch === '再' &&
+      (i === 0 || !/[不未无]/.test(text[i - 1]!)) &&
+      /^(?:点击|按下|输入|填写|键入|提交|选择|切换|展开|收起|刷新|勾选|滚动|导航|跳转|返回|执行|触发|演练|批准|审批|拒绝|创建|连接|解决|暂停|编译|发布|修改|保存|下载|上传|在|向|对|将|把)/.test(
+        rest.slice(1).trimStart(),
+      )
+    ) {
+      flush();
+      continue;
+    }
+
+    // English sequential connectors (`then`, `followed by`, `and <action-verb>`) outside quotes
+    if (i === 0 || /\s/.test(text[i - 1]!)) {
+      const enThenMatch = /^(?:and\s+then|then|followed\s+by)\b/i.exec(rest);
+      if (enThenMatch !== null) {
+        flush();
+        i += enThenMatch[0]!.length - 1;
+        continue;
+      }
+      const enAndActionMatch =
+        /^and\s+(?=(?:click|tap|press|toggle|expand|refresh|submit|type|fill|enter|input|select|choose|scroll|navigate|go\s+back|go\s+to|open|switch|execute|run|trigger|drill|approve|reject|create|connect|resolve|suspend|compile|promote|revise|delete|save|upload|download)\b)/i.exec(
+          rest,
+        );
+      if (enAndActionMatch !== null) {
+        flush();
+        i += enAndActionMatch[0]!.length - 1;
+        continue;
+      }
+    }
+
+    current += ch;
+  }
+  flush();
+  return clauses;
+}
+
+interface PositionedQuotedLiteral {
+  readonly value: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function extractPositionedQuotedUiLiterals(text: string): PositionedQuotedLiteral[] {
+  const results: PositionedQuotedLiteral[] = [];
+  const patterns = [
+    /"([^"\n]{1,80})"/g,
+    /「([^」\n]{1,80})」/g,
+    /『([^』\n]{1,80})』/g,
+    /【([^】\n]{1,80})】/g,
+    /`([^`\n]{1,80})`/g,
+    /(?<![A-Za-z0-9])'([^'\n]{1,80})'(?![A-Za-z0-9])/g,
+  ];
+  for (const re of patterns) {
+    for (const m of text.matchAll(re)) {
+      const val = m[1]!.trim();
+      const start = m.index ?? -1;
+      if (val.length >= 1 && start >= 0) {
+        const end = start + m[0]!.length;
+        const overlaps = results.some((r) => !(end <= r.start || start >= r.end));
+        if (!overlaps) {
+          results.push({ value: val, start, end });
+        }
+      }
+    }
+  }
+  results.sort((a, b) => a.start - b.start);
+  return results;
+}
+
+function normalizePressKeyName(raw: string): string {
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === 'esc' || lowered === 'escape') return 'escape';
+  if (lowered === 'return' || lowered === 'enter' || lowered === '回车') return 'enter';
+  if (lowered === 'space' || lowered === ' ' || lowered === '空格') return 'space';
+  if (lowered === 'backspace' || lowered === '退格') return 'backspace';
+  if (lowered === 'pagedown' || lowered === '翻页' || lowered === '向下滚动' || lowered === '下滑') {
+    return 'pagedown';
+  }
+  if (lowered === 'pageup' || lowered === '向上滚动' || lowered === '上滑') {
+    return 'pageup';
+  }
+  return lowered;
+}
+
+function extractClaimedInteractionsFromUserAction(params: {
+  readonly userAction: string;
+  readonly boundPageKey: string;
+  readonly knownControlNames: readonly string[];
+}): ExtractedUserActionInteractions {
+  const clauses = splitActionClausesOutsideQuotes(params.userAction);
+  const claimedInteractions: ClaimedInteraction[] = [];
+  const unresolvedActionClauses: string[] = [];
+
+  // Sort known control names longest-first so compound labels match before substrings
+  const sortedKnownControls = [...new Set(params.knownControlNames)]
+    .filter((name) => {
+      const trimmed = name.trim();
+      const norm = normalizeTextForSubstrSearch(trimmed);
+      if (GENERIC_QA_CORROBORATION_TOKENS.has(norm)) {
+        return false;
+      }
+      return /[\u4e00-\u9fa5]{2,}/.test(trimmed) || trimmed.length >= 3;
+    })
+    .sort((a, b) => b.length - a.length);
+
+  for (let clauseIdx = 0; clauseIdx < clauses.length; clauseIdx += 1) {
+    const clause = clauses[clauseIdx]!;
+    if (!INTERACTIVE_USER_ACTION_REGEX.test(clause)) {
+      continue;
+    }
+
+    const hasNavBack = /\bgo\s+back\b|浏览器返回|返回上一页|点击返回|后退/i.test(clause);
+    const hasType = INTERACTIVE_TYPE_INTENT_REGEX.test(clause);
+    const hasSelect = INTERACTIVE_SELECT_INTENT_REGEX.test(clause);
+    const hasPress = INTERACTIVE_PRESS_INTENT_REGEX.test(clause);
+    const hasNav = !hasNavBack && INTERACTIVE_NAVIGATE_INTENT_REGEX.test(clause);
+    const hasClick = INTERACTIVE_CLICK_INTENT_REGEX.test(clause);
+    const hasNonNavAction = hasClick || hasType || hasSelect || hasPress;
+
+    const clauseItems: ClaimedInteraction[] = [];
+    const maskedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+
+    if (hasNavBack) {
+      clauseItems.push({
+        clauseIndex: clauseIdx,
+        kind: 'navigate_back',
+        target: 'back',
+        targetRole: 'route',
+      });
+    }
+
+    // Hash routes in clause
+    for (const m of clause.matchAll(/#\/[^\s()[\]【】（）"'`,;。、]+/g)) {
+      const routeToken = m[0]!;
+      const start = m.index ?? 0;
+      const end = start + routeToken.length;
+      maskedSpans.push({ start, end });
+      const prefix = clause.slice(Math.max(0, start - 16), start);
+      const isLocativeContext =
+        hasNonNavAction &&
+        !hasNav &&
+        (/(?:^|\s)(?:on|in|at)\s+(?:page\s+)?$/i.test(prefix) || /(?:在|位于)\s*(?:页面\s*)?$/.test(prefix));
+      const parsedRoute = parseRouterFaithfulPageIdentity(routeToken);
+      if (isLocativeContext && parsedRoute.pageKey === params.boundPageKey) {
+        // Pure locative page context agreeing with bound capture pageKey (e.g. `Click "X" on #/ops/system`)
+        continue;
+      }
+      clauseItems.push({
+        clauseIndex: clauseIdx,
+        kind: 'navigate',
+        target: routeToken,
+        targetRole: 'route',
+      });
+    }
+
+    // Quoted literals in clause (preserving position for control vs value disambiguation)
+    const quotedLiterals = extractPositionedQuotedUiLiterals(clause);
+    const typeVerbMatch =
+      /\b(?:type(?:d|ing)?|fill(?:ed|ing)?|enter(?:ed|ing)?|input(?:ted|ting)?)\b|(?:输入|填写|键入)/i.exec(
+        clause,
+      );
+    const selectVerbMatch = /\b(?:select(?:ed|ing)?|choose|chose)\b|(?:选择|下拉)/i.exec(clause);
+
+    for (const q of quotedLiterals) {
+      maskedSpans.push({ start: q.start, end: q.end });
+      const before = clause.slice(Math.max(0, q.start - 18), q.start);
+      const after = clause.slice(q.end, Math.min(clause.length, q.end + 18));
+
+      if (hasType) {
+        let targetRole: ClaimedInteraction['targetRole'] = 'control_or_value';
+        if (quotedLiterals.length >= 2) {
+          if (
+            /(?:在|向|对|into|in)\s*$/i.test(before) ||
+            /^\s*(?:输入框|文本框|表单项|字段|栏|field|input|textbox|box)/i.test(after) ||
+            (/\bwith\b/i.test(after) && /\bfill(?:ed|ing)?\b/i.test(before)) ||
+            (typeVerbMatch !== null && q.end <= typeVerbMatch.index)
+          ) {
+            targetRole = 'control';
+          } else {
+            targetRole = 'value';
+          }
+        } else if (
+          /(?:在|向|into|in)\s*$/i.test(before) ||
+          /^\s*(?:输入框|文本框|表单项|字段|field|input|textbox|box)/i.test(after)
+        ) {
+          targetRole = 'control';
+        } else if (/\bwith\b\s*$/i.test(before)) {
+          targetRole = 'value';
+        }
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'type',
+          target: q.value,
+          targetRole,
+        });
+      } else if (hasSelect) {
+        let targetRole: ClaimedInteraction['targetRole'] = 'control_or_value';
+        if (quotedLiterals.length >= 2) {
+          if (
+            /(?:在|in|from)\s*$/i.test(before) ||
+            /^\s*(?:下拉|下拉框|选择器|dropdown|select|combobox|field)/i.test(after) ||
+            (selectVerbMatch !== null && q.end <= selectVerbMatch.index)
+          ) {
+            targetRole = 'control';
+          } else {
+            targetRole = 'value';
+          }
+        }
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'select',
+          target: q.value,
+          targetRole,
+        });
+      } else if (hasPress && !hasClick) {
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'press',
+          target: normalizePressKeyName(q.value),
+          targetRole: 'key',
+        });
+      } else if (hasNav && !hasClick) {
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'navigate',
+          target: q.value,
+          targetRole: 'control',
+        });
+      } else {
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'click',
+          target: q.value,
+          targetRole: 'control',
+        });
+      }
+    }
+
+    // Unquoted known snapshot control names outside already-extracted spans
+    const chars = [...clause];
+    for (const span of maskedSpans) {
+      for (let p = span.start; p < span.end && p < chars.length; p += 1) {
+        chars[p] = ' ';
+      }
+    }
+    let remainingClause = chars.join('');
+    let normRemaining = normalizeTextForSubstrSearch(remainingClause);
+    for (const ctrlName of sortedKnownControls) {
+      const normCtrl = normalizeTextForSubstrSearch(ctrlName);
+      if (normCtrl.length === 0) {
+        continue;
+      }
+      const hitIdx = normRemaining.indexOf(normCtrl);
+      if (hitIdx < 0) {
+        continue;
+      }
+      const alreadyCovered = clauseItems.some(
+        (item) => normalizeTextForSubstrSearch(item.target) === normCtrl,
+      );
+      if (!alreadyCovered) {
+        const kind: ClaimedInteractionKind = hasType
+          ? 'type'
+          : hasSelect
+            ? 'select'
+            : hasNav && !hasClick
+              ? 'navigate'
+              : 'click';
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind,
+          target: ctrlName,
+          targetRole: 'control',
+        });
+      }
+      // Mask out matched span so shorter substrings do not double-match
+      normRemaining =
+        normRemaining.slice(0, hitIdx) +
+        ' '.repeat(normCtrl.length) +
+        normRemaining.slice(hitIdx + normCtrl.length);
+      remainingClause = normRemaining;
+    }
+
+    // Explicit key / scroll direction when hasPress and no press item yet
+    if (hasPress && !clauseItems.some((item) => item.kind === 'press')) {
+      const keyMatch =
+        /\b(Enter|Escape|Esc|Tab|Space|Backspace|Delete|PageDown|PageUp|Home|End|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b|(回车|空格|退格|翻页|向下滚动|下滑|向上滚动|上滑)/i.exec(
+          clause,
+        );
+      if (keyMatch !== null) {
+        const matchedKey = keyMatch[1] ?? keyMatch[2] ?? '';
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'press',
+          target: normalizePressKeyName(matchedKey),
+          targetRole: 'key',
+        });
+      } else if (/\bscroll\s+down\b/i.test(clause)) {
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'press',
+          target: 'pagedown',
+          targetRole: 'key',
+        });
+      } else if (/\bscroll\s+up\b/i.test(clause)) {
+        clauseItems.push({
+          clauseIndex: clauseIdx,
+          kind: 'press',
+          target: 'pageup',
+          targetRole: 'key',
+        });
+      }
+    }
+
+    if (clauseItems.length === 0) {
+      unresolvedActionClauses.push(clause);
+    } else {
+      claimedInteractions.push(...clauseItems);
+    }
+  }
+
+  return { claimedInteractions, unresolvedActionClauses };
+}
+
+function getDescriptorTargetLabels(desc: StructuredEpisodeActionDescriptor): string[] {
+  const namedResolved = desc.resolvedTargets
+    .filter((t) => t.name.trim().length > 0)
+    .flatMap((t) => [t.name.trim(), `${t.role} ${t.name.trim()}`]);
+  const fieldTargetLabels = desc.fieldEntries.flatMap((f) => f.targetLabels);
+  if (namedResolved.length > 0) {
+    return [...new Set([...namedResolved, ...fieldTargetLabels])];
+  }
+  return [...new Set([...desc.fallbackElementLabels, ...fieldTargetLabels])];
+}
+
+function targetStringsMatch(hint: string, candidate: string): boolean {
+  const normHint = normalizeTextForSubstrSearch(hint);
+  const normCandidate = normalizeTextForSubstrSearch(candidate);
+  if (normHint.length === 0 || normCandidate.length === 0) {
+    return false;
+  }
+  if (normCandidate === normHint) {
+    return true;
+  }
+  if (normHint.length >= 2 && normCandidate.includes(normHint)) {
+    return true;
+  }
+  if (
+    normCandidate.length >= 2 &&
+    !GENERIC_QA_CORROBORATION_TOKENS.has(normCandidate) &&
+    normHint.includes(normCandidate)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function valueStringsMatch(claimedValue: string, recordedValue: string): boolean {
+  const normClaimed = normalizeTextForSubstrSearch(claimedValue);
+  const normRecorded = normalizeTextForSubstrSearch(recordedValue);
+  if (normClaimed.length === 0 || normRecorded.length === 0) {
+    return false;
+  }
+  return normRecorded === normClaimed || (normClaimed.length >= 2 && normRecorded.includes(normClaimed));
+}
+
+function pressKeysMatch(claimedKey: string, recordedKey: string): boolean {
+  const normClaimed = normalizePressKeyName(claimedKey);
+  const normRecorded = normalizePressKeyName(recordedKey);
+  if (normClaimed === normRecorded) {
+    return true;
+  }
+  if (normClaimed === 'pagedown' && normRecorded === 'arrowdown') {
+    return true;
+  }
+  if (normClaimed === 'pageup' && normRecorded === 'arrowup') {
+    return true;
+  }
+  return false;
+}
+
+function doesActionDescriptorMatchClaimedInteraction(
+  claimed: ClaimedInteraction,
+  desc: StructuredEpisodeActionDescriptor,
+): boolean {
+  const targetLabels = getDescriptorTargetLabels(desc);
+
+  if (claimed.kind === 'navigate_back') {
+    return desc.suffix === 'browser_navigate_back';
+  }
+
+  if (claimed.kind === 'navigate') {
+    if (desc.suffix !== 'browser_navigate' && desc.suffix !== 'browser_click') {
+      return false;
+    }
+    if (claimed.targetRole === 'route') {
+      const parsedClaim = parseRouterFaithfulPageIdentity(claimed.target);
+      return desc.resolvedPageKey !== null && desc.resolvedPageKey === parsedClaim.pageKey;
+    }
+    if (targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl))) {
+      return true;
+    }
+    return (
+      desc.resolvedRouteId !== null &&
+      matchesExactCanonicalRouteLabel(claimed.target, desc.resolvedRouteId)
+    );
+  }
+
+  if (claimed.kind === 'press') {
+    return (
+      desc.suffix === 'browser_press_key' &&
+      desc.key !== null &&
+      pressKeysMatch(claimed.target, desc.key)
+    );
+  }
+
+  if (claimed.kind === 'type') {
+    if (desc.suffix !== 'browser_type' && desc.suffix !== 'browser_fill_form') {
+      return false;
+    }
+    if (claimed.targetRole === 'control') {
+      return targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl));
+    }
+    if (claimed.targetRole === 'value') {
+      return desc.inputValues.some((val) => valueStringsMatch(claimed.target, val));
+    }
+    return (
+      targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl)) ||
+      desc.inputValues.some((val) => valueStringsMatch(claimed.target, val))
+    );
+  }
+
+  if (claimed.kind === 'select') {
+    if (
+      desc.suffix !== 'browser_select_option' &&
+      desc.suffix !== 'browser_click' &&
+      desc.suffix !== 'browser_fill_form'
+    ) {
+      return false;
+    }
+    if (claimed.targetRole === 'control') {
+      return targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl));
+    }
+    if (claimed.targetRole === 'value') {
+      return (
+        desc.inputValues.some((val) => valueStringsMatch(claimed.target, val)) ||
+        (desc.suffix === 'browser_click' &&
+          targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl)))
+      );
+    }
+    return (
+      desc.inputValues.some((val) => valueStringsMatch(claimed.target, val)) ||
+      targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl))
+    );
+  }
+
+  // claimed.kind === 'click'
+  if (
+    desc.suffix !== 'browser_click' &&
+    !(desc.suffix === 'browser_type' && desc.submit) &&
+    desc.suffix !== 'browser_fill_form'
+  ) {
+    return false;
+  }
+  return targetLabels.some((lbl) => targetStringsMatch(claimed.target, lbl));
+}
+
+function doesActionDescriptorMatchTypeControlAndValuePair(
+  controlTarget: string,
+  valueTarget: string,
+  desc: StructuredEpisodeActionDescriptor,
+): boolean {
+  if (desc.suffix === 'browser_type') {
+    const targetLabels = getDescriptorTargetLabels(desc);
+    return (
+      targetLabels.some((lbl) => targetStringsMatch(controlTarget, lbl)) &&
+      desc.inputValues.some((val) => valueStringsMatch(valueTarget, val))
+    );
+  }
+  if (desc.suffix === 'browser_fill_form') {
+    return desc.fieldEntries.some(
+      (entry) =>
+        entry.value !== null &&
+        valueStringsMatch(valueTarget, entry.value) &&
+        entry.targetLabels.some((lbl) => targetStringsMatch(controlTarget, lbl)),
+    );
+  }
+  return false;
+}
+
+interface ClauseOrderMatchResult {
+  readonly matched: boolean;
+  readonly failedClauseIndex?: number;
+  readonly failedLabel?: string;
+}
+
+/**
+ * Verifies that claimed interaction clauses occurred in strictly chronological order
+ * across successive `clauseIndex` steps (F-002).
+ *
+ * Within a single clause, multiple fields (e.g. a single `browser_fill_form` call or
+ * parallel `browser_type` entries) may match at indices `> prevClauseMaxCallIndex` and
+ * advance `prevClauseMaxCallIndex = max(matchedIndicesForClause)`. Across distinct
+ * successive clauses (`clause 0 -> clause 1 -> ...`), every requirement in clause `k`
+ * MUST match a recorded descriptor strictly AFTER `prevClauseMaxCallIndex`.
+ *
+ * Choosing the earliest matching descriptor `> prevClauseMaxCallIndex` for each
+ * requirement within clause `k` minimizes `clauseMaxCallIndex`, which is provably
+ * optimal for satisfying all downstream clauses.
+ */
+function matchClaimedInteractionClausesInOrder(
+  claimedInteractions: readonly ClaimedInteraction[],
+  structuredDescriptors: readonly StructuredEpisodeActionDescriptor[],
+): ClauseOrderMatchResult {
+  if (claimedInteractions.length === 0) {
+    return { matched: true };
+  }
+
+  const sortedDescriptors = [...structuredDescriptors].sort((a, b) => a.callIndex - b.callIndex);
+  const byClauseIndex = new Map<number, ClaimedInteraction[]>();
+  for (const claimed of claimedInteractions) {
+    const list = byClauseIndex.get(claimed.clauseIndex) ?? [];
+    list.push(claimed);
+    byClauseIndex.set(claimed.clauseIndex, list);
+  }
+  const orderedClauseIndices = [...byClauseIndex.keys()].sort((a, b) => a - b);
+
+  let prevClauseMaxCallIndex = -1;
+  for (const clauseIndex of orderedClauseIndices) {
+    const clauseItems = byClauseIndex.get(clauseIndex)!;
+    const requirements: Array<{
+      readonly label: string;
+      readonly matches: (desc: StructuredEpisodeActionDescriptor) => boolean;
+    }> = [];
+
+    const typeItems = clauseItems.filter((item) => item.kind === 'type');
+    const nonTypeItems = clauseItems.filter((item) => item.kind !== 'type');
+    const typeControls = typeItems.filter((item) => item.targetRole === 'control');
+    const typeValues = typeItems.filter((item) => item.targetRole === 'value');
+    const typeOthers = typeItems.filter(
+      (item) => item.targetRole !== 'control' && item.targetRole !== 'value',
+    );
+
+    if (typeControls.length > 0 && typeValues.length > 0) {
+      for (const ctrl of typeControls) {
+        for (const val of typeValues) {
+          requirements.push({
+            label: `type("${ctrl.target}"="${val.target}")`,
+            matches: (desc) =>
+              doesActionDescriptorMatchTypeControlAndValuePair(ctrl.target, val.target, desc),
+          });
+        }
+      }
+      for (const item of typeOthers) {
+        requirements.push({
+          label: `${item.kind}:"${item.target}"`,
+          matches: (desc) => doesActionDescriptorMatchClaimedInteraction(item, desc),
+        });
+      }
+    } else {
+      for (const item of typeItems) {
+        requirements.push({
+          label: `${item.kind}:"${item.target}"`,
+          matches: (desc) => doesActionDescriptorMatchClaimedInteraction(item, desc),
+        });
+      }
+    }
+
+    for (const item of nonTypeItems) {
+      requirements.push({
+        label: `${item.kind}:"${item.target}"`,
+        matches: (desc) => doesActionDescriptorMatchClaimedInteraction(item, desc),
+      });
+    }
+
+    let clauseMaxCallIndex = prevClauseMaxCallIndex;
+    for (const req of requirements) {
+      const earliestMatch = sortedDescriptors.find(
+        (desc) => desc.callIndex > prevClauseMaxCallIndex && req.matches(desc),
+      );
+      if (earliestMatch === undefined) {
+        return {
+          matched: false,
+          failedClauseIndex: clauseIndex,
+          failedLabel: req.label,
+        };
+      }
+      if (earliestMatch.callIndex > clauseMaxCallIndex) {
+        clauseMaxCallIndex = earliestMatch.callIndex;
+      }
+    }
+    prevClauseMaxCallIndex = clauseMaxCallIndex;
+  }
+
+  return { matched: true };
+}
+
+function isActionCallKindCompatible(
+  userAction: string,
+  actionSuffix: string,
+  callArgs: Readonly<Record<string, unknown>>,
+): boolean {
+  const wantsClick = INTERACTIVE_CLICK_INTENT_REGEX.test(userAction);
+  const wantsType = INTERACTIVE_TYPE_INTENT_REGEX.test(userAction);
+  const wantsSelect = INTERACTIVE_SELECT_INTENT_REGEX.test(userAction);
+  const wantsPress = INTERACTIVE_PRESS_INTENT_REGEX.test(userAction);
+  const wantsNavigate = INTERACTIVE_NAVIGATE_INTENT_REGEX.test(userAction);
+
+  if (wantsClick) {
+    if (
+      actionSuffix === 'browser_click' ||
+      actionSuffix === 'browser_press_key' ||
+      actionSuffix === 'browser_fill_form' ||
+      (actionSuffix === 'browser_type' && callArgs['submit'] === true)
+    ) {
+      return true;
+    }
+    // Navigation alone NEVER satisfies an explicit click/submit/execute/drill claim.
+    if (!wantsType && !wantsSelect && !wantsPress) {
+      return false;
+    }
+  }
+  if (wantsType) {
+    if (actionSuffix === 'browser_type' || actionSuffix === 'browser_fill_form') {
+      return true;
+    }
+    if (!wantsClick && !wantsSelect && !wantsPress) {
+      return false;
+    }
+  }
+  if (wantsSelect) {
+    if (
+      actionSuffix === 'browser_select_option' ||
+      actionSuffix === 'browser_click' ||
+      actionSuffix === 'browser_fill_form'
+    ) {
+      return true;
+    }
+    if (!wantsClick && !wantsType && !wantsPress) {
+      return false;
+    }
+  }
+  if (wantsPress) {
+    if (actionSuffix === 'browser_press_key') {
+      return true;
+    }
+  }
+  if (wantsNavigate) {
+    if (
+      actionSuffix === 'browser_navigate' ||
+      actionSuffix === 'browser_navigate_back' ||
+      actionSuffix === 'browser_click'
+    ) {
+      return true;
+    }
+  }
+  return !wantsClick && !wantsType && !wantsSelect && !wantsPress && !wantsNavigate;
+}
+
+interface ControlStatePolarityClaims {
+  readonly claimsDisabled: boolean;
+  readonly claimsEnabled: boolean;
+  readonly claimsSelected: boolean;
+  readonly claimsNotSelected: boolean;
+  readonly claimsExpanded: boolean;
+  readonly claimsNotExpanded: boolean;
+}
+
+const NEGATED_ENABLED_STATE_REGEX_GLOBAL =
+  /(?:\b(?:not|never|no\s+longer|isn['’]t|is\s+not|aren['’]t|are\s+not|wasn['’]t|was\s+not|should\s+not|shouldn['’]t|must\s+not|mustn['’]t|cannot|can['’]t|could\s+not|couldn['’]t|unable\s+to)\s+(?:be\s+)?(?:currently\s+|actually\s+|really\s+|even\s+|still\s+|yet\s+|now\s+|properly\s+|visually\s+|remain\s+|stay\s+)?(?:clickable|enabled|active|interactive|actionable|clicked|activated)\b|\b(?:cannot|can['’]t|could\s+not|couldn['’]t|unable\s+to|impossible\s+to|fail(?:s|ed)?\s+to)\s+(?:currently\s+|actually\s+|even\s+|properly\s+)?(?:click|tap|press|activate|use|interact\s+with)\b|\b(?:unclickable|non-?clickable|inoperable|greyed[- ]?out|grayed[- ]?out)\b|(?:(?:不可|无法|不能|不应(?:该|当)?|不得)(?:正常|直接|真正|有效|继续|仍)?(?:可)?(?:被)?(?:点击|使用|操作|执行|启用|激活)|(?:未|没有|并未)(?:被)?(?:启用|激活|开启)|(?:不可用|点不了|点不动)))/gi;
+
+const NEGATED_DISABLED_STATE_REGEX_GLOBAL =
+  /(?:\b(?:not|never|no\s+longer|isn['’]t|is\s+not|aren['’]t|are\s+not|wasn['’]t|was\s+not|should\s+not|shouldn['’]t|must\s+not|mustn['’]t)\s+(?:be\s+)?(?:currently\s+|actually\s+|really\s+|even\s+|still\s+|yet\s+|now\s+|properly\s+|visually\s+|remain\s+|stay\s+)?(?:disabled|greyed[- ]?out|grayed[- ]?out|unclickable|non-?clickable|inactive)\b|(?:未禁用|未被禁用|没有禁用|没有被禁用|并未禁用|并未被禁用|不禁用|非禁用|不应(?:该|当)?禁用|不得禁用|未置灰|没有置灰|并未置灰|未灰显|不是禁用|并非禁用))/gi;
+
+const POSITIVE_DISABLED_STATE_REGEX =
+  /(?:\bdisabled\b|(?:已禁用|被禁用|处于禁用|呈禁用|禁用状态|保持禁用|应禁用|禁用|置灰|灰显))/i;
+
+const POSITIVE_ENABLED_STATE_REGEX =
+  /(?:\b(?:clickable|enabled|interactive|actionable)\b|\b(?:still|remains?|stays?)\s+active\b|(?:仍可点击|仍可执行|仍可操作|可点击|可执行|已启用|处于启用|启用状态))/i;
+
+const NEGATED_SELECTED_STATE_REGEX_GLOBAL =
+  /(?:\b(?:not|never|no\s+longer|isn['’]t|is\s+not|aren['’]t|are\s+not|wasn['’]t|was\s+not|should\s+not|shouldn['’]t|must\s+not|mustn['’]t)\s+(?:be\s+)?(?:currently\s+|actually\s+|properly\s+|visually\s+|remain\s+|stay\s+)?(?:selected|active|highlighted|checked)\b|\b(?:unselected|deselected|unchecked)\b|(?:未选中|未被选中|没有选中|没有被选中|并未选中|未高亮|没有高亮|未勾选|取消选中|不应(?:该|当)?选中|不得选中))/gi;
+
+const POSITIVE_SELECTED_STATE_REGEX =
+  /(?:\b(?:selected|highlighted|checked)\b|\b(?:still|remains?|stays?|is|currently)\s+active\b|(?:已选中|被选中|处于选中|选中状态|保持选中|仍选中|选中|高亮|已勾选))/i;
+
+const NEGATED_EXPANDED_STATE_REGEX_GLOBAL =
+  /(?:\b(?:not|never|no\s+longer|isn['’]t|is\s+not|aren['’]t|are\s+not|wasn['’]t|was\s+not|should\s+not|shouldn['’]t|must\s+not|mustn['’]t)\s+(?:be\s+)?(?:currently\s+|actually\s+|properly\s+|remain\s+|stay\s+)?(?:expanded|open|opened)\b|\b(?:collapsed|closed|unexpanded)\b|(?:未展开|没有展开|未被展开|并未展开|已收起|被收起|处于收起|收起状态|已折叠|折叠状态|未打开|没有打开|不应(?:该|当)?展开|不得展开))/gi;
+
+const POSITIVE_EXPANDED_STATE_REGEX =
+  /(?:\b(?:expanded|opened)\b|\b(?:still|remains?|stays?|is)\s+open\b|(?:已展开|被展开|处于展开|展开状态|仍展开|保持展开|未收起|未折叠))/i;
+
+function splitTextOutsideQuotesByMode(text: string, mode: 'sentence' | 'subclause'): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let quoteClose: string | null = null;
+  const flush = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) {
+      parts.push(trimmed);
+    }
+    current = '';
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quoteClose !== null) {
+      current += ch;
+      if (ch === quoteClose) {
+        quoteClose = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === '`') {
+      quoteClose = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '「') {
+      quoteClose = '」';
+      current += ch;
+      continue;
+    }
+    if (ch === '『') {
+      quoteClose = '』';
+      current += ch;
+      continue;
+    }
+    if (ch === '【') {
+      quoteClose = '】';
+      current += ch;
+      continue;
+    }
+    if (ch === "'") {
+      const prevCh = i > 0 ? text[i - 1]! : '';
+      const nextCh = i + 1 < text.length ? text[i + 1]! : '';
+      if (!/[A-Za-z0-9]/.test(prevCh) || !/[A-Za-z0-9]/.test(nextCh)) {
+        quoteClose = "'";
+      }
+      current += ch;
+      continue;
+    }
+
+    if (mode === 'sentence') {
+      if (ch === '。' || ch === ';' || ch === '；' || ch === '\n' || ch === '!' || ch === '！') {
+        flush();
+        continue;
+      }
+      if (
+        ch === '.' &&
+        (i === 0 || !/[0-9]/.test(text[i - 1]!)) &&
+        (i + 1 >= text.length || /\s/.test(text[i + 1]!))
+      ) {
+        flush();
+        continue;
+      }
+    } else {
+      if (ch === ',' || ch === '，') {
+        flush();
+        continue;
+      }
+      const rest = text.slice(i);
+      const zhContrast = /^(?:但是|然而|但|而|却)/.exec(rest);
+      if (zhContrast !== null) {
+        flush();
+        i += zhContrast[0]!.length - 1;
+        continue;
+      }
+      if (i === 0 || /\s/.test(text[i - 1]!)) {
+        const enContrast = /^(?:while|whereas|but|however|yet)\b/i.exec(rest);
+        if (enContrast !== null) {
+          flush();
+          i += enContrast[0]!.length - 1;
+          continue;
+        }
+      }
+    }
+
+    current += ch;
+  }
+  flush();
+  return parts;
+}
+
+function maskControlNameForPolarityCheck(text: string, ctrlName: string): string {
+  const escaped = ctrlName
+    .trim()
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\s+/g, '\\s+');
+  if (escaped.length === 0) {
+    return text;
+  }
+  return text.replace(new RegExp(escaped, 'gi'), ' ');
+}
+
+function evaluatePolarityOnMaskedSegment(masked: string): ControlStatePolarityClaims {
+  NEGATED_ENABLED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const hasNegEnabled = NEGATED_ENABLED_STATE_REGEX_GLOBAL.test(masked);
+  NEGATED_ENABLED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const withoutNegEnabled = masked.replace(NEGATED_ENABLED_STATE_REGEX_GLOBAL, ' ');
+
+  NEGATED_DISABLED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const hasNegDisabled = NEGATED_DISABLED_STATE_REGEX_GLOBAL.test(masked);
+  NEGATED_DISABLED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const withoutNegDisabled = masked.replace(NEGATED_DISABLED_STATE_REGEX_GLOBAL, ' ');
+
+  const claimsDisabled = hasNegEnabled || POSITIVE_DISABLED_STATE_REGEX.test(withoutNegDisabled);
+  const claimsEnabled = hasNegDisabled || POSITIVE_ENABLED_STATE_REGEX.test(withoutNegEnabled);
+
+  NEGATED_SELECTED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const claimsNotSelected = NEGATED_SELECTED_STATE_REGEX_GLOBAL.test(masked);
+  NEGATED_SELECTED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const withoutNegSelected = masked.replace(NEGATED_SELECTED_STATE_REGEX_GLOBAL, ' ');
+  const claimsSelected = POSITIVE_SELECTED_STATE_REGEX.test(withoutNegSelected);
+
+  NEGATED_EXPANDED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const claimsNotExpanded = NEGATED_EXPANDED_STATE_REGEX_GLOBAL.test(masked);
+  NEGATED_EXPANDED_STATE_REGEX_GLOBAL.lastIndex = 0;
+  const withoutNegExpanded = masked.replace(NEGATED_EXPANDED_STATE_REGEX_GLOBAL, ' ');
+  const claimsExpanded = POSITIVE_EXPANDED_STATE_REGEX.test(withoutNegExpanded);
+
+  return {
+    claimsDisabled,
+    claimsEnabled,
+    claimsSelected,
+    claimsNotSelected,
+    claimsExpanded,
+    claimsNotExpanded,
+  };
+}
+
+function mergePolarityClaims(
+  a: ControlStatePolarityClaims,
+  b: ControlStatePolarityClaims,
+): ControlStatePolarityClaims {
+  return {
+    claimsDisabled: a.claimsDisabled || b.claimsDisabled,
+    claimsEnabled: a.claimsEnabled || b.claimsEnabled,
+    claimsSelected: a.claimsSelected || b.claimsSelected,
+    claimsNotSelected: a.claimsNotSelected || b.claimsNotSelected,
+    claimsExpanded: a.claimsExpanded || b.claimsExpanded,
+    claimsNotExpanded: a.claimsNotExpanded || b.claimsNotExpanded,
+  };
+}
+
+function hasAnyPolarityClaim(p: ControlStatePolarityClaims): boolean {
+  return (
+    p.claimsDisabled ||
+    p.claimsEnabled ||
+    p.claimsSelected ||
+    p.claimsNotSelected ||
+    p.claimsExpanded ||
+    p.claimsNotExpanded
+  );
+}
+
+/**
+ * Extracts polarity-aware state assertions scoped to a specific visible control `ctrlName`.
+ * Prevents negated phrases (`not clickable`, `不可点击`, `not disabled`, `未禁用`,
+ * `not selected`, `not expanded`) from matching the opposite polarity and prevents
+ * a control's own label (e.g. "展开工具") from self-triggering a state claim (F-001).
+ */
+function analyzeControlStatePolarity(
+  text: string,
+  ctrlName: string,
+  otherBoundControlNames: readonly string[],
+): ControlStatePolarityClaims {
+  const empty: ControlStatePolarityClaims = {
+    claimsDisabled: false,
+    claimsEnabled: false,
+    claimsSelected: false,
+    claimsNotSelected: false,
+    claimsExpanded: false,
+    claimsNotExpanded: false,
+  };
+  const normCtrlName = normalizeTextForSubstrSearch(ctrlName);
+  if (normCtrlName.length === 0 || !normalizeTextForSubstrSearch(text).includes(normCtrlName)) {
+    return empty;
+  }
+
+  let acc = empty;
+  const sentences = splitTextOutsideQuotesByMode(text, 'sentence');
+  for (const sentence of sentences) {
+    const normSentence = normalizeTextForSubstrSearch(sentence);
+    if (!normSentence.includes(normCtrlName)) {
+      continue;
+    }
+
+    let sentenceSubAcc = empty;
+    const subclauses = splitTextOutsideQuotesByMode(sentence, 'subclause');
+    for (const sub of subclauses) {
+      if (!normalizeTextForSubstrSearch(sub).includes(normCtrlName)) {
+        continue;
+      }
+      const subPolarity = evaluatePolarityOnMaskedSegment(
+        maskControlNameForPolarityCheck(sub, ctrlName),
+      );
+      sentenceSubAcc = mergePolarityClaims(sentenceSubAcc, subPolarity);
+    }
+
+    if (hasAnyPolarityClaim(sentenceSubAcc)) {
+      acc = mergePolarityClaims(acc, sentenceSubAcc);
+      continue;
+    }
+
+    // Fall back to the full sentence ONLY when no other distinct bound control appears in the sentence
+    // (handles pronoun continuations like `"Export report has no tooltip, yet it is not clickable"`).
+    const hasOtherControlInSentence = otherBoundControlNames.some((other) => {
+      const normOther = normalizeTextForSubstrSearch(other);
+      return (
+        normOther.length >= 3 &&
+        normOther !== normCtrlName &&
+        !normCtrlName.includes(normOther) &&
+        !normOther.includes(normCtrlName) &&
+        !GENERIC_QA_CORROBORATION_TOKENS.has(normOther) &&
+        normSentence.includes(normOther)
+      );
+    });
+    if (!hasOtherControlInSentence) {
+      const fullSentencePolarity = evaluatePolarityOnMaskedSegment(
+        maskControlNameForPolarityCheck(sentence, ctrlName),
+      );
+      acc = mergePolarityClaims(acc, fullSentencePolarity);
+    }
+  }
+
+  return acc;
+}
+
+function detectBoundSnapshotContradictions(params: {
+  readonly userAction: string;
+  readonly actualBehavior: string;
+  readonly summary: string;
+  readonly boundMainAndDialogText: string;
+  readonly boundControls: readonly FlexibleSnapshotElement[];
+  readonly allControls?: readonly FlexibleSnapshotElement[];
+}): string[] {
+  const contradictions: string[] = [];
+  const combinedActual = `${params.actualBehavior} ${params.summary}`;
+  const normalizedActionAndActual = normalizeTextForSubstrSearch(
+    `${params.userAction} ${params.actualBehavior} ${params.summary}`,
+  );
+  const normalizedSnapshot = normalizeTextForSubstrSearch(params.boundMainAndDialogText);
+
+  // 1. Claiming execution / creation / success for a control that is [disabled] in the bound snapshot
+  const claimsPositiveExecution =
+    POSITIVE_EXECUTION_CLAIM_REGEX.test(combinedActual) &&
+    !NEGATED_OR_BLOCKED_EXECUTION_REGEX.test(combinedActual);
+  if (claimsPositiveExecution) {
+    for (const ctrl of params.boundControls) {
+      if (!ctrl.disabled || ctrl.ariaHidden || ctrl.name.length < 3) {
+        continue;
+      }
+      const normCtrlName = normalizeTextForSubstrSearch(ctrl.name);
+      const ctrlTokens = extractSpecificCorroborationTokens(ctrl.name);
+      const exactNameHit = normalizedActionAndActual.includes(normCtrlName);
+      const tokenHits = ctrlTokens.filter((t) => normalizedActionAndActual.includes(t));
+      if (exactNameHit || (ctrlTokens.length >= 2 && tokenHits.length >= 2)) {
+        contradictions.push(
+          `Contradiction: finding claims execution/success in actualBehavior, but bound snapshot shows ${ctrl.role} "${ctrl.name}" is [disabled].`,
+        );
+        break;
+      }
+    }
+  }
+
+  // 2. Claiming a created record/drill/backup/item while bound snapshot shows explicit empty/zero-record state
+  const claimsRecordCreated =
+    POSITIVE_RECORD_CREATION_CLAIM_REGEX.test(combinedActual) &&
+    !NEGATED_RECORD_CREATION_REGEX.test(combinedActual) &&
+    !NEGATED_OR_BLOCKED_EXECUTION_REGEX.test(combinedActual);
+  if (claimsRecordCreated && SNAPSHOT_EMPTY_STATE_REGEX.test(params.boundMainAndDialogText)) {
+    contradictions.push(
+      'Contradiction: finding claims a record/drill/backup/item was created, but bound snapshot explicitly shows an empty/zero-record state.',
+    );
+  }
+
+  // 3. Direct false-absence contradiction: claiming a quoted UI label is directly missing when it is verbatim present
+  const directAbsenceLiteralRegex =
+    /(?:missing|not\s+found|absent|not\s+visible|not\s+displayed|does\s+not\s+(?:show|display)|缺少|缺失|未显示|找不到|不存在|没有显示)\s*[:：]?\s*(?:"([^"\n]{2,60})"|「([^」\n]{2,60})」|『([^』\n]{2,60})』|`([^`\n]{2,60})`)/gi;
+  for (const m of params.actualBehavior.matchAll(directAbsenceLiteralRegex)) {
+    const claimedMissing = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? '').trim();
+    if (claimedMissing.length >= 3) {
+      const normMissing = normalizeTextForSubstrSearch(claimedMissing);
+      if (normalizedSnapshot.includes(normMissing)) {
+        contradictions.push(
+          `Contradiction: actualBehavior claims "${claimedMissing}" is missing/not displayed, but "${claimedMissing}" is present in the bound snapshot.`,
+        );
+      }
+    }
+  }
+
+  // 4. Direct control-state polarity contradiction (F-001):
+  //    e.g., claiming an enabled control is `not clickable`/`disabled`, or a `[disabled]` control is `clickable`/`enabled`.
+  const stateCheckControls = params.allControls ?? params.boundControls;
+  const visibleControlNames = stateCheckControls
+    .filter((c) => !c.ariaHidden && c.name.length >= 3)
+    .map((c) => c.name);
+  const normActualOnly = normalizeTextForSubstrSearch(params.actualBehavior);
+  const checkedPolarityControlKeys = new Set<string>();
+  for (const ctrl of stateCheckControls) {
+    if (ctrl.ariaHidden || ctrl.name.length < 3) {
+      continue;
+    }
+    const normName = normalizeTextForSubstrSearch(ctrl.name);
+    if (
+      GENERIC_QA_CORROBORATION_TOKENS.has(normName) ||
+      !normActualOnly.includes(normName)
+    ) {
+      continue;
+    }
+    const dedupeKey = `${ctrl.role}|${normName}|${String(ctrl.disabled)}|${String(ctrl.rawLine.includes('[selected]'))}|${String(ctrl.rawLine.includes('[expanded]'))}`;
+    if (checkedPolarityControlKeys.has(dedupeKey)) {
+      continue;
+    }
+    checkedPolarityControlKeys.add(dedupeKey);
+
+    const polarity = analyzeControlStatePolarity(
+      params.actualBehavior,
+      ctrl.name,
+      visibleControlNames,
+    );
+    if (!ctrl.disabled && polarity.claimsDisabled && !polarity.claimsEnabled) {
+      contradictions.push(
+        `Contradiction: actualBehavior claims "${ctrl.name}" is disabled/not clickable, but bound snapshot shows ${ctrl.role} "${ctrl.name}" is enabled (not [disabled]).`,
+      );
+    } else if (ctrl.disabled && polarity.claimsEnabled && !polarity.claimsDisabled) {
+      contradictions.push(
+        `Contradiction: actualBehavior claims "${ctrl.name}" is clickable/enabled, but bound snapshot shows ${ctrl.role} "${ctrl.name}" is [disabled].`,
+      );
+    }
+    const isSelected = ctrl.rawLine.includes('[selected]');
+    if (isSelected && polarity.claimsNotSelected && !polarity.claimsSelected) {
+      contradictions.push(
+        `Contradiction: actualBehavior claims "${ctrl.name}" is not selected, but bound snapshot shows ${ctrl.role} "${ctrl.name}" is [selected].`,
+      );
+    } else if (
+      !isSelected &&
+      (ctrl.role === 'tab' || ctrl.role === 'option' || ctrl.role === 'treeitem') &&
+      polarity.claimsSelected &&
+      !polarity.claimsNotSelected
+    ) {
+      contradictions.push(
+        `Contradiction: actualBehavior claims "${ctrl.name}" is selected, but bound snapshot does not show ${ctrl.role} "${ctrl.name}" as [selected].`,
+      );
+    }
+    const isExpanded = ctrl.rawLine.includes('[expanded]');
+    if (isExpanded && polarity.claimsNotExpanded && !polarity.claimsExpanded) {
+      contradictions.push(
+        `Contradiction: actualBehavior claims "${ctrl.name}" is collapsed/not expanded, but bound snapshot shows ${ctrl.role} "${ctrl.name}" is [expanded].`,
+      );
+    }
+  }
+
+  return contradictions;
+}
+
+/**
+ * Extracts rendered UI chrome & display content from a snapshot while stripping
+ * user-typed textbox/searchbox input value payloads so echoing an input value
+ * cannot by itself corroborate a UI defect.
+ */
+function extractChromeAndDisplaySnapshotContent(snapshotText: string): string {
+  const visible = extractVisibleSnapshotContent(snapshotText);
+  const keptLines: string[] = [];
+  let skipTextboxValueIndent: number | null = null;
+
+  for (const line of visible.split(/\r?\n/)) {
+    const indentMatch = /^(\s*)/.exec(line);
+    const indent = indentMatch !== null ? indentMatch[1]!.length : 0;
+
+    if (skipTextboxValueIndent !== null) {
+      if (line.trim().length > 0 && indent > skipTextboxValueIndent) {
+        continue;
+      }
+      skipTextboxValueIndent = null;
+    }
+
+    const inputRoleMatch = /^(\s*-\s+'?(?:textbox|searchbox)(?:\s+"(?:[^"\\]|\\.)*")?)\s*:(.*)$/i.exec(
+      line,
+    );
+    if (inputRoleMatch !== null) {
+      // Keep the control role & accessible label, drop its typed value payload
+      keptLines.push(inputRoleMatch[1]!);
+      if (inputRoleMatch[2]!.trim().length === 0) {
+        skipTextboxValueIndent = indent;
+      }
+      continue;
+    }
+    keptLines.push(line);
+  }
+  return keptLines.join('\n');
+}
+
+function hasDeterministicGeometryOverflowEvidence(
+  snapshotText: string,
+  boundViewport: string,
+): {
+  readonly hasOverflowOrClipMeasurement: boolean;
+  readonly hasOverlapMeasurement: boolean;
+} {
+  const viewportWidth = parseViewportWidth(boundViewport) ?? 1440;
+  const hasExplicitOverflowMarker =
+    /\[(?:clipped|overflow-x|horizontal-overflow)\]/i.test(snapshotText) ||
+    /(?:overflow-x:\s*overflow|clipped=true|horizontalOverflow=true)/i.test(snapshotText);
+  const parsedElements = parseAccessibilitySnapshotElements(snapshotText);
+  const hasBoxOverflowOrCompression = parsedElements.some(
+    (el) =>
+      !el.ariaHidden &&
+      el.box !== undefined &&
+      el.box.width > 1 &&
+      el.box.height > 1 &&
+      (el.box.x + el.box.width > viewportWidth + 2 ||
+        el.box.x < -2 ||
+        (INTERACTIVE_ACCESSIBILITY_ROLES.has(el.role) &&
+          el.name.trim().length > 0 &&
+          (el.box.width < 8 || el.box.height < 8))),
+  );
+
+  const interactiveWithBox = parsedElements.filter(
+    (el) =>
+      !el.ariaHidden &&
+      INTERACTIVE_ACCESSIBILITY_ROLES.has(el.role) &&
+      el.box !== undefined &&
+      el.box.width > 1 &&
+      el.box.height > 1,
+  );
+  let hasOverlapMeasurement = false;
+  for (let a = 0; a < interactiveWithBox.length && !hasOverlapMeasurement; a += 1) {
+    const ba = interactiveWithBox[a]!.box!;
+    for (let b = a + 1; b < interactiveWithBox.length; b += 1) {
+      const bb = interactiveWithBox[b]!.box!;
+      const ox = Math.min(ba.x + ba.width, bb.x + bb.width) - Math.max(ba.x, bb.x);
+      const oy = Math.min(ba.y + ba.height, bb.y + bb.height) - Math.max(ba.y, bb.y);
+      if (ox > 2 && oy > 2) {
+        hasOverlapMeasurement = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    hasOverflowOrClipMeasurement: hasExplicitOverflowMarker || hasBoxOverflowOrCompression,
+    hasOverlapMeasurement: hasExplicitOverflowMarker || hasOverlapMeasurement,
+  };
+}
+
+function detectUnmeasuredVisualGeometryClaim(params: {
+  readonly summary: string;
+  readonly actualBehavior: string;
+  readonly boundSnapshotText: string;
+  readonly boundViewport: string;
+}): {
+  readonly isVisualGeometryClaim: boolean;
+  readonly hasDeterministicMeasurement: boolean;
+  readonly reason?: string;
+} {
+  const combined = `${params.summary}\n${params.actualBehavior}`;
+  const isContrastOrPixelStyle = VISUAL_CONTRAST_PIXEL_CLAIM_REGEX.test(combined);
+  const isLayoutGeometry = VISUAL_GEOMETRY_CLAIM_REGEX.test(combined);
+
+  if (!isContrastOrPixelStyle && !isLayoutGeometry) {
+    return { isVisualGeometryClaim: false, hasDeterministicMeasurement: false };
+  }
+
+  if (isContrastOrPixelStyle) {
+    const hasContrastMeasurement =
+      /\[(?:contrast-ratio|axe-violation|wcag-contrast)=[^\]]+\]/i.test(params.boundSnapshotText);
+    if (!hasContrastMeasurement) {
+      return {
+        isVisualGeometryClaim: true,
+        hasDeterministicMeasurement: false,
+        reason:
+          'Visual/geometry claim requires pixel or bounding-box measurement unavailable in ARIA snapshot text (unmeasured contrast/visual styling claim).',
+      };
+    }
+  }
+
+  if (isLayoutGeometry) {
+    if (VISUAL_ALIGNMENT_ONLY_REGEX.test(combined)) {
+      return {
+        isVisualGeometryClaim: true,
+        hasDeterministicMeasurement: false,
+        reason:
+          'Visual/geometry claim requires pixel or bounding-box measurement unavailable in ARIA snapshot text (visual alignment cannot be established from ARIA text).',
+      };
+    }
+    const geo = hasDeterministicGeometryOverflowEvidence(
+      params.boundSnapshotText,
+      params.boundViewport,
+    );
+    const claimsOverlap = VISUAL_OVERLAP_ONLY_REGEX.test(combined);
+    const claimsOverflowOrClip = VISUAL_OVERFLOW_OR_CLIP_REGEX.test(combined);
+    const measured = claimsOverflowOrClip
+      ? geo.hasOverflowOrClipMeasurement
+      : claimsOverlap
+        ? geo.hasOverlapMeasurement
+        : geo.hasOverflowOrClipMeasurement;
+
+    if (!measured) {
+      return {
+        isVisualGeometryClaim: true,
+        hasDeterministicMeasurement: false,
+        reason:
+          'Visual/geometry claim requires pixel or bounding-box measurement unavailable in ARIA snapshot text.',
+      };
+    }
+  }
+
+  return { isVisualGeometryClaim: true, hasDeterministicMeasurement: true };
+}
+
+function hasSnapshotContradictoryStatusWording(visibleSurface: string): boolean {
+  const failureMarkerRe = /(?:执行失败|已失败|任务失败|失败任务|\bFAILED\b)/;
+  const conflictingPositiveRe = /(?:\bVERIFYING\b|验收中|等待验收|\bSUCCEEDED\b|\bCOMPLETED\b|已完成|运行正常)/;
+  const contentLines = visibleSurface
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^-\s+tab\b/i.test(line) &&
+        !/^-\s+link\b/i.test(line) &&
+        !/当前没有待|暂无需要关注/.test(line),
+    );
+  for (let i = 0; i < contentLines.length; i += 1) {
+    const current = contentLines[i]!;
+    if (failureMarkerRe.test(current) && conflictingPositiveRe.test(current)) {
+      return true;
+    }
+    const next = contentLines[i + 1];
+    if (
+      next !== undefined &&
+      !/^-\s+(?:article|listitem|region|navigation|complementary|banner|main)\b/i.test(next) &&
+      ((failureMarkerRe.test(current) && conflictingPositiveRe.test(next)) ||
+        (conflictingPositiveRe.test(current) && failureMarkerRe.test(next)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSnapshotMissingNextStepCondition(
+  boundControls: readonly FlexibleSnapshotElement[],
+): boolean {
+  const visibleInteractive = boundControls.filter(
+    (c) => !c.ariaHidden && INTERACTIVE_ACCESSIBILITY_ROLES.has(c.role),
+  );
+  if (visibleInteractive.length === 0) {
+    return true;
+  }
+  const hasTextbox = boundControls.some(
+    (c) => !c.ariaHidden && (c.role === 'textbox' || c.role === 'searchbox'),
+  );
+  const hasApprovalCta = boundControls.some(
+    (c) =>
+      !c.ariaHidden &&
+      c.role === 'button' &&
+      /(?:展开核对|核对|批准|通过|拒绝|退回|查看|回复|提交|审批|详情|处理)/.test(c.name),
+  );
+  const hasActionableViewControl = boundControls.some(
+    (c) =>
+      !c.ariaHidden &&
+      (c.role === 'button' ||
+        c.role === 'textbox' ||
+        c.role === 'searchbox' ||
+        c.role === 'tab'),
+  );
+  return !hasTextbox || !hasApprovalCta || !hasActionableViewControl;
+}
+
+function evaluateDeterministicFactGrounding(params: {
+  readonly summary: string;
+  readonly actualBehavior: string;
+  readonly boundSnapshotText: string;
+  readonly boundMainAndDialogText: string;
+  readonly boundControls: readonly FlexibleSnapshotElement[];
+  readonly boundViewport: string;
+}): {
+  readonly corroborated: boolean;
+  readonly matchedSignals: readonly string[];
+} {
+  const matchedSignals: string[] = [];
+  const normMainDialog = normalizeTextForSubstrSearch(params.boundMainAndDialogText);
+  const normFull = normalizeTextForSubstrSearch(params.boundSnapshotText);
+  const normActual = normalizeTextForSubstrSearch(params.actualBehavior);
+  const isNavOrChromeCheck = /(?:导航|navigation|sidebar|nav\b|chrome|一级入口|顶部|侧边栏)/i.test(
+    params.actualBehavior,
+  );
+  const targetSnapshotText = isNavOrChromeCheck
+    ? params.boundSnapshotText
+    : params.boundMainAndDialogText;
+  const searchSurface = isNavOrChromeCheck ? normFull : normMainDialog;
+  const visibleSurface = extractVisibleSnapshotContent(targetSnapshotText);
+  const normVisibleSurface = normalizeTextForSubstrSearch(visibleSurface);
+  const chromeDisplaySurface = extractChromeAndDisplaySnapshotContent(targetSnapshotText);
+  const normChromeDisplay = normalizeTextForSubstrSearch(chromeDisplaySurface);
+  const fullChromeDisplaySurface = extractChromeAndDisplaySnapshotContent(params.boundSnapshotText);
+  const normFullChromeDisplay = normalizeTextForSubstrSearch(fullChromeDisplaySurface);
+
+  // Signal 1: Deterministic geometry/overflow measurement (ONLY when backed by real box/overflow markers)
+  const visualCheck = detectUnmeasuredVisualGeometryClaim({
+    summary: params.summary,
+    actualBehavior: params.actualBehavior,
+    boundSnapshotText: params.boundSnapshotText,
+    boundViewport: params.boundViewport,
+  });
+  if (visualCheck.isVisualGeometryClaim && !visualCheck.hasDeterministicMeasurement) {
+    return { corroborated: false, matchedSignals: [] };
+  }
+  if (visualCheck.isVisualGeometryClaim && visualCheck.hasDeterministicMeasurement) {
+    matchedSignals.push('overflow-geometry');
+  }
+
+  // Signal 2: Concrete raw technical identifiers / stack traces / workflow tokens / raw status enums in visible snapshot
+  const actualUuids = params.actualBehavior.match(WORKSPACE_RAW_UUID_REGEX) ?? [];
+  for (const uuid of actualUuids) {
+    if (normVisibleSurface.includes(uuid.toLowerCase()) || normFullChromeDisplay.includes(uuid.toLowerCase())) {
+      matchedSignals.push(`uuid:${uuid}`);
+    }
+  }
+  if (
+    /(?:\buuid\b|裸\s*id|原始\s*id|仅显示\s*id|id\s+without\s+(?:a\s+)?name)/i.test(
+      params.actualBehavior,
+    ) &&
+    WORKSPACE_RAW_UUID_REGEX.test(chromeDisplaySurface)
+  ) {
+    matchedSignals.push('raw-uuid-in-snapshot');
+  }
+  WORKSPACE_RAW_UUID_REGEX.lastIndex = 0;
+
+  const actualTokens = [
+    ...(params.actualBehavior.match(WORKSPACE_INTERNAL_TOKEN_REGEX) ?? []),
+    ...(params.actualBehavior.match(WORKSPACE_RAW_STATUS_ENUM_REGEX) ?? []),
+  ];
+  for (const tok of actualTokens) {
+    if (visibleSurface.includes(tok)) {
+      matchedSignals.push(`raw-token:${tok}`);
+    }
+  }
+  const actualStacks = params.actualBehavior.match(WORKSPACE_STACK_TRACE_REGEX) ?? [];
+  for (const stackLine of actualStacks) {
+    const normStack = normalizeTextForSubstrSearch(stackLine);
+    if (normVisibleSurface.includes(normStack)) {
+      matchedSignals.push('stack-trace');
+      break;
+    }
+  }
+  WORKSPACE_STACK_TRACE_REGEX.lastIndex = 0;
+
+  // Signal 3: Mixed-language / untranslated English chrome actually co-occurring in rendered UI
+  for (const term of OPS_UNTRANSLATED_CHROME_TERMS) {
+    if (
+      normActual.includes(term.toLowerCase()) &&
+      normFullChromeDisplay.includes(term.toLowerCase())
+    ) {
+      matchedSignals.push(`untranslated-chrome:"${term}"`);
+    }
+  }
+  const quotedLiterals = extractQuotedUiLiterals(params.actualBehavior);
+  const claimsMixedLanguage =
+    /(?:untranslated|mixed[- ]?language|bilingual|english\s+(?:label|text|button|heading|tab|chrome|copy|term)|未中文化|未翻译|中英混用|中英文混用|英文标签|英文按钮|英文标题|全英文|纯英文|语言不一致)/i.test(
+      `${params.summary} ${params.actualBehavior}`,
+    );
+  if (claimsMixedLanguage && /[\u4e00-\u9fa5]/.test(fullChromeDisplaySurface)) {
+    for (const lit of quotedLiterals) {
+      const normLit = normalizeTextForSubstrSearch(lit);
+      if (
+        !GENERIC_QA_CORROBORATION_TOKENS.has(normLit) &&
+        /[A-Za-z]{3,}/.test(lit) &&
+        !/[\u4e00-\u9fa5]/.test(lit) &&
+        normFullChromeDisplay.includes(normLit)
+      ) {
+        matchedSignals.push(`mixed-language:"${lit}"`);
+      }
+    }
+  }
+
+  // Signal 4: Specific polarity-aware control state corroboration (disabled/enabled/selected/expanded/duplicate)
+  // NEVER admit a finding merely because a normal control name is mentioned without a verified state defect,
+  // and NEVER match a negated state phrase (`not clickable`, `不可点击`, `not disabled`, `未禁用`) as the opposite polarity (F-001).
+  let hasBoundControlAnchor = false;
+  const visibleControlNames = params.boundControls
+    .filter((c) => !c.ariaHidden && c.name.length >= 3)
+    .map((c) => c.name);
+  for (const ctrl of params.boundControls) {
+    if (ctrl.ariaHidden || ctrl.name.length < 3) {
+      continue;
+    }
+    const normName = normalizeTextForSubstrSearch(ctrl.name);
+    if (normActual.includes(normName) && !GENERIC_QA_CORROBORATION_TOKENS.has(normName)) {
+      hasBoundControlAnchor = true;
+      const polarity = analyzeControlStatePolarity(
+        params.actualBehavior,
+        ctrl.name,
+        visibleControlNames,
+      );
+      if (ctrl.disabled && polarity.claimsDisabled && !polarity.claimsEnabled) {
+        matchedSignals.push(`disabled-control:"${ctrl.name}"`);
+      } else if (!ctrl.disabled && polarity.claimsEnabled && !polarity.claimsDisabled) {
+        matchedSignals.push(`enabled-control:"${ctrl.name}"`);
+      } else if (
+        ctrl.rawLine.includes('[selected]') &&
+        polarity.claimsSelected &&
+        !polarity.claimsNotSelected
+      ) {
+        matchedSignals.push(`selected-control:"${ctrl.name}"`);
+      } else if (
+        ctrl.rawLine.includes('[expanded]') &&
+        polarity.claimsExpanded &&
+        !polarity.claimsNotExpanded
+      ) {
+        matchedSignals.push(`expanded-control:"${ctrl.name}"`);
+      }
+    }
+  }
+
+  const claimsDuplicateControls =
+    /(?:duplicate|competing|two\s+(?:identical|similar|download|primary|submit)|multiple\s+(?:primary|download|submit)|重复|两个[^\n。；;]{0,12}按钮|多个[^\n。；;]{0,12}按钮|并存)/i.test(
+      `${params.summary} ${params.actualBehavior}`,
+    );
+  if (claimsDuplicateControls) {
+    const visibleButtonsAndLinks = params.boundControls.filter(
+      (c) => !c.ariaHidden && (c.role === 'button' || c.role === 'link') && c.name.trim().length > 0,
+    );
+    const matchedQuotedControls = quotedLiterals.filter((lit) => {
+      const normLit = normalizeTextForSubstrSearch(lit);
+      return (
+        !GENERIC_QA_CORROBORATION_TOKENS.has(normLit) &&
+        visibleButtonsAndLinks.some((c) => normalizeTextForSubstrSearch(c.name) === normLit)
+      );
+    });
+    const countsByName = new Map<string, number>();
+    for (const c of visibleButtonsAndLinks) {
+      const n = normalizeTextForSubstrSearch(c.name);
+      countsByName.set(n, (countsByName.get(n) ?? 0) + 1);
+    }
+    const hasExactDuplicateNamedInClaim = [...countsByName.entries()].some(
+      ([name, count]) =>
+        count >= 2 && !GENERIC_QA_CORROBORATION_TOKENS.has(name) && normActual.includes(name),
+    );
+    if (matchedQuotedControls.length >= 2 || hasExactDuplicateNamedInClaim) {
+      matchedSignals.push('duplicate-controls');
+    }
+  }
+
+  // Signal 5: Verified absence grounded in bound snapshot (structural OR anchored quoted-literal absence)
+  const assertsAbsence = ABSENCE_CLAIM_REGEX.test(params.actualBehavior);
+  if (assertsAbsence) {
+    // 5a: Missing primary navigation entries
+    if (/(?:主导航|一级入口|primary\s+nav)/i.test(params.actualBehavior)) {
+      const navControls = params.boundControls.filter(
+        (c) => !c.ariaHidden && (c.role === 'link' || c.role === 'menuitem' || c.role === 'tab'),
+      );
+      for (const lit of quotedLiterals) {
+        const normLit = normalizeTextForSubstrSearch(lit);
+        if (
+          lit.length >= 2 &&
+          !GENERIC_QA_CORROBORATION_TOKENS.has(normLit) &&
+          !navControls.some((c) => normalizeTextForSubstrSearch(c.name).includes(normLit))
+        ) {
+          matchedSignals.push(`missing-primary-nav:"${lit}"`);
+        }
+      }
+    }
+
+    // 5b: Missing runtime status indicator
+    if (
+      /(?:运行态|状态指示器|status\s+indicator)/i.test(params.actualBehavior) &&
+      !params.boundControls.some((c) => !c.ariaHidden && (c.role === 'status' || c.role === 'alert'))
+    ) {
+      matchedSignals.push('missing-status-indicator');
+    }
+
+    // 5c: Missing next-step interactive control
+    if (
+      /(?:自然语言任务输入框|主要提交|交办操作按钮|可交互控件|下一步操作入口|核对\/批准\/处理操作按钮|可操作的筛选)/i.test(
+        params.actualBehavior,
+      ) &&
+      hasSnapshotMissingNextStepCondition(params.boundControls)
+    ) {
+      matchedSignals.push('missing-nextstep-control');
+    }
+
+    // 5d: Anchored quoted-literal absence (requires BOTH a non-generic quoted literal explicitly
+    // asserted absent in an absence phrase AND genuinely absent from the bound snapshot, PLUS a
+    // real anchor control/literal present in rendered UI)
+    const positionedActualQuotes = extractPositionedQuotedUiLiterals(params.actualBehavior);
+    const presentQuotedAnchors = quotedLiterals.filter((lit) => {
+      const normLit = normalizeTextForSubstrSearch(lit);
+      return (
+        !GENERIC_QA_CORROBORATION_TOKENS.has(normLit) &&
+        (normChromeDisplay.includes(normLit) || normFullChromeDisplay.includes(normLit))
+      );
+    });
+    const absentQuotedLiterals = positionedActualQuotes
+      .filter((q) => {
+        const normLit = normalizeTextForSubstrSearch(q.value);
+        if (
+          q.value.length < 2 ||
+          GENERIC_QA_CORROBORATION_TOKENS.has(normLit) ||
+          normVisibleSurface.includes(normLit) ||
+          searchSurface.includes(normLit)
+        ) {
+          return false;
+        }
+        const beforeCtx = params.actualBehavior.slice(Math.max(0, q.start - 24), q.start);
+        const afterCtx = params.actualBehavior.slice(
+          q.end,
+          Math.min(params.actualBehavior.length, q.end + 20),
+        );
+        const precededByAbsenceCue =
+          /(?:\b(?:missing|absent|lacks?|lacking|without|not\s+found|not\s+visible|not\s+displayed|not\s+shown|no\s+(?:clear\s+)?|does\s+not\s+(?:show|display|have|include|provide))\b|(?:缺少|缺失|未显示|未展示|找不到|不存在|没有显示|没有提供|未提供|无明确|缺乏|无))\s*[:：]?\s*(?:[^\n。；;]{0,6})?$/i.test(
+            beforeCtx,
+          );
+        const followedByAbsenceCue =
+          /^\s*(?:[^\n。；;]{0,8})?(?:\b(?:is\s+missing|missing|absent|not\s+found|not\s+displayed|not\s+visible|not\s+shown)\b|(?:缺失|未显示|未展示|不存在|找不到))/i.test(
+            afterCtx,
+          );
+        return precededByAbsenceCue || followedByAbsenceCue;
+      })
+      .map((q) => q.value);
+    if (absentQuotedLiterals.length > 0 && (presentQuotedAnchors.length > 0 || hasBoundControlAnchor)) {
+      for (const absentLit of absentQuotedLiterals) {
+        matchedSignals.push(`anchored-absence:"${absentLit}"`);
+      }
+    }
+  }
+
+  // Signal 6: Contradictory status wording or concrete observed error/alert/stale-state value
+  if (
+    /(?:矛盾|冲突|contradict|conflict)/i.test(params.actualBehavior) &&
+    hasSnapshotContradictoryStatusWording(visibleSurface)
+  ) {
+    matchedSignals.push('contradictory-status');
+  }
+
+  const statusAndAlertControls = params.boundControls.filter(
+    (c) => !c.ariaHidden && (c.role === 'status' || c.role === 'alert'),
+  );
+  for (const q of extractPositionedQuotedUiLiterals(params.actualBehavior)) {
+    const lit = q.value;
+    const normLit = normalizeTextForSubstrSearch(lit);
+    if (
+      lit.length < 2 ||
+      GENERIC_QA_CORROBORATION_TOKENS.has(normLit) ||
+      !normChromeDisplay.includes(normLit)
+    ) {
+      continue;
+    }
+    const inStatusOrAlert = statusAndAlertControls.some(
+      (c) =>
+        normalizeTextForSubstrSearch(c.name).includes(normLit) ||
+        normalizeTextForSubstrSearch(c.rawLine).includes(normLit),
+    );
+    const isErrorLiteral =
+      /(?:\b(?:error|failed|exception|denied|forbidden|timeout|invalid|nan|undefined|null|500|502|503|404|403|401)\b|(?:错误|失败|异常|超时|拒绝|无效))/i.test(
+        lit,
+      );
+    const beforeCtx = params.actualBehavior.slice(Math.max(0, q.start - 20), q.start);
+    const directlyAssertsObservedStaleOrErrorValue =
+      /(?:\b(?:still\s+(?:shows?|displays?|reads?)|remains?|shows?\s+(?:error|stale|old))\b|(?:仍显示|仍然显示|仍为|保持为|显示旧值|报错|错误提示))\s*[:：]?\s*(?:[^\n。；;]{0,6})?$/i.test(
+        beforeCtx,
+      );
+    if (inStatusOrAlert || isErrorLiteral || directlyAssertsObservedStaleOrErrorValue) {
+      matchedSignals.push(`observed-state:"${lit}"`);
+    }
+  }
+
+  return {
+    corroborated: matchedSignals.length > 0,
+    matchedSignals,
+  };
+}
+
+const EXPECTED_CONFIRMATION_RULE_REGEX =
+  /(?:\b(?:confirm(?:ation)?(?:\s+(?:dialog|modal|prompt|step|guard|check))?|double[- ]?confirm|prompt\s+(?:the\s+user\s+)?(?:for|to)\s+confirm|confirmation\s+before)\b|(?:二次确认|确认弹窗|确认对话框|弹出确认|确认提示框|确认步骤|确认拦截))/i;
+const EXPECTED_CONTRAST_A11Y_RULE_REGEX =
+  /(?:\b(?:contrast|wcag|accessibility|a11y|keyboard|focus)\b|(?:对比度|无障碍|键盘))/i;
+const EXPECTED_OVERFLOW_RULE_REGEX =
+  /(?:\b(?:(?:horizontal\s+)?overflow|clipping|truncat(?:ed|ing|ion)|cut[\s-]*off|above\s+the\s+fold|within\s+viewport)\b|(?:横向溢出|边界裁切|裁切|截断|遮挡|完整渲染))/i;
+const EXPECTED_DUPLICATE_RULE_REGEX =
+  /(?:\b(?:single\s+primary|deduplicat\w*|no\s+duplicate|unique\s+(?:cta|button)|duplicate)\b|(?:单一|唯一|去重|不重复|避免重复|重复按钮))/i;
+const EXPECTED_STATE_SYNC_OR_ERROR_RULE_REGEX =
+  /(?:\b(?:synchroniz\w*|state\s+sync|accurat\w*|reflect(?:s|ed)?|refresh(?:es|ed)?|update[ds]?|error\s+recovery|retry)\b|(?:状态同步|同步更新|状态反馈|状态一致|实时更新|错误恢复|重试))/i;
+const EXPECTED_EXPLANATION_OR_ENTRY_RULE_REGEX =
+  /(?:\b(?:warning|risk|impact|guidance|explanation|hint|helper|tooltip|units?|read\/write|read[- ]?only|next[- ]?step|actionable|entry|shortcut|option|readable\s+(?:name|title|label))\b|(?:风险|警告|警示|脑裂|影响|说明|引导|提示|单位|读写|分级|下一步|操作入口|快捷入口|辅助操作|入口|可读名称))/i;
+
+function corroborateExpectedBehaviorCriterion(params: {
+  readonly expectedBehavior: string;
+  readonly boundMainAndDialogText: string;
+  readonly boundSnapshotText: string;
+  readonly boundControls: readonly FlexibleSnapshotElement[];
+  readonly boundViewport: string;
+  readonly boundPageKey: string;
+  readonly boundRouteId: ObservedQaRouteId | null;
+  readonly verifiedActualSignals?: readonly string[];
+}): { readonly corroborated: boolean; readonly reason?: string } {
+  const trimmed = params.expectedBehavior.trim();
+  if (
+    trimmed.length < 8 ||
+    !NORMATIVE_EXPECTED_DIRECTIVE_REGEX.test(trimmed) ||
+    !CONCRETE_UX_CRITERION_REGEX.test(trimmed)
+  ) {
+    return {
+      corroborated: false,
+      reason:
+        'expectedBehavior lacks a concrete verifiable normative UX criterion (must specify an explicit UI rule/expectation, not vague polish prose).',
+    };
+  }
+
+  const verifiedSignals = params.verifiedActualSignals ?? [];
+  const normExpected = normalizeTextForSubstrSearch(trimmed);
+  const fullChromeDisplay = extractChromeAndDisplaySnapshotContent(params.boundSnapshotText);
+  const normFullChromeDisplay = normalizeTextForSubstrSearch(fullChromeDisplay);
+  const mainChromeDisplay = extractChromeAndDisplaySnapshotContent(params.boundMainAndDialogText);
+  const normMainChromeDisplay = normalizeTextForSubstrSearch(mainChromeDisplay);
+  const visibleMainText = extractVisibleSnapshotContent(params.boundMainAndDialogText);
+  const visibleFullText = extractVisibleSnapshotContent(params.boundSnapshotText);
+
+  // Bare route names/keys NEVER independently ground expectedBehavior.
+  const bareRouteLabels = new Set<string>([normalizeTextForSubstrSearch(params.boundPageKey)]);
+  if (params.boundRouteId !== null) {
+    bareRouteLabels.add(normalizeTextForSubstrSearch(params.boundRouteId));
+    for (const hint of ROUTE_LABEL_HINTS[params.boundRouteId] ?? []) {
+      bareRouteLabels.add(normalizeTextForSubstrSearch(hint));
+    }
+  }
+
+  const expectedQuoted = extractQuotedUiLiterals(trimmed);
+  const matchedAnchorQuotes = expectedQuoted.filter((lit) => {
+    const n = normalizeTextForSubstrSearch(lit);
+    return (
+      !GENERIC_QA_CORROBORATION_TOKENS.has(n) &&
+      !bareRouteLabels.has(n) &&
+      (normMainChromeDisplay.includes(n) || normFullChromeDisplay.includes(n))
+    );
+  });
+  const matchedAnchorControls = params.boundControls.filter((ctrl) => {
+    if (ctrl.ariaHidden || ctrl.name.length < 3) {
+      return false;
+    }
+    const normCtrl = normalizeTextForSubstrSearch(ctrl.name);
+    return (
+      !GENERIC_QA_CORROBORATION_TOKENS.has(normCtrl) &&
+      !bareRouteLabels.has(normCtrl) &&
+      normExpected.includes(normCtrl)
+    );
+  });
+
+  // Mask matched visible control labels before checking unverified-requirement guards so a
+  // button whose own label contains e.g. "Confirm" does not self-trigger the confirmation guard.
+  let expectedWithoutAnchorLabels = trimmed;
+  for (const ctrl of matchedAnchorControls) {
+    expectedWithoutAnchorLabels = maskControlNameForPolarityCheck(
+      expectedWithoutAnchorLabels,
+      ctrl.name,
+    );
+  }
+
+  // Explicit fail-closed guards for requirement classes that CANNOT be corroborated merely by
+  // mentioning a visible control label without independent capture evidence (F-001).
+  if (EXPECTED_CONFIRMATION_RULE_REGEX.test(expectedWithoutAnchorLabels)) {
+    return {
+      corroborated: false,
+      reason:
+        'expectedBehavior asserts a confirmation-dialog/prompt requirement that cannot be independently verified from the bound capture alone.',
+    };
+  }
+  if (EXPECTED_CONTRAST_A11Y_RULE_REGEX.test(expectedWithoutAnchorLabels)) {
+    const hasContrastOrA11yMeasurement =
+      /\[(?:contrast-ratio|axe-violation|wcag-contrast)=[^\]]+\]/i.test(params.boundSnapshotText);
+    if (!hasContrastOrA11yMeasurement) {
+      return {
+        corroborated: false,
+        reason:
+          'expectedBehavior asserts a visual contrast or accessibility criterion without deterministic measurement in the bound capture.',
+      };
+    }
+    return { corroborated: true };
+  }
+  if (EXPECTED_OVERFLOW_RULE_REGEX.test(expectedWithoutAnchorLabels)) {
+    const geo = hasDeterministicGeometryOverflowEvidence(
+      params.boundSnapshotText,
+      params.boundViewport,
+    );
+    if (!geo.hasOverflowOrClipMeasurement && !geo.hasOverlapMeasurement) {
+      return {
+        corroborated: false,
+        reason:
+          'expectedBehavior asserts an overflow/clipping geometry criterion without deterministic bounding-box or overflow evidence in the bound capture.',
+      };
+    }
+    return { corroborated: true };
+  }
+  if (EXPECTED_DUPLICATE_RULE_REGEX.test(expectedWithoutAnchorLabels)) {
+    const visibleButtonsAndLinks = params.boundControls.filter(
+      (c) => !c.ariaHidden && (c.role === 'button' || c.role === 'link') && c.name.trim().length > 0,
+    );
+    const countsByName = new Map<string, number>();
+    for (const c of visibleButtonsAndLinks) {
+      const n = normalizeTextForSubstrSearch(c.name);
+      countsByName.set(n, (countsByName.get(n) ?? 0) + 1);
+    }
+    const hasDuplicateVisibleControl =
+      verifiedSignals.includes('duplicate-controls') ||
+      [...countsByName.entries()].some(
+        ([name, count]) => count >= 2 && !GENERIC_QA_CORROBORATION_TOKENS.has(name),
+      );
+    if (!hasDuplicateVisibleControl) {
+      return {
+        corroborated: false,
+        reason:
+          'expectedBehavior asserts a deduplication/unique-control criterion without duplicate controls in the bound capture.',
+      };
+    }
+    return { corroborated: true };
+  }
+
+  // Capture-verified structural UX defect conditions directly present in bound snapshot
+  // (strictly independent of actualBehavior prose and bare route names).
+
+  // 3a. Raw UUID / stack trace / internal token / raw status enum rule when snapshot actually exposes one
+  const hasRawTechnicalArtifact =
+    WORKSPACE_RAW_UUID_REGEX.test(fullChromeDisplay) ||
+    WORKSPACE_STACK_TRACE_REGEX.test(visibleFullText) ||
+    WORKSPACE_INTERNAL_TOKEN_REGEX.test(visibleFullText) ||
+    WORKSPACE_RAW_STATUS_ENUM_REGEX.test(visibleMainText);
+  WORKSPACE_RAW_UUID_REGEX.lastIndex = 0;
+  WORKSPACE_STACK_TRACE_REGEX.lastIndex = 0;
+  WORKSPACE_INTERNAL_TOKEN_REGEX.lastIndex = 0;
+  WORKSPACE_RAW_STATUS_ENUM_REGEX.lastIndex = 0;
+  if (
+    /(?:\buuid\b|堆栈|stack\s*trace|状态枚举|内部状态|status\s+enum|technical\s+identifier|原始技术标识符)/i.test(
+      trimmed,
+    ) &&
+    hasRawTechnicalArtifact
+  ) {
+    return { corroborated: true };
+  }
+
+  // 3b. Chinese / bilingual consistency rule when bound capture actually has untranslated English chrome
+  const hasUntranslatedChrome =
+    OPS_UNTRANSLATED_CHROME_TERMS.some((term) => normFullChromeDisplay.includes(term.toLowerCase())) ||
+    (/[\u4e00-\u9fa5]/.test(fullChromeDisplay) &&
+      params.boundControls.some(
+        (c) =>
+          !c.ariaHidden &&
+          OPS_CHROME_ROLES.has(c.role) &&
+          /[A-Za-z]{3,}/.test(c.name) &&
+          !/[\u4e00-\u9fa5]/.test(c.name),
+      ));
+  if (
+    /(?:未中文化|中文一致|英文标签|中英|untranslated|mixed[- ]?language|bilingual|consistent\s+language)/i.test(
+      trimmed,
+    ) &&
+    hasUntranslatedChrome
+  ) {
+    return { corroborated: true };
+  }
+
+  // 3c. Primary navigation completeness rule when quoted expected nav item is absent from nav controls
+  if (/(?:主导航|一级入口|primary\s+nav)/i.test(trimmed) && expectedQuoted.length > 0) {
+    const navControls = params.boundControls.filter(
+      (c) => !c.ariaHidden && (c.role === 'link' || c.role === 'menuitem' || c.role === 'tab'),
+    );
+    const referencesMissingNav = expectedQuoted.some((lit) => {
+      const n = normalizeTextForSubstrSearch(lit);
+      return (
+        !GENERIC_QA_CORROBORATION_TOKENS.has(n) &&
+        !navControls.some((c) => normalizeTextForSubstrSearch(c.name).includes(n))
+      );
+    });
+    if (referencesMissingNav) {
+      return { corroborated: true };
+    }
+  }
+
+  // 3d. Status clarity / status indicator rule when bound capture actually lacks status indicator or has contradictory status wording
+  if (
+    /(?:运行状态|状态指示器|status\s+indicator|矛盾状态|contradict)/i.test(trimmed) &&
+    (!params.boundControls.some((c) => !c.ariaHidden && (c.role === 'status' || c.role === 'alert')) ||
+      hasSnapshotContradictoryStatusWording(visibleFullText))
+  ) {
+    return { corroborated: true };
+  }
+
+  // 3e. Next-step / primary actionable control rule when bound capture actually lacks those controls
+  if (
+    /(?:主操作入口|下一步引导|可交互控件|next[- ]?step|primary\s+(?:cta|action|entry))/i.test(trimmed) &&
+    hasSnapshotMissingNextStepCondition(params.boundControls)
+  ) {
+    return { corroborated: true };
+  }
+
+  // Subject-anchored rule grounding (F-001):
+  // Mentioning a visible control name or quoted UI literal in `expectedBehavior` ONLY corroborates
+  // the rule when the asserted normative criterion aligns with an actual corroborated defect/property
+  // condition on that control/capture (NEVER blindly returning true for unrelated rules on a label).
+  const hasSpecificSubjectAnchor =
+    matchedAnchorControls.length > 0 || matchedAnchorQuotes.length > 0;
+
+  if (hasSpecificSubjectAnchor) {
+    // S1: Control disabled/enabled/selected/expanded state mismatch on an anchored control
+    if (matchedAnchorControls.length > 0) {
+      const visibleControlNames = params.boundControls
+        .filter((c) => !c.ariaHidden && c.name.length >= 3)
+        .map((c) => c.name);
+      const hasPrerequisiteOrErrorContext =
+        SNAPSHOT_EMPTY_STATE_REGEX.test(params.boundSnapshotText) ||
+        params.boundControls.some((c) => !c.ariaHidden && c.role === 'alert');
+      for (const ctrl of matchedAnchorControls) {
+        const expectedPolarity = analyzeControlStatePolarity(
+          trimmed,
+          ctrl.name,
+          visibleControlNames,
+        );
+        if (
+          expectedPolarity.claimsDisabled &&
+          !expectedPolarity.claimsEnabled &&
+          !ctrl.disabled &&
+          verifiedSignals.includes(`enabled-control:"${ctrl.name}"`) &&
+          hasPrerequisiteOrErrorContext
+        ) {
+          return { corroborated: true };
+        }
+        if (
+          expectedPolarity.claimsEnabled &&
+          !expectedPolarity.claimsDisabled &&
+          ctrl.disabled &&
+          verifiedSignals.includes(`disabled-control:"${ctrl.name}"`)
+        ) {
+          return { corroborated: true };
+        }
+        if (
+          expectedPolarity.claimsNotSelected &&
+          !expectedPolarity.claimsSelected &&
+          ctrl.rawLine.includes('[selected]') &&
+          verifiedSignals.includes(`selected-control:"${ctrl.name}"`)
+        ) {
+          return { corroborated: true };
+        }
+        if (
+          expectedPolarity.claimsNotExpanded &&
+          !expectedPolarity.claimsExpanded &&
+          ctrl.rawLine.includes('[expanded]') &&
+          verifiedSignals.includes(`expanded-control:"${ctrl.name}"`)
+        ) {
+          return { corroborated: true };
+        }
+      }
+    }
+
+    // S2: Observed error / stale-state / status sync rule tied to verified status/error signal
+    if (
+      EXPECTED_STATE_SYNC_OR_ERROR_RULE_REGEX.test(trimmed) &&
+      verifiedSignals.some(
+        (sig) =>
+          sig.startsWith('observed-state:') ||
+          sig === 'contradictory-status' ||
+          sig === 'missing-status-indicator',
+      )
+    ) {
+      return { corroborated: true };
+    }
+
+    // S3: Anchored absence — missing risk warning / explanation / unit / secondary entry next to an anchored control
+    if (
+      EXPECTED_EXPLANATION_OR_ENTRY_RULE_REGEX.test(trimmed) &&
+      verifiedSignals.some((sig) => sig.startsWith('anchored-absence:'))
+    ) {
+      return { corroborated: true };
+    }
+  }
+
+  return {
+    corroborated: false,
+    reason:
+      'expectedBehavior criterion could not be independently grounded against a concrete subject, control, or verified defect condition in the bound capture (self-references to actualBehavior and bare route labels are insufficient).',
+  };
+}
+
+/**
+ * Independent per-finding evidence review gate (`F-006`, `F-007`):
+ * Evaluates every candidate finding individually so one malformed candidate NEVER aborts artifact
+ * emission for the run. Verifies:
+ * 1. Structural completeness of all 9 evidence fields + metadata (`rejectedFindings` on failure).
+ * 2. On-disk PNG existence, PNG magic header, and independent SHA-256 equality with BOTH
+ *    `finding.screenshotSha256` and `bound.sha256` (`rejectedFindings` on failure).
+ * 3. Capture binding integrity (`screenshotCallId`, `snapshotCallId`, `contentVerified`,
+ *    `bindingConfidence !== 'unbound'`, canonical `page`, `viewport`, and same-episode chronological
+ *    `evidenceCallIds`) (`rejectedFindings` on failure).
+ * 4. Action-to-outcome and static-property corroboration against recorded MCP actions and bound
+ *    main+dialog snapshot text, including explicit contradiction checks (`needsHumanReviewFindings`
+ *    when metadata is valid but action/outcome/expectation cannot be deterministically corroborated).
+ *
+ * ONLY findings passing ALL checks enter `verifiedFindings`.
+ */
+export async function reviewQaFindingsIndependently(
+  input: ReviewQaFindingsInput,
+): Promise<QaFindingReviewReport> {
+  const expectedSnapshotToolName = input.expectedSnapshotToolName ?? DEFAULT_SNAPSHOT_TOOL_NAME;
+  const expectedScreenshotToolName =
+    input.expectedScreenshotToolName ?? DEFAULT_SCREENSHOT_TOOL_NAME;
+
+  const correlation =
+    input.correlation ??
+    correlateLiveObservedPagesAndScreenshots({
+      recordedCalls: input.recordedCalls,
+      savedScreenshots: input.savedScreenshots,
+      ...(input.defaultViewport !== undefined ? { defaultViewport: input.defaultViewport } : {}),
+      expectedSnapshotToolName,
+      expectedScreenshotToolName,
+      ...(input.requireBracketedScreenshots !== undefined
+        ? { requireBracketedScreenshots: input.requireBracketedScreenshots }
+        : {}),
+    });
+
+  let candidates: readonly unknown[];
+  const verifiedFindings: ReviewedQaFinding[] = [];
+  const needsHumanReviewFindings: NeedsHumanReviewQaFinding[] = [];
+  const rejectedFindings: RejectedQaFinding[] = [];
+
+  if (input.rawCandidates !== undefined) {
+    candidates = input.rawCandidates;
+  } else if (input.verifiedArtifactText !== undefined) {
+    try {
+      const parsed = JSON.parse(input.verifiedArtifactText) as unknown;
+      if (!isPlainRecord(parsed) || !Array.isArray(parsed['findings'])) {
+        rejectedFindings.push({
+          index: -1,
+          findingId: null,
+          rawCandidate: input.verifiedArtifactText.slice(0, 200),
+          rejectionReasons: [
+            'Artifact payload is not a JSON object containing a "findings" array.',
+          ],
+        });
+        return {
+          reviewerType: 'deterministic-evidence-auditor',
+          totalCandidates: 0,
+          verifiedFindings,
+          needsHumanReviewFindings,
+          rejectedFindings,
+        };
+      }
+      candidates = parsed['findings'] as readonly unknown[];
+    } catch {
+      rejectedFindings.push({
+        index: -1,
+        findingId: null,
+        rawCandidate: input.verifiedArtifactText.slice(0, 200),
+        rejectionReasons: ['Artifact payload is not valid JSON.'],
+      });
+      return {
+        reviewerType: 'deterministic-evidence-auditor',
+        totalCandidates: 0,
+        verifiedFindings,
+        needsHumanReviewFindings,
+        rejectedFindings,
+      };
+    }
+  } else {
+    candidates = [];
+  }
+
+  const recordedCallById = new Map<string, RecordedMcpCallEntry>();
+  const recordedCallIndexById = new Map<string, number>();
+  const validEvidenceCallIds = new Set<string>();
+  const verifiedScreenshotCallIds = new Set<string>();
+  input.recordedCalls.forEach((call, idx) => {
+    recordedCallById.set(call.callId, call);
+    recordedCallIndexById.set(call.callId, idx);
+    if (!call.rejectedByPolicy && !call.outerIsError && !call.remoteIsError) {
+      validEvidenceCallIds.add(call.callId);
+      if (call.toolName === expectedScreenshotToolName) {
+        verifiedScreenshotCallIds.add(call.callId);
+      }
+    }
+  });
+
+  const verifiedPngsByCallId = new Map<string, SavedQaScreenshot[]>();
+  for (const shot of input.savedScreenshots) {
+    if (
+      verifiedScreenshotCallIds.has(shot.callId) &&
+      shot.mimeType === 'image/png' &&
+      shot.byteLength > 0 &&
+      isNonEmptyTrimmedString(shot.path) &&
+      shot.path.toLowerCase().endsWith('.png')
+    ) {
+      const existing = verifiedPngsByCallId.get(shot.callId) ?? [];
+      existing.push(shot);
+      verifiedPngsByCallId.set(shot.callId, existing);
+    }
+  }
+
+  const ambiguousSet = new Set(correlation.ambiguousScreenshotCallIds);
+  const diskDigestCache = new Map<
+    string,
+    { readonly ok: boolean; readonly sha256?: string; readonly error?: string }
+  >();
+
+  const verifyOnDiskPng = async (
+    filePath: string,
+  ): Promise<{ readonly ok: boolean; readonly sha256?: string; readonly error?: string }> => {
+    const resolvedPath = resolve(filePath);
+    const cached = diskDigestCache.get(resolvedPath);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (!existsSync(resolvedPath)) {
+      const res = { ok: false, error: `Cited screenshot PNG does not exist on disk: "${toPortablePath(filePath)}".` };
+      diskDigestCache.set(resolvedPath, res);
+      return res;
+    }
+    try {
+      const bytes = await readFile(resolvedPath);
+      if (bytes.byteLength < PNG_MAGIC.byteLength || !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
+        const res = {
+          ok: false,
+          error: `Cited screenshot file fails PNG magic-byte verification (expected 89 50 4E 47 0D 0A 1A 0A): "${toPortablePath(filePath)}".`,
+        };
+        diskDigestCache.set(resolvedPath, res);
+        return res;
+      }
+      const sha256 = computePngSha256Hex(bytes);
+      const res = { ok: true, sha256 };
+      diskDigestCache.set(resolvedPath, res);
+      return res;
+    } catch (err) {
+      const res = {
+        ok: false,
+        error: `Failed to read cited screenshot PNG "${toPortablePath(filePath)}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+      diskDigestCache.set(resolvedPath, res);
+      return res;
+    }
+  };
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const raw = candidates[idx];
+    if (!isPlainRecord(raw)) {
+      rejectedFindings.push({
+        index: idx,
+        findingId: null,
+        rawCandidate: raw,
+        rejectionReasons: [`Finding[${idx}] must be a JSON object.`],
+      });
+      continue;
+    }
+
+    const findingId = isNonEmptyTrimmedString(raw['id']) ? raw['id'].trim() : null;
+    const rejectionReasons: string[] = [];
+
+    // Stage 0: Per-finding structural parsing (all 9 required fields + metadata)
+    const id = raw['id'];
+    const page = raw['page'];
+    const viewport = raw['viewport'];
+    const criterion = raw['criterion'];
+    const severity = raw['severity'];
+    const summary = raw['summary'];
+    const userAction = raw['userAction'];
+    const expectedBehavior = raw['expectedBehavior'];
+    const actualBehavior = raw['actualBehavior'];
+    const evidenceCallIdsRaw = raw['evidenceCallIds'];
+    const snapshotCallIdRaw = raw['snapshotCallId'];
+    const screenshotCallIdRaw = raw['screenshotCallId'];
+    const screenshotSha256Raw = raw['screenshotSha256'];
+    const screenshotPathRaw = raw['screenshotPath'];
+
+    if (!isNonEmptyTrimmedString(id)) rejectionReasons.push('Missing required non-empty string "id".');
+    if (!isNonEmptyTrimmedString(page)) rejectionReasons.push('Missing required non-empty string "page".');
+    if (!isNonEmptyTrimmedString(viewport)) rejectionReasons.push('Missing required non-empty string "viewport".');
+    if (!isNonEmptyTrimmedString(criterion)) rejectionReasons.push('Missing required non-empty string "criterion".');
+    if (
+      typeof severity !== 'string' ||
+      !VALID_QA_SEVERITIES.has(severity as AiBrowserQaFinding['severity'])
+    ) {
+      rejectionReasons.push('Invalid "severity" (must be P0, P1, P2, or P3).');
+    }
+    if (!isNonEmptyTrimmedString(summary)) rejectionReasons.push('Missing required non-empty string "summary".');
+    if (!isNonEmptyTrimmedString(userAction)) rejectionReasons.push('Missing required non-empty string "userAction".');
+    if (!isNonEmptyTrimmedString(expectedBehavior)) {
+      rejectionReasons.push('Missing required non-empty string "expectedBehavior".');
+    }
+    if (!isNonEmptyTrimmedString(actualBehavior)) {
+      rejectionReasons.push('Missing required non-empty string "actualBehavior".');
+    }
+    if (!Array.isArray(evidenceCallIdsRaw) || evidenceCallIdsRaw.length === 0) {
+      rejectionReasons.push('Missing required non-empty "evidenceCallIds" array.');
+    } else if (evidenceCallIdsRaw.some((cid) => !isNonEmptyTrimmedString(cid))) {
+      rejectionReasons.push('"evidenceCallIds" contains an empty or non-string entry.');
+    }
+    if (!isNonEmptyTrimmedString(snapshotCallIdRaw)) {
+      rejectionReasons.push('Missing required non-empty string "snapshotCallId".');
+    }
+    if (!isNonEmptyTrimmedString(screenshotCallIdRaw)) {
+      rejectionReasons.push('Missing required non-empty string "screenshotCallId".');
+    }
+    if (
+      !isNonEmptyTrimmedString(screenshotSha256Raw) ||
+      !SHA256_HEX_REGEX.test(screenshotSha256Raw.trim())
+    ) {
+      rejectionReasons.push(
+        'Missing or invalid "screenshotSha256" (must be a 64-character lowercase/uppercase hex SHA-256 digest).',
+      );
+    }
+    if (
+      screenshotPathRaw !== undefined &&
+      screenshotPathRaw !== null &&
+      !isNonEmptyTrimmedString(screenshotPathRaw)
+    ) {
+      rejectionReasons.push('Invalid optional "screenshotPath" (must be a non-empty string when provided).');
+    }
+
+    if (rejectionReasons.length > 0) {
+      rejectedFindings.push({
+        index: idx,
+        findingId,
+        rawCandidate: raw,
+        rejectionReasons,
+      });
+      continue;
+    }
+
+    const trimmedId = (id as string).trim();
+    const trimmedPage = (page as string).trim();
+    const trimmedViewport = (viewport as string).trim();
+    const trimmedCriterion = (criterion as string).trim();
+    const trimmedSeverity = severity as AiBrowserQaFinding['severity'];
+    const trimmedSummary = (summary as string).trim();
+    const trimmedUserAction = (userAction as string).trim();
+    const trimmedExpected = (expectedBehavior as string).trim();
+    const trimmedActual = (actualBehavior as string).trim();
+    const evidenceCallIds = (evidenceCallIdsRaw as string[]).map((c) => c.trim());
+    const trimmedSnapshotCallId = (snapshotCallIdRaw as string).trim();
+    const trimmedScreenshotCallId = (screenshotCallIdRaw as string).trim();
+    const trimmedSha256 = (screenshotSha256Raw as string).trim().toLowerCase();
+
+    // Stage 1 & 2: Artifact, Crypto, Capture Binding & Navigation Episode Integrity
+    const callShots = verifiedPngsByCallId.get(trimmedScreenshotCallId);
+    if (callShots === undefined || callShots.length === 0) {
+      rejectionReasons.push(
+        `References unverified or non-screenshot screenshotCallId "${trimmedScreenshotCallId}" (must be a successful ${expectedScreenshotToolName} call with a saved PNG).`,
+      );
+    }
+
+    const boundShot = correlation.boundScreenshotsByCallId.get(trimmedScreenshotCallId);
+    if (boundShot === undefined) {
+      const reason = ambiguousSet.has(trimmedScreenshotCallId)
+        ? 'was marked ambiguous/drifted during capture (pre/post pageKey or content hash changed)'
+        : 'is unbound to any verified snapshot in the same state epoch';
+      rejectionReasons.push(`screenshotCallId "${trimmedScreenshotCallId}" ${reason}.`);
+    } else {
+      if (!boundShot.contentVerified) {
+        rejectionReasons.push(
+          `Bound screenshot "${trimmedScreenshotCallId}" failed main-view content verification (contentVerified=false).`,
+        );
+      }
+      if (
+        boundShot.bindingConfidence !== 'bracketed' &&
+        boundShot.bindingConfidence !== 'single_sided'
+      ) {
+        rejectionReasons.push(
+          `Bound screenshot "${trimmedScreenshotCallId}" has invalid bindingConfidence="${String(boundShot.bindingConfidence)}".`,
+        );
+      }
+      if (boundShot.callId !== trimmedScreenshotCallId) {
+        rejectionReasons.push(
+          `screenshotCallId "${trimmedScreenshotCallId}" does not match bound callId "${boundShot.callId}".`,
+        );
+      }
+      if (trimmedSnapshotCallId !== boundShot.snapshotCallId) {
+        rejectionReasons.push(
+          `snapshotCallId "${trimmedSnapshotCallId}" does not match bound screenshot "${trimmedScreenshotCallId}" snapshotCallId "${boundShot.snapshotCallId}".`,
+        );
+      }
+      if (!doesFindingPageMatchBoundScreenshot(trimmedPage, boundShot, { requireExactPageKey: true })) {
+        rejectionReasons.push(
+          `Claimed page "${trimmedPage}" does not match bound screenshot "${trimmedScreenshotCallId}" captured on "${boundShot.pageKey}" (cross-page/cross-task screenshot borrowing is rejected).`,
+        );
+      }
+      if (normalizeViewportLabel(trimmedViewport) !== normalizeViewportLabel(boundShot.viewport)) {
+        rejectionReasons.push(
+          `Claimed viewport "${trimmedViewport}" does not match bound screenshot "${trimmedScreenshotCallId}" viewport "${boundShot.viewport}".`,
+        );
+      }
+    }
+
+    let matchedSavedShot: SavedQaScreenshot | undefined;
+    if (callShots !== undefined && callShots.length > 0) {
+      if (screenshotPathRaw !== undefined && screenshotPathRaw !== null) {
+        const normalizedProvidedPath = resolve(screenshotPathRaw as string);
+        matchedSavedShot = callShots.find((shot) => resolve(shot.path) === normalizedProvidedPath);
+        if (matchedSavedShot === undefined) {
+          rejectionReasons.push(
+            `Cited screenshotPath "${screenshotPathRaw as string}" does not match any verified PNG for screenshotCallId "${trimmedScreenshotCallId}".`,
+          );
+        }
+      } else {
+        matchedSavedShot = callShots[0];
+      }
+    }
+
+    if (matchedSavedShot !== undefined) {
+      const diskCheck = await verifyOnDiskPng(matchedSavedShot.path);
+      if (!diskCheck.ok || diskCheck.sha256 === undefined) {
+        rejectionReasons.push(diskCheck.error ?? 'On-disk PNG verification failed.');
+      } else {
+        if (diskCheck.sha256 !== trimmedSha256) {
+          rejectionReasons.push(
+            `On-disk PNG SHA-256 "${diskCheck.sha256}" does not match finding screenshotSha256 "${trimmedSha256}".`,
+          );
+        }
+        if (boundShot !== undefined) {
+          if (!isNonEmptyTrimmedString(boundShot.sha256)) {
+            rejectionReasons.push(
+              `Bound screenshot "${trimmedScreenshotCallId}" is missing capture-time sha256 digest.`,
+            );
+          } else if (diskCheck.sha256 !== boundShot.sha256.trim().toLowerCase()) {
+            rejectionReasons.push(
+              `On-disk PNG SHA-256 "${diskCheck.sha256}" does not match bound capture sha256 "${boundShot.sha256}".`,
+            );
+          } else if (trimmedSha256 !== boundShot.sha256.trim().toLowerCase()) {
+            rejectionReasons.push(
+              `Finding screenshotSha256 "${trimmedSha256}" does not match bound capture sha256 "${boundShot.sha256}".`,
+            );
+          }
+        }
+        if (
+          isNonEmptyTrimmedString(matchedSavedShot.sha256) &&
+          diskCheck.sha256 !== matchedSavedShot.sha256.trim().toLowerCase()
+        ) {
+          rejectionReasons.push(
+            `On-disk PNG SHA-256 "${diskCheck.sha256}" does not match saved screenshot record sha256 "${matchedSavedShot.sha256}".`,
+          );
+        }
+      }
+    }
+
+    // Navigation episode boundary for evidenceCallIds & interactive action matching (F-003)
+    const captureCallIndex = recordedCallIndexById.get(trimmedScreenshotCallId) ?? -1;
+    const snapshotCallIndex =
+      boundShot !== undefined ? (recordedCallIndexById.get(boundShot.snapshotCallId) ?? -1) : -1;
+    let episodeStartExclusive = -1;
+    let episodeFirstObservedIndex = -1;
+    if (boundShot !== undefined && captureCallIndex >= 0) {
+      if (snapshotCallIndex < 0 || snapshotCallIndex > captureCallIndex) {
+        rejectionReasons.push(
+          `Bound snapshotCallId "${boundShot.snapshotCallId}" occurred chronologically AFTER cited capture "${trimmedScreenshotCallId}" or is missing from recordedCalls.`,
+        );
+      }
+      for (let i = captureCallIndex - 1; i >= 0; i -= 1) {
+        const prev = input.recordedCalls[i]!;
+        if (prev.rejectedByPolicy || prev.outerIsError || prev.remoteIsError) {
+          continue;
+        }
+        const prevSuffix = extractRemoteToolSuffix(prev.toolName);
+        const prevIdentity = resolveCallPageIdentity(prev, correlation.boundScreenshotsByCallId);
+
+        // Any call observing a different canonical pageKey immediately closes the prior episode.
+        if (prevIdentity !== null && !isSameNavigationEpisodeIdentity(prevIdentity, boundShot)) {
+          episodeStartExclusive = i;
+          break;
+        }
+
+        if (prevSuffix === 'browser_navigate') {
+          episodeStartExclusive = prevIdentity === null ? i : i - 1;
+          break;
+        }
+
+        if (prevSuffix === 'browser_navigate_back') {
+          // Back navigation starts a new episode; if URL is unobservable, fail closed after `i`.
+          episodeStartExclusive = prevIdentity === null ? i : i - 1;
+          break;
+        }
+
+        if (prevSuffix === 'browser_click') {
+          if (
+            prevIdentity === null &&
+            isLikelyNavigationClickWithoutUrl(
+              prev,
+              i,
+              input.recordedCalls,
+              boundShot,
+              correlation.boundScreenshotsByCallId,
+            )
+          ) {
+            // Navigation/tab click or unanchored click with no observable URL -> fail-closed boundary after `i`.
+            episodeStartExclusive = i;
+            break;
+          }
+          continue;
+        }
+
+        if (
+          (prevSuffix === 'browser_snapshot' || prevSuffix === 'browser_take_screenshot') &&
+          prevIdentity === null
+        ) {
+          episodeStartExclusive = i;
+          break;
+        }
+      }
+
+      for (let i = episodeStartExclusive + 1; i <= captureCallIndex; i += 1) {
+        const c = input.recordedCalls[i];
+        if (c === undefined || c.rejectedByPolicy || c.outerIsError || c.remoteIsError) {
+          continue;
+        }
+        const cIdentity = resolveCallPageIdentity(c, correlation.boundScreenshotsByCallId);
+        if (cIdentity !== null && isSameNavigationEpisodeIdentity(cIdentity, boundShot)) {
+          episodeFirstObservedIndex = i;
+          break;
+        }
+      }
+    }
+
+    for (const cid of evidenceCallIds) {
+      if (!validEvidenceCallIds.has(cid)) {
+        const recorded = recordedCallById.get(cid);
+        const detail =
+          recorded !== undefined &&
+          !recorded.rejectedByPolicy &&
+          (recorded.outerIsError || recorded.remoteIsError)
+            ? `references failed/errored evidenceCallId "${cid}"`
+            : `references unrecorded or policy-rejected evidenceCallId "${cid}"`;
+        rejectionReasons.push(detail);
+        continue;
+      }
+      if (boundShot !== undefined && captureCallIndex >= 0) {
+        const cidIdx = recordedCallIndexById.get(cid) ?? -1;
+        if (cidIdx < 0 || cidIdx > captureCallIndex) {
+          rejectionReasons.push(
+            `evidenceCallId "${cid}" occurred chronologically AFTER cited capture "${trimmedScreenshotCallId}".`,
+          );
+        } else if (cidIdx <= episodeStartExclusive) {
+          rejectionReasons.push(
+            `evidenceCallId "${cid}" belongs to a prior navigation episode before reaching "${boundShot.pageKey}".`,
+          );
+        } else if (episodeFirstObservedIndex < 0 || cidIdx < episodeFirstObservedIndex) {
+          rejectionReasons.push(
+            `evidenceCallId "${cid}" occurred before navigation episode page "${boundShot.pageKey}" could be established.`,
+          );
+        } else {
+          const cidCall = recordedCallById.get(cid)!;
+          const cidSuffix = extractRemoteToolSuffix(cidCall.toolName);
+          const cidIdentity = resolveCallPageIdentity(
+            cidCall,
+            correlation.boundScreenshotsByCallId,
+          );
+          if (
+            cidIdentity !== null &&
+            !isSameNavigationEpisodeIdentity(cidIdentity, boundShot)
+          ) {
+            rejectionReasons.push(
+              `evidenceCallId "${cid}" belongs to different page "${cidIdentity.pageKey}" instead of bound page "${boundShot.pageKey}".`,
+            );
+          } else if (
+            cidIdentity === null &&
+            (cidSuffix === 'browser_snapshot' ||
+              cidSuffix === 'browser_take_screenshot' ||
+              cidSuffix === 'browser_navigate' ||
+              cidSuffix === 'browser_navigate_back')
+          ) {
+            rejectionReasons.push(
+              `evidenceCallId "${cid}" (${cidSuffix}) has no observable page identity and cannot be established as belonging to "${boundShot.pageKey}".`,
+            );
+          }
+        }
+      }
+    }
+
+    if (rejectionReasons.length > 0 || boundShot === undefined || matchedSavedShot === undefined) {
+      rejectedFindings.push({
+        index: idx,
+        findingId: trimmedId,
+        rawCandidate: raw,
+        rejectionReasons,
+      });
+      continue;
+    }
+
+    // Stage 3: Action-to-Outcome & Static-Property Corroboration (F-001, F-002, F-007)
+    const findingKind = classifyQaFindingKind(trimmedUserAction);
+    const humanReviewReasons: string[] = [];
+
+    const boundMainLines = extractMainViewSnapshotLines(boundShot.snapshotText);
+    const boundDialogLines = extractDialogSnapshotLines(boundShot.snapshotText);
+    const boundMainAndDialogText =
+      boundMainLines.length > 0 || boundDialogLines.length > 0
+        ? [...boundMainLines, ...boundDialogLines].join('\n')
+        : boundShot.snapshotText;
+    const boundControls = parseSnapshotControlsFlexible(boundMainAndDialogText);
+    const allSnapshotControls = parseSnapshotControlsFlexible(boundShot.snapshotText);
+
+    // 3A. Interactive action verification (F-002: structured descriptors & ALL material interactions)
+    if (findingKind === 'interactive') {
+      const episodeActionStart = Math.max(episodeStartExclusive + 1, episodeFirstObservedIndex);
+      const episodeActionCalls: Array<{
+        readonly call: RecordedMcpCallEntry;
+        readonly callIndex: number;
+        readonly suffix: string;
+      }> = [];
+      if (episodeFirstObservedIndex >= 0) {
+        for (let i = episodeActionStart; i <= captureCallIndex; i += 1) {
+          const call = input.recordedCalls[i];
+          if (
+            call === undefined ||
+            call.rejectedByPolicy ||
+            call.outerIsError ||
+            call.remoteIsError
+          ) {
+            continue;
+          }
+          const suffix = extractRemoteToolSuffix(call.toolName);
+          if (INTERACTIVE_MCP_ACTION_SUFFIXES.has(suffix)) {
+            episodeActionCalls.push({ call, callIndex: i, suffix });
+          }
+        }
+      }
+
+      const kindCompatibleActions = episodeActionCalls.filter((entry) =>
+        isActionCallKindCompatible(trimmedUserAction, entry.suffix, entry.call.arguments),
+      );
+      if (kindCompatibleActions.length === 0) {
+        humanReviewReasons.push(
+          `Interactive finding claims userAction "${trimmedUserAction}", but no matching successful MCP interaction call was recorded on this navigation episode at or before screenshot "${trimmedScreenshotCallId}".`,
+        );
+      } else {
+        const structuredDescriptors = episodeActionCalls.map((entry) =>
+          buildStructuredActionDescriptor(entry.call, entry.callIndex, input.recordedCalls),
+        );
+
+        // Collect known control names from bound snapshot and snapshots immediately preceding episode actions
+        const knownControlNames: string[] = allSnapshotControls
+          .filter((ctrl) => !ctrl.ariaHidden && ctrl.name.trim().length > 0)
+          .map((ctrl) => ctrl.name.trim());
+        for (const desc of structuredDescriptors) {
+          for (const resolved of desc.resolvedTargets) {
+            if (resolved.name.trim().length > 0) {
+              knownControlNames.push(resolved.name.trim());
+            }
+          }
+        }
+
+        const extractedInteractions = extractClaimedInteractionsFromUserAction({
+          userAction: trimmedUserAction,
+          boundPageKey: boundShot.pageKey,
+          knownControlNames,
+        });
+
+        if (
+          extractedInteractions.claimedInteractions.length === 0 ||
+          extractedInteractions.unresolvedActionClauses.length > 0
+        ) {
+          const detail =
+            extractedInteractions.unresolvedActionClauses.length > 0
+              ? ` (unresolved action clause: "${extractedInteractions.unresolvedActionClauses.join('; ')}")`
+              : '';
+          humanReviewReasons.push(
+            `Interactive finding target could not be resolved against recorded episode MCP actions${detail}.`,
+          );
+        } else {
+          const unmatched: ClaimedInteraction[] = [];
+          for (const claimed of extractedInteractions.claimedInteractions) {
+            const matched = structuredDescriptors.some((desc) =>
+              doesActionDescriptorMatchClaimedInteraction(claimed, desc),
+            );
+            if (!matched) {
+              unmatched.push(claimed);
+            }
+          }
+
+          // For any `type` clause specifying BOTH a control target and an input value, require a
+          // single `browser_type` or `browser_fill_form` field entry matching BOTH together.
+          const typeClausesByIndex = new Map<number, ClaimedInteraction[]>();
+          for (const claimed of extractedInteractions.claimedInteractions) {
+            if (claimed.kind === 'type') {
+              const list = typeClausesByIndex.get(claimed.clauseIndex) ?? [];
+              list.push(claimed);
+              typeClausesByIndex.set(claimed.clauseIndex, list);
+            }
+          }
+          const unmatchedPairs: string[] = [];
+          for (const clauseItems of typeClausesByIndex.values()) {
+            const controls = clauseItems.filter((item) => item.targetRole === 'control');
+            const values = clauseItems.filter((item) => item.targetRole === 'value');
+            for (const ctrl of controls) {
+              for (const val of values) {
+                const pairMatched = structuredDescriptors.some((desc) =>
+                  doesActionDescriptorMatchTypeControlAndValuePair(ctrl.target, val.target, desc),
+                );
+                if (!pairMatched) {
+                  unmatchedPairs.push(`type("${ctrl.target}"="${val.target}")`);
+                }
+              }
+            }
+          }
+
+          if (unmatched.length > 0 || unmatchedPairs.length > 0) {
+            const details = [
+              ...unmatched.map((u) => `${u.kind}:"${u.target}"`),
+              ...unmatchedPairs,
+            ];
+            humanReviewReasons.push(
+              `Recorded episode interaction calls do not match all material interactions claimed in userAction (${details.join(', ')}) for "${trimmedUserAction}".`,
+            );
+          } else {
+            const orderCheck = matchClaimedInteractionClausesInOrder(
+              extractedInteractions.claimedInteractions,
+              structuredDescriptors,
+            );
+            if (!orderCheck.matched) {
+              const stepDesc =
+                orderCheck.failedClauseIndex !== undefined
+                  ? `clause #${orderCheck.failedClauseIndex + 1} (${orderCheck.failedLabel ?? 'interaction'})`
+                  : (orderCheck.failedLabel ?? 'interaction');
+              humanReviewReasons.push(
+                `Recorded episode interaction calls do not match the chronological order of interactions claimed in userAction (${stepDesc} did not occur after preceding claimed interaction) for "${trimmedUserAction}".`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 3B. Explicit contradiction detection against bound main+dialog snapshot
+    const contradictions = detectBoundSnapshotContradictions({
+      userAction: trimmedUserAction,
+      actualBehavior: trimmedActual,
+      summary: trimmedSummary,
+      boundMainAndDialogText,
+      boundControls,
+      allControls: allSnapshotControls,
+    });
+    for (const c of contradictions) {
+      humanReviewReasons.push(c);
+    }
+
+    // 3C. Unmeasured visual/pixel/geometry guard & grounded corroboration of actualBehavior (F-001)
+    const visualGeometryCheck = detectUnmeasuredVisualGeometryClaim({
+      summary: trimmedSummary,
+      actualBehavior: trimmedActual,
+      boundSnapshotText: boundShot.snapshotText,
+      boundViewport: boundShot.viewport,
+    });
+    let actualGrounding: {
+      readonly corroborated: boolean;
+      readonly matchedSignals: readonly string[];
+    };
+    if (visualGeometryCheck.isVisualGeometryClaim && !visualGeometryCheck.hasDeterministicMeasurement) {
+      humanReviewReasons.push(
+        visualGeometryCheck.reason ??
+          'Visual/geometry claim requires pixel or bounding-box measurement unavailable in ARIA snapshot text.',
+      );
+      actualGrounding = { corroborated: false, matchedSignals: [] };
+    } else {
+      actualGrounding = evaluateDeterministicFactGrounding({
+        summary: trimmedSummary,
+        actualBehavior: trimmedActual,
+        boundSnapshotText: boundShot.snapshotText,
+        boundMainAndDialogText,
+        boundControls: allSnapshotControls,
+        boundViewport: boundShot.viewport,
+      });
+      if (!actualGrounding.corroborated) {
+        humanReviewReasons.push(
+          `actualBehavior could not be deterministically corroborated against bound capture "${trimmedScreenshotCallId}" snapshot text or DOM/a11y facts (incidental text overlap or echoing control/input text is insufficient).`,
+        );
+      }
+    }
+
+    // 3D. Independent grounded corroboration of expectedBehavior criterion (F-001)
+    const expectedGrounding = corroborateExpectedBehaviorCriterion({
+      expectedBehavior: trimmedExpected,
+      boundMainAndDialogText,
+      boundSnapshotText: boundShot.snapshotText,
+      boundControls: allSnapshotControls,
+      boundViewport: boundShot.viewport,
+      boundPageKey: boundShot.pageKey,
+      boundRouteId: boundShot.routeId,
+      verifiedActualSignals: actualGrounding.matchedSignals,
+    });
+    if (!expectedGrounding.corroborated) {
+      humanReviewReasons.push(
+        expectedGrounding.reason ??
+          'expectedBehavior criterion could not be independently corroborated against bound capture context.',
+      );
+    }
+
+    const baseFinding = {
+      id: trimmedId,
+      page: trimmedPage,
+      viewport: trimmedViewport,
+      criterion: trimmedCriterion,
+      severity: trimmedSeverity,
+      summary: trimmedSummary,
+      userAction: trimmedUserAction,
+      expectedBehavior: trimmedExpected,
+      actualBehavior: trimmedActual,
+      evidenceCallIds,
+      snapshotCallId: boundShot.snapshotCallId,
+      screenshotCallId: trimmedScreenshotCallId,
+      screenshotSha256: trimmedSha256,
+      screenshotPath: toPortablePath(matchedSavedShot.path),
+    };
+
+    if (humanReviewReasons.length > 0) {
+      needsHumanReviewFindings.push({
+        index: idx,
+        finding: baseFinding,
+        findingKind,
+        humanReviewReasons,
+      });
+      continue;
+    }
+
+    verifiedFindings.push({
+      ...baseFinding,
+      findingKind,
+      verificationSummary: `Verified (${findingKind}): on-disk PNG SHA-256 + ${boundShot.bindingConfidence} capture binding (${boundShot.pageKey}, ${boundShot.viewport}) + snapshot signals [${actualGrounding.matchedSignals.slice(0, 4).join(', ')}]`,
+    });
+  }
+
+  return {
+    reviewerType: 'deterministic-evidence-auditor',
+    totalCandidates: candidates.length,
+    verifiedFindings,
+    needsHumanReviewFindings,
+    rejectedFindings,
+  };
+}
+
+function escapeMdInline(value: string): string {
+  return value.replace(/\r?\n/g, ' ').trim();
+}
+
+export async function writeReviewedFindingsArtifacts(params: {
+  readonly outputDir: string;
+  readonly scopeLabel: string;
+  readonly verifiedFindings: readonly (ReviewedQaFinding & { readonly goalId?: AiQaGoalId })[];
+  readonly needsHumanReviewFindings: readonly (NeedsHumanReviewQaFinding & {
+    readonly goalId?: AiQaGoalId;
+  })[];
+  readonly rejectedFindings: readonly (RejectedQaFinding & { readonly goalId?: AiQaGoalId })[];
+  readonly totalCandidates?: number;
+}): Promise<{ readonly jsonPath: string; readonly mdPath: string }> {
+  await mkdir(params.outputDir, { recursive: true });
+  const totalCandidates =
+    params.totalCandidates ??
+    params.verifiedFindings.length +
+      params.needsHumanReviewFindings.length +
+      params.rejectedFindings.length;
+
+  const portableVerified = params.verifiedFindings.map((f) => ({
+    ...f,
+    screenshotPath: toPortableReportPath(params.outputDir, f.screenshotPath),
+  }));
+  const portableNeedsReview = params.needsHumanReviewFindings.map((item) => ({
+    ...item,
+    finding: {
+      ...item.finding,
+      screenshotPath: toPortableReportPath(params.outputDir, item.finding.screenshotPath),
+    },
+  }));
+
+  const payload = {
+    reviewerType: 'deterministic-evidence-auditor' as const,
+    scope: params.scopeLabel,
+    totalCandidates,
+    verifiedCount: portableVerified.length,
+    needsHumanReviewCount: portableNeedsReview.length,
+    rejectedCount: params.rejectedFindings.length,
+    verifiedFindings: portableVerified,
+    needsHumanReviewFindings: portableNeedsReview,
+    rejectedFindings: params.rejectedFindings,
+  };
+
+  const jsonPath = join(params.outputDir, 'ai-ux-reviewed-findings.json');
+  const mdPath = join(params.outputDir, 'ai-ux-reviewed-findings.md');
+
+  await writeFile(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
+
+  const mdLines: string[] = [
+    `# AI Browser UX Reviewed Findings Ledger (${params.scopeLabel})`,
+    '',
+    '- **Reviewer**: `deterministic-evidence-auditor`',
+    `- **Total Candidate Findings**: \`${totalCandidates}\``,
+    `- **Verified Findings (Authoritative)**: \`${portableVerified.length}\``,
+    `- **Needs Human Review**: \`${portableNeedsReview.length}\``,
+    `- **Rejected Findings**: \`${params.rejectedFindings.length}\``,
+    '',
+    '## Verified Findings',
+    '',
+  ];
+
+  if (portableVerified.length === 0) {
+    mdLines.push('- No independently verified UX findings in this scope.');
+  } else {
+    for (const f of portableVerified) {
+      const goalPrefix = f.goalId !== undefined ? `[Goal ${f.goalId}] ` : '';
+      mdLines.push(`### ${goalPrefix}[${f.id}] [${f.severity}] ${escapeMdInline(f.summary)}`);
+      mdLines.push(`- **criterion**: ${escapeMdInline(f.criterion)}`);
+      mdLines.push(`- **page**: \`${f.page}\``);
+      mdLines.push(`- **viewport**: \`${f.viewport}\``);
+      mdLines.push(`- **userAction**: ${escapeMdInline(f.userAction)}`);
+      mdLines.push(`- **evidenceCallIds**: ${f.evidenceCallIds.map((c) => `\`${c}\``).join(', ')}`);
+      mdLines.push(`- **snapshotCallId**: \`${f.snapshotCallId}\``);
+      mdLines.push(`- **screenshotCallId**: \`${f.screenshotCallId}\``);
+      mdLines.push(`- **screenshotSha256**: \`${f.screenshotSha256}\``);
+      mdLines.push(`- **screenshotPath**: \`${f.screenshotPath}\``);
+      mdLines.push(`- **expectedBehavior**: ${escapeMdInline(f.expectedBehavior)}`);
+      mdLines.push(`- **actualBehavior**: ${escapeMdInline(f.actualBehavior)}`);
+      mdLines.push(`- **verification**: ${escapeMdInline(f.verificationSummary)}`);
+      mdLines.push('');
+    }
+  }
+
+  mdLines.push('', '## Needs Human Review', '');
+  if (portableNeedsReview.length === 0) {
+    mdLines.push('- None.');
+  } else {
+    for (const item of portableNeedsReview) {
+      const f = item.finding;
+      const goalPrefix = item.goalId !== undefined ? `[Goal ${item.goalId}] ` : '';
+      mdLines.push(`### ${goalPrefix}[${f.id}] [${f.severity}] ${escapeMdInline(f.summary)}`);
+      mdLines.push(`- **findingKind**: \`${item.findingKind}\``);
+      mdLines.push(`- **page**: \`${f.page}\``);
+      mdLines.push(`- **viewport**: \`${f.viewport}\``);
+      mdLines.push(`- **userAction**: ${escapeMdInline(f.userAction)}`);
+      mdLines.push(`- **evidenceCallIds**: ${f.evidenceCallIds.map((c) => `\`${c}\``).join(', ')}`);
+      mdLines.push(`- **snapshotCallId**: \`${f.snapshotCallId}\``);
+      mdLines.push(`- **screenshotCallId**: \`${f.screenshotCallId}\``);
+      mdLines.push(`- **screenshotSha256**: \`${f.screenshotSha256}\``);
+      mdLines.push(`- **expectedBehavior**: ${escapeMdInline(f.expectedBehavior)}`);
+      mdLines.push(`- **actualBehavior**: ${escapeMdInline(f.actualBehavior)}`);
+      mdLines.push(`- **humanReviewReasons**: ${item.humanReviewReasons.map((r) => escapeMdInline(r)).join(' | ')}`);
+      mdLines.push('');
+    }
+  }
+
+  mdLines.push('', '## Rejected Findings', '');
+  if (params.rejectedFindings.length === 0) {
+    mdLines.push('- None.');
+  } else {
+    for (const rej of params.rejectedFindings) {
+      const goalPrefix = rej.goalId !== undefined ? `[Goal ${rej.goalId}] ` : '';
+      mdLines.push(
+        `- ${goalPrefix}**Candidate #${rej.index}** (\`${rej.findingId ?? 'unknown-id'}\`): ${rej.rejectionReasons.map((r) => escapeMdInline(r)).join(' | ')}`,
+      );
+    }
+  }
+  mdLines.push('');
+
+  await writeFile(mdPath, mdLines.join('\n'), 'utf8');
+  return { jsonPath, mdPath };
 }
 
 export interface ParsedSnapshotPageInfo {
@@ -1987,6 +5638,7 @@ export interface DeterministicUxSnapshotInput {
   readonly snapshotText: string;
   readonly snapshotCallId: string;
   readonly screenshotCallId: string;
+  readonly screenshotSha256?: string | null;
   readonly screenshotPath: string;
   readonly overflowEvidence?: DeterministicUxOverflowEvidence;
 }
@@ -2085,6 +5737,9 @@ export function evaluateDeterministicSnapshotUxRules(
     readonly criterion: string;
     readonly severity: AiBrowserQaFinding['severity'];
     readonly summary: string;
+    readonly userAction: string;
+    readonly expectedBehavior: string;
+    readonly actualBehavior: string;
   }): void => {
     findings.push({
       id: f.id,
@@ -2093,8 +5748,15 @@ export function evaluateDeterministicSnapshotUxRules(
       criterion: f.criterion,
       severity: f.severity,
       summary: f.summary,
+      userAction: f.userAction,
+      expectedBehavior: f.expectedBehavior,
+      actualBehavior: f.actualBehavior,
       evidenceCallIds: [input.snapshotCallId],
+      snapshotCallId: input.snapshotCallId,
       screenshotCallId: input.screenshotCallId,
+      ...(isNonEmptyTrimmedString(input.screenshotSha256)
+        ? { screenshotSha256: input.screenshotSha256.trim().toLowerCase() }
+        : {}),
       screenshotPath: portableScreenshotPath,
     });
   };
@@ -2120,11 +5782,16 @@ export function evaluateDeterministicSnapshotUxRules(
       .filter((req) => !navElements.some((el) => req.match(el.name)))
       .map((req) => req.label);
     if (missingNavs.length > 0) {
+      const quotedMissing = missingNavs.map((label) => `「${label}」`).join('、');
       pushFinding({
         id: 'UX-QA-NAV-01',
         criterion: '导航清晰度：工作台核心一级导航入口可发现性',
         severity: 'P2',
         summary: `工作台首页主导航缺少核心一级入口（缺失：${missingNavs.join('、')}），新用户难以快速定位核心工作流。`,
+        userAction: `静态巡检 ${input.pageLabel} 主导航一级入口完整性`,
+        expectedBehavior:
+          '工作台首页主导航应完整展示「AI 总台」「我的任务」「待我审批」「系统设置」四个核心一级入口。',
+        actualBehavior: `工作台首页主导航未显示核心一级入口：${quotedMissing}。`,
       });
     }
   }
@@ -2132,25 +5799,38 @@ export function evaluateDeterministicSnapshotUxRules(
   // Rule 1 — Jargon & raw technical identifiers in Workspace views
   if (input.area !== 'ops') {
     const jargonMatches: string[] = [];
+    const rawTokensForEvidence: string[] = [];
     const uuidMatches = visibleText.match(WORKSPACE_RAW_UUID_REGEX) ?? [];
     for (const u of uuidMatches) {
       jargonMatches.push(`UUID(${u})`);
+      rawTokensForEvidence.push(u);
     }
     const stackMatches = visibleText.match(WORKSPACE_STACK_TRACE_REGEX) ?? [];
     for (const s of stackMatches) {
       jargonMatches.push(`StackTrace(${truncateSingleLine(s, 60)})`);
+      rawTokensForEvidence.push(truncateSingleLine(s, 48));
     }
     const tokenMatches = visibleText.match(WORKSPACE_INTERNAL_TOKEN_REGEX) ?? [];
     for (const t of tokenMatches) {
       jargonMatches.push(`InternalToken(${t})`);
+      rawTokensForEvidence.push(t);
     }
     const uniqueJargon = [...new Set(jargonMatches)];
+    const uniqueRawTokens = [...new Set(rawTokensForEvidence)];
     if (uniqueJargon.length > 0) {
+      const quotedTokens = uniqueRawTokens
+        .slice(0, 5)
+        .map((tok) => `「${tok}」`)
+        .join('、');
       pushFinding({
         id: 'UX-QA-JARGON-01',
         criterion: '专业术语与原始技术标识符隔离（工作台禁止裸露 UUID / 堆栈 / 内部状态枚举）',
         severity: 'P1',
         summary: `用户工作台可见界面直接暴露了原始技术标识符或内部状态词（检出：${uniqueJargon.slice(0, 5).join(', ')}），应转换为面向业务用户的自然语言表达。`,
+        userAction: `静态巡检 ${input.pageLabel} 可见业务文案与技术标识符隔离情况`,
+        expectedBehavior:
+          '用户工作台可见界面应使用面向业务用户的自然语言表达，不应直接裸露原始 UUID、异常堆栈或内部状态枚举。',
+        actualBehavior: `用户工作台可见界面直接暴露了原始技术标识符或内部状态词：${quotedTokens}（${uniqueJargon.slice(0, 5).join(', ')}）。`,
       });
     }
   }
@@ -2182,11 +5862,16 @@ export function evaluateDeterministicSnapshotUxRules(
       }
     }
     if (untranslatedTerms.size > 0) {
+      const termList = [...untranslatedTerms];
+      const quotedTerms = termList.map((term) => `"${term}"`).join(', ');
       pushFinding({
         id: 'UX-QA-LANG-01',
         criterion: '中英文混用与 Workspace/Operations 信息架构语言一致性',
         severity: 'P1',
-        summary: `AI 运维空间存在未中文化的一级导航、标题或关键控制项（检出：${[...untranslatedTerms].join(', ')}），与中文工作台造成明显的认知割裂。`,
+        summary: `AI 运维空间存在未中文化的一级导航、标题或关键控制项（检出：${termList.join(', ')}），与中文工作台造成明显的认知割裂。`,
+        userAction: `静态巡检 ${input.pageLabel} 中英文信息架构与导航标题一致性`,
+        expectedBehavior: `AI 运维空间（${input.pageLabel}）的一级导航、标题与关键控制项应保持中文一致性，避免直接裸露未中文化英文标签。`,
+        actualBehavior: `AI 运维空间可见导航/标题/控制项中检出未中文化英文项：${quotedTerms}。`,
       });
     }
   }
@@ -2212,7 +5897,7 @@ export function evaluateDeterministicSnapshotUxRules(
     for (let i = 0; i < contentLines.length; i += 1) {
       const current = contentLines[i]!;
       if (failureMarkerRe.test(current) && conflictingPositiveRe.test(current)) {
-        statusIssues.push(`同一状态上下文同时出现失败与冲突状态词（${truncateSingleLine(current, 70)}）`);
+        statusIssues.push(`同一状态上下文同时出现失败与冲突状态词（"${truncateSingleLine(current, 70)}"）`);
         foundContradiction = true;
         break;
       }
@@ -2224,7 +5909,7 @@ export function evaluateDeterministicSnapshotUxRules(
           (conflictingPositiveRe.test(current) && failureMarkerRe.test(next)))
       ) {
         statusIssues.push(
-          `相邻任务状态行存在语义冲突（${truncateSingleLine(`${current} | ${next}`, 80)}）`,
+          `相邻任务状态行存在语义冲突（"${truncateSingleLine(current, 36)}" | "${truncateSingleLine(next, 36)}"）`,
         );
         foundContradiction = true;
         break;
@@ -2235,9 +5920,9 @@ export function evaluateDeterministicSnapshotUxRules(
     if (input.area !== 'ops') {
       const rawStatusEnums = [...new Set(visibleText.match(WORKSPACE_RAW_STATUS_ENUM_REGEX) ?? [])];
       if (rawStatusEnums.length > 0 && !foundContradiction) {
-        statusIssues.push(`工作台直接暴露未翻译的状态枚举（${rawStatusEnums.slice(0, 5).join(', ')}）`);
+        statusIssues.push(`工作台直接暴露未翻译的状态枚举（${rawStatusEnums.slice(0, 5).map((s) => `"${s}"`).join(', ')}）`);
       } else if (rawStatusEnums.length > 0 && foundContradiction) {
-        statusIssues.push(`含原始状态枚举（${rawStatusEnums.slice(0, 5).join(', ')}）`);
+        statusIssues.push(`含原始状态枚举（${rawStatusEnums.slice(0, 5).map((s) => `"${s}"`).join(', ')}）`);
       }
     }
 
@@ -2261,6 +5946,9 @@ export function evaluateDeterministicSnapshotUxRules(
         criterion: '状态表达清晰度与一致性（无矛盾状态词、无裸露英文枚举、运行状态清晰可见）',
         severity: 'P1',
         summary: `页面状态反馈存在清晰度问题：${statusIssues.join('；')}。`,
+        userAction: `静态巡检 ${input.pageLabel} 任务与系统运行状态反馈表达`,
+        expectedBehavior: `页面（${input.pageLabel}）状态反馈应清晰一致，不得出现矛盾状态词或裸露英文状态枚举，并应提供明确的运行状态指示器。`,
+        actualBehavior: `页面状态反馈存在清晰度问题：${statusIssues.join('；')}。`,
       });
     }
   }
@@ -2331,6 +6019,9 @@ export function evaluateDeterministicSnapshotUxRules(
         criterion: '下一步行动引导完整性（核心视图应提供清晰可执行的主操作入口）',
         severity: 'P1',
         summary: `${nextStepIssue}。`,
+        userAction: `静态巡检 ${input.pageLabel} 可交互控件与下一步操作入口`,
+        expectedBehavior: `核心业务视图（${input.pageLabel}）应提供清晰可执行的主操作入口或下一步引导控件。`,
+        actualBehavior: `${nextStepIssue}。`,
       });
     }
   }
@@ -2396,6 +6087,9 @@ export function evaluateDeterministicSnapshotUxRules(
         criterion: '布局溢出与控件裁切检查（无横向溢出或可见交互控件被裁切）',
         severity: 'P2',
         summary: `在 ${input.viewport} 视口下检测到布局溢出或控件裁切风险：${uniqueOverflow.slice(0, 5).join('；')}。`,
+        userAction: `静态巡检 ${input.pageLabel} 在 ${input.viewport} 视口下的布局与控件边界`,
+        expectedBehavior: `在 ${input.viewport} 视口下，${input.pageLabel} 的页面内容与交互控件应完整渲染且无横向溢出或边界裁切。`,
+        actualBehavior: `在 ${input.viewport} 视口下检测到布局溢出或控件裁切风险：${uniqueOverflow.slice(0, 5).join('；')}。`,
       });
     }
   }
@@ -2415,6 +6109,7 @@ function createSnapshotDrivenQaModelGateway(params: {
   readonly discoveredToolNames: readonly string[];
   readonly getRecordedCalls: () => readonly RecordedMcpCallEntry[];
   readonly getScreenshotPathForCall: (callId: string) => string | null;
+  readonly getScreenshotSha256ForCall: (callId: string) => string | null;
   readonly getPlannedScreenshots: () => readonly SavedQaScreenshot[];
 }): {
   readonly gateway: ModelGatewayPort;
@@ -2463,6 +6158,7 @@ function createSnapshotDrivenQaModelGateway(params: {
     readonly title: string | null;
     readonly snapshotCallId: string;
     screenshotCallId: string | null;
+    screenshotSha256: string | null;
     screenshotPath: string | null;
     readonly expectedRoute: string;
     readonly routeMatched: boolean;
@@ -2565,6 +6261,7 @@ function createSnapshotDrivenQaModelGateway(params: {
       title: pageInfo?.title ?? null,
       snapshotCallId: input.snapshotCallId,
       screenshotCallId: null,
+      screenshotSha256: null,
       screenshotPath: null,
       expectedRoute: input.expectedRoute,
       routeMatched,
@@ -2584,9 +6281,12 @@ function createSnapshotDrivenQaModelGateway(params: {
 
   const attachScreenshotCallIdToLatest = (shotCallId: string | null): void => {
     const plannedPath = shotCallId !== null ? params.getScreenshotPathForCall(shotCallId) : null;
+    const plannedSha256 =
+      shotCallId !== null ? params.getScreenshotSha256ForCall(shotCallId) : null;
     const latestObserved = observedPages.at(-1);
     if (latestObserved !== undefined) {
       latestObserved.screenshotCallId = shotCallId;
+      latestObserved.screenshotSha256 = plannedSha256;
       latestObserved.screenshotPath = plannedPath !== null ? toPortablePath(plannedPath) : null;
     }
     const latestCaptured = capturedSnapshots.at(-1);
@@ -2887,6 +6587,7 @@ function createSnapshotDrivenQaModelGateway(params: {
               snapshotText: entry.snapshotText,
               snapshotCallId: entry.snapshotCallId,
               screenshotCallId,
+              screenshotSha256: params.getScreenshotSha256ForCall(screenshotCallId),
               screenshotPath: plannedPath,
             }),
           );
@@ -3136,13 +6837,13 @@ function buildLiveAutonomousTaskContract(params: {
     ' You MUST capture at least 1 PNG screenshot via mcp.qa_browser.browser_take_screenshot before completing. Always call browser_take_screenshot with {} or {"type":"png"} (NEVER pass filename — host file writes are blocked by sandbox policy and images are captured in-band automatically).' +
     ` You have at most ${params.maxIterations} total tool iterations; budget turns efficiently (typically 1 browser_snapshot + 1 browser_take_screenshot per key page state) and emit {"type":"complete",...} well before running out of iterations once the goal and required pages are verified.` +
     ' Autonomous Exploration Rules: (1) Operate strictly as a real user via the 11 allowlisted Playwright MCP tools; inspect DOM/text/refs with browser_snapshot, interact via browser_click/browser_type/browser_fill_form/browser_select_option, scroll long views with browser_press_key ("PageDown"/"PageUp"), wait for async updates with browser_wait_for, and capture browser_take_screenshot on every key state or defect you evaluate.' +
-    ' (2) Observe results dynamically after each action and replan if blocked or if a control is below the fold. Avoid calling the identical tool+args 3 times in a row or alternating snapshot/screenshot without an intervening action.' +
+    ' (2) Observe results dynamically after each action and replan if blocked or if a control is below the fold. Avoid calling the identical tool+args 3 times in a row or alternating snapshot/screenshot without an intervening action. If the Observation Ledger ever marks a key screenshot as AMBIGUOUS (e.g., due to a brief background refresh), call browser_snapshot followed by browser_take_screenshot once more on that settled page before emitting {"type":"complete",...}.' +
     goalScopeNote +
     `\n16-Route Console Mental Map (select ONLY routes relevant to the goal):\n${routesMentalMap}` +
     `\nEvaluate human-centered UX across all 10 Section VII dimensions: ${dimensionsList}.` +
     `\nTo finish, emit an outer AgentHarness complete decision with BOTH required string fields "summary" and "outputText": {"type":"complete","summary":"<short 1-sentence outcome summary>","outputText":"<JSON-encoded string>"}.` +
-    '\nThe JSON inside "outputText" MUST have shape {"goalCompleted":boolean,"goalSummary":string,"stepsTaken":[string,...],"blockers":[string,...],"findings":[{"id":string,"page":string,"viewport":string,"criterion":string,"severity":"P0"|"P1"|"P2"|"P3","summary":string,"userAction":string,"expectedBehavior":string,"actualBehavior":string,"evidenceCallIds":[string,...],"screenshotCallId":string}]}.' +
-    ' Omit screenshotPath (the runner resolves the exact saved PNG path automatically from screenshotCallId). Every evidenceCallIds entry must reference an actual executed MCP callId, and EVERY finding MUST include all 7 required fields (evidenceCallIds, page, viewport, screenshotCallId, userAction, expectedBehavior, actualBehavior) with screenshotCallId, page, and viewport EXACTLY matching an entry in the Verified Screenshot Observation Ledger (omitting fields or citing mismatched/cross-page/cross-task/drifted/fabricated screenshots fails validation).'
+    '\nThe JSON inside "outputText" MUST have shape {"goalCompleted":boolean,"goalSummary":string,"stepsTaken":[string,...],"blockers":[string,...],"findings":[{"id":string,"page":string,"viewport":string,"criterion":string,"severity":"P0"|"P1"|"P2"|"P3","summary":string,"userAction":string,"expectedBehavior":string,"actualBehavior":string,"evidenceCallIds":[string,...],"snapshotCallId":string,"screenshotCallId":string,"screenshotSha256":string}]}.' +
+    ' Omit screenshotPath (the runner resolves the exact saved PNG path automatically from screenshotCallId). Every evidenceCallIds entry must reference an actual executed MCP callId from the same page episode at or before the cited capture, and EVERY finding MUST include all 9 required audit fields (page, viewport, userAction, evidenceCallIds, snapshotCallId, screenshotCallId, screenshotSha256, expectedBehavior, actualBehavior) copying page, viewport, snapshotCallId, screenshotCallId, and screenshotSha256 EXACTLY from an entry in the Verified Screenshot Observation Ledger. Every finding is independently audited against on-disk PNG SHA-256, capture binding, recorded episode MCP actions, and bound snapshot text; unsupported or contradicted claims are rejected or held for human review.'
   );
 }
 
@@ -3190,8 +6891,10 @@ export async function runAiBrowserQaSession(
     readonly callId: string;
     readonly outPath: string;
     readonly capture: ExternalMcpImageCapture;
+    readonly sha256: string;
   }> = [];
   const plannedScreenshotPathByCallId = new Map<string, string>();
+  const plannedScreenshotSha256ByCallId = new Map<string, string>();
 
   const handleImageCapture = (capture: ExternalMcpImageCapture): void => {
     const existing = capturedByCallId.get(capture.callId) ?? [];
@@ -3211,18 +6914,21 @@ export async function runAiBrowserQaSession(
         `qa-shot-${String(plannedScreenshotSeq).padStart(2, '0')}-${safeCallToken}.${ext}`,
       ),
     );
-    plannedCaptures.push({ callId: capture.callId, outPath, capture });
+    const sha256 = computePngSha256Hex(capture.bytes);
+    plannedCaptures.push({ callId: capture.callId, outPath, capture, sha256 });
     const existingPlanned = plannedScreenshotPathByCallId.get(capture.callId);
     if (
       existingPlanned === undefined ||
       (capture.mimeType === 'image/png' && !existingPlanned.toLowerCase().endsWith('.png'))
     ) {
       plannedScreenshotPathByCallId.set(capture.callId, outPath);
+      plannedScreenshotSha256ByCallId.set(capture.callId, sha256);
     }
     rawLiveScreenshots.push({
       callId: capture.callId,
       mimeType: capture.mimeType,
       bytes: capture.bytes,
+      sha256,
     });
   };
 
@@ -3243,7 +6949,7 @@ export async function runAiBrowserQaSession(
             : {}),
         }),
         externalMcpFetchFn: createScopedExternalMcpFetchFn(
-          preSetup?.allowedExternalMcpUrl ?? null,
+          preSetup?.allowedExternalMcpUrls ?? preSetup?.allowedExternalMcpUrl ?? null,
         ),
       }));
   } catch (err) {
@@ -3383,16 +7089,23 @@ export async function runAiBrowserQaSession(
     const discoveredToolNames = discoveredTools.map((t) => t.name);
 
     const savedScreenshotPathsByCallId = new Map<string, string>();
+    const savedScreenshotSha256ByCallId = new Map<string, string>();
     const flushCapturedScreenshots = async (): Promise<SavedQaScreenshot[]> => {
       const saved: SavedQaScreenshot[] = [];
       for (const entry of plannedCaptures) {
-        const { callId, outPath, capture: cap } = entry;
+        const { callId, outPath, capture: cap, sha256: captureSha256 } = entry;
         await writeFile(outPath, cap.bytes);
+        const diskBytes = await readFile(outPath);
         if (cap.mimeType === 'image/png') {
-          const diskBytes = await readFile(outPath);
           if (diskBytes.byteLength < PNG_MAGIC.byteLength || !diskBytes.subarray(0, 8).equals(PNG_MAGIC)) {
             throw new Error(`Captured screenshot failed PNG magic header verification: ${outPath}`);
           }
+        }
+        const diskSha256 = computePngSha256Hex(diskBytes);
+        if (diskSha256 !== captureSha256) {
+          throw new Error(
+            `Captured screenshot failed write-time SHA-256 integrity check (${outPath}): expected ${captureSha256}, got ${diskSha256}`,
+          );
         }
         const existingSaved = savedScreenshotPathsByCallId.get(callId);
         if (
@@ -3400,12 +7113,14 @@ export async function runAiBrowserQaSession(
           (cap.mimeType === 'image/png' && !existingSaved.toLowerCase().endsWith('.png'))
         ) {
           savedScreenshotPathsByCallId.set(callId, outPath);
+          savedScreenshotSha256ByCallId.set(callId, diskSha256);
         }
         saved.push({
           callId,
           path: outPath,
           byteLength: cap.byteLength,
           mimeType: cap.mimeType,
+          sha256: diskSha256,
         });
       }
       return saved;
@@ -3487,6 +7202,7 @@ export async function runAiBrowserQaSession(
         path: entry.outPath,
         byteLength: entry.capture.byteLength,
         mimeType: entry.capture.mimeType,
+        sha256: entry.sha256,
       }));
 
     if (liveConfig.enabled) {
@@ -3537,6 +7253,7 @@ export async function runAiBrowserQaSession(
                   pageKey: bound.pageKey,
                   hashRoute: bound.hashRoute,
                   viewport: bound.viewport,
+                  ...(bound.sha256 !== undefined ? { sha256: bound.sha256 } : {}),
                 }
               : item;
           });
@@ -3552,6 +7269,10 @@ export async function runAiBrowserQaSession(
         getScreenshotPathForCall: (callId) =>
           savedScreenshotPathsByCallId.get(callId) ??
           plannedScreenshotPathByCallId.get(callId) ??
+          null,
+        getScreenshotSha256ForCall: (callId) =>
+          savedScreenshotSha256ByCallId.get(callId) ??
+          plannedScreenshotSha256ByCallId.get(callId) ??
           null,
         getPlannedScreenshots: getPlannedSavedScreenshots,
       });
@@ -3601,7 +7322,8 @@ export async function runAiBrowserQaSession(
     ];
 
     const effectiveMaxIterations =
-      options.maxIterations ?? (mode === 'live-multimodal' ? 40 : 20);
+      options.maxIterations ??
+      (mode === 'live-multimodal' ? (goalDef?.defaultMaxIterations ?? 40) : 20);
     const serializedToolDescriptors = formatDiscoveredToolDescriptorsForPrompt(discoveredTools);
     const taskContract =
       mode === 'live-multimodal'
@@ -3785,44 +7507,95 @@ export async function runAiBrowserQaSession(
       verifiedText.includes(app.approverToken) ||
       serializedRecords.includes(app.approverToken);
 
-    const liveCorrelation =
-      mode === 'live-multimodal'
-        ? correlateLiveObservedPagesAndScreenshots({
-            recordedCalls,
-            savedScreenshots,
-            defaultViewport: '1440x900',
-            expectedSnapshotToolName: snapToolName,
-            expectedScreenshotToolName: shotToolName,
-            requireBracketedScreenshots: effectiveRequireBracketed,
-          })
-        : null;
+    const sessionCorrelation = correlateLiveObservedPagesAndScreenshots({
+      recordedCalls,
+      savedScreenshots,
+      defaultViewport: '1440x900',
+      expectedSnapshotToolName: snapToolName,
+      expectedScreenshotToolName: shotToolName,
+      requireBracketedScreenshots: mode === 'live-multimodal' ? effectiveRequireBracketed : false,
+    });
+    const liveCorrelation = mode === 'live-multimodal' ? sessionCorrelation : null;
 
-    let finalFindings: AiBrowserQaFinding[];
+    let candidateFindingsForReview: readonly unknown[];
     try {
-      finalFindings =
-        mode === 'live-multimodal'
-          ? parseAndValidateLiveQaOutput({
-              verifiedArtifactText: verifiedText,
-              recordedCalls,
-              savedScreenshots,
-              defaultViewport: '1440x900',
-              expectedSnapshotToolName: snapToolName,
-              expectedScreenshotToolName: shotToolName,
-              requireBracketedScreenshots: effectiveRequireBracketed,
-              ...(liveCorrelation !== null ? { correlation: liveCorrelation } : {}),
-            })
-          : getDriverFindings().map((f) => {
-              const matchedShot =
-                f.screenshotCallId !== undefined && f.screenshotCallId !== null
-                  ? savedScreenshotPathsByCallId.get(f.screenshotCallId) ?? null
-                  : null;
-              const resolvedPath =
-                matchedShot ?? (f.screenshotPath !== null ? toPortablePath(f.screenshotPath) : null);
-              return {
-                ...f,
-                screenshotPath: resolvedPath,
-              };
-            });
+      if (mode === 'live-multimodal') {
+        const successfulShotCallIds = new Set(
+          recordedCalls
+            .filter(
+              (c) =>
+                !c.rejectedByPolicy &&
+                !c.outerIsError &&
+                !c.remoteIsError &&
+                c.toolName === shotToolName,
+            )
+            .map((c) => c.callId),
+        );
+        const validatedPngCount = savedScreenshots.filter(
+          (shot) =>
+            successfulShotCallIds.has(shot.callId) &&
+            shot.mimeType === 'image/png' &&
+            shot.byteLength > 0 &&
+            shot.path.toLowerCase().endsWith('.png'),
+        ).length;
+        if (validatedPngCount < 1) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Live AI Browser QA run failed: requires at least 1 validated captured PNG screenshot from a successful ${shotToolName} call, got ${validatedPngCount}.`,
+          );
+        }
+        if (effectiveRequireBracketed && sessionCorrelation.boundScreenshotsByCallId.size < 1) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Live AI Browser QA run failed: requires at least 1 bracketed, drift-free screenshot bound to a verified page state (unbound=${sessionCorrelation.unboundScreenshotCallIds.length}, ambiguous=${sessionCorrelation.ambiguousScreenshotCallIds.length}).`,
+          );
+        }
+        let parsedPayload: unknown;
+        try {
+          parsedPayload = JSON.parse(verifiedText);
+        } catch {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Live AI Browser QA artifact outputText is not valid JSON matching the required findings schema.',
+          );
+        }
+        if (!isPlainRecord(parsedPayload) || !Array.isArray(parsedPayload['findings'])) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Live AI Browser QA artifact outputText must be a JSON object with a "findings" array.',
+          );
+        }
+        candidateFindingsForReview = parsedPayload['findings'] as readonly unknown[];
+      } else {
+        candidateFindingsForReview = getDriverFindings().map((f) => {
+          const shotCallId = f.screenshotCallId ?? null;
+          const bound =
+            shotCallId !== null
+              ? sessionCorrelation.boundScreenshotsByCallId.get(shotCallId)
+              : undefined;
+          const matchedShotPath =
+            shotCallId !== null ? savedScreenshotPathsByCallId.get(shotCallId) ?? null : null;
+          const resolvedPath =
+            matchedShotPath ?? (f.screenshotPath !== null ? toPortablePath(f.screenshotPath) : null);
+          const resolvedSha256 =
+            bound?.sha256 ??
+            (shotCallId !== null ? savedScreenshotSha256ByCallId.get(shotCallId) : undefined) ??
+            f.screenshotSha256 ??
+            null;
+          const resolvedSnapshotCallId = bound?.snapshotCallId ?? f.snapshotCallId ?? null;
+          const mergedEvidenceCallIds =
+            resolvedSnapshotCallId !== null && !f.evidenceCallIds.includes(resolvedSnapshotCallId)
+              ? [...f.evidenceCallIds, resolvedSnapshotCallId]
+              : [...f.evidenceCallIds];
+          return {
+            ...f,
+            evidenceCallIds: mergedEvidenceCallIds,
+            snapshotCallId: resolvedSnapshotCallId,
+            screenshotSha256: resolvedSha256,
+            screenshotPath: resolvedPath,
+          };
+        });
+      }
     } catch (validationErr: unknown) {
       const accounting = readSessionAccounting();
       await writeFile(
@@ -3856,6 +7629,20 @@ export async function runAiBrowserQaSession(
       throw validationErr;
     }
 
+    // F-006 / F-007: Independent per-finding review gate — malformed/invalid/uncorroborated
+    // candidates go to rejectedFindings or needsHumanReviewFindings without aborting artifacts.
+    const findingReview = await reviewQaFindingsIndependently({
+      rawCandidates: candidateFindingsForReview,
+      recordedCalls,
+      savedScreenshots,
+      defaultViewport: '1440x900',
+      expectedSnapshotToolName: snapToolName,
+      expectedScreenshotToolName: shotToolName,
+      requireBracketedScreenshots: mode === 'live-multimodal' ? effectiveRequireBracketed : false,
+      correlation: sessionCorrelation,
+    });
+    const finalFindings: readonly ReviewedQaFinding[] = findingReview.verifiedFindings;
+
     const observedPages: readonly ObservedVisitedPage[] =
       mode === 'deterministic-snapshot'
         ? getDriverObservedPages().map((page) => {
@@ -3863,8 +7650,13 @@ export async function runAiBrowserQaSession(
               page.screenshotCallId !== null
                 ? savedScreenshotPathsByCallId.get(page.screenshotCallId) ?? null
                 : null;
+            const flushedSha =
+              page.screenshotCallId !== null
+                ? savedScreenshotSha256ByCallId.get(page.screenshotCallId) ?? null
+                : null;
             return {
               ...page,
+              ...(flushedSha !== null ? { screenshotSha256: flushedSha } : {}),
               screenshotPath:
                 flushedPath ??
                 (page.screenshotPath !== null ? toPortablePath(page.screenshotPath) : null),
@@ -3928,6 +7720,8 @@ export async function runAiBrowserQaSession(
       toolCalls: recordedCalls,
       savedScreenshots,
       findings: finalFindings,
+      verifiedFindings: findingReview.verifiedFindings,
+      findingReview,
       ...(goalOutcome !== undefined ? { goalOutcome } : {}),
       ...(goalVerification !== undefined ? { goalVerification } : {}),
       ...(meteredLiveGateway !== null
@@ -3970,6 +7764,24 @@ export async function runAiBrowserQaSession(
             ? toPortableReportPath(options.outputDir, finding.screenshotPath)
             : null,
       })),
+      verifiedFindings: (completedRunResult.verifiedFindings ?? []).map((finding) => ({
+        ...finding,
+        screenshotPath: toPortableReportPath(options.outputDir, finding.screenshotPath),
+      })),
+      findingReview: {
+        ...findingReview,
+        verifiedFindings: findingReview.verifiedFindings.map((finding) => ({
+          ...finding,
+          screenshotPath: toPortableReportPath(options.outputDir, finding.screenshotPath),
+        })),
+        needsHumanReviewFindings: findingReview.needsHumanReviewFindings.map((item) => ({
+          ...item,
+          finding: {
+            ...item.finding,
+            screenshotPath: toPortableReportPath(options.outputDir, item.finding.screenshotPath),
+          },
+        })),
+      },
     };
 
     await writeFile(
@@ -3977,6 +7789,24 @@ export async function runAiBrowserQaSession(
       JSON.stringify(portableTracePayload, null, 2),
       'utf8',
     );
+
+    await writeReviewedFindingsArtifacts({
+      outputDir: options.outputDir,
+      scopeLabel: options.goalId !== undefined ? `Goal ${options.goalId}` : `Session (${mode})`,
+      verifiedFindings: findingReview.verifiedFindings.map((f) => ({
+        ...f,
+        ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+      })),
+      needsHumanReviewFindings: findingReview.needsHumanReviewFindings.map((item) => ({
+        ...item,
+        ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+      })),
+      rejectedFindings: findingReview.rejectedFindings.map((rej) => ({
+        ...rej,
+        ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+      })),
+      totalCandidates: findingReview.totalCandidates,
+    });
 
     const mdLines = [
       '# AI Browser QA Execution Trace Report',
@@ -4007,13 +7837,15 @@ export async function runAiBrowserQaSession(
           `| ${idx + 1} | \`${c.callId}\` | \`${c.toolName}\` | ${c.durationMs} | ${c.outerIsError} | ${c.remoteIsError} | ${c.capturedImageCount} |`,
       ),
       '',
-      '## Observed UX Findings',
+      '## Observed UX Findings (Independently Verified)',
+      '',
+      `- **Review Summary**: verified=\`${findingReview.verifiedFindings.length}\`, needsHumanReview=\`${findingReview.needsHumanReviewFindings.length}\`, rejected=\`${findingReview.rejectedFindings.length}\` (reviewer: \`${findingReview.reviewerType}\`)`,
       '',
       ...(portableTracePayload.findings.length === 0
-        ? ['- No UX issues detected in this pass.']
+        ? ['- No independently verified UX issues detected in this pass.']
         : portableTracePayload.findings.map(
             (f) =>
-              `- **[${f.id}] [${f.severity}] ${f.page} (${f.viewport})** — ${f.summary}${f.userAction ? ` | Action: ${f.userAction} | Expected: ${f.expectedBehavior ?? ''} | Actual: ${f.actualBehavior ?? ''}` : ''} (callIds: \`${f.evidenceCallIds.join(', ')}\`, screenshotCallId: \`${f.screenshotCallId ?? 'n/a'}\`, screenshot: \`${f.screenshotPath ?? 'n/a'}\`)`,
+              `- **[${f.id}] [${f.severity}] ${f.page} (${f.viewport})** — ${f.summary}${f.userAction ? ` | Action: ${f.userAction} | Expected: ${f.expectedBehavior ?? ''} | Actual: ${f.actualBehavior ?? ''}` : ''} (callIds: \`${f.evidenceCallIds.join(', ')}\`, snapshotCallId: \`${f.snapshotCallId ?? 'n/a'}\`, screenshotCallId: \`${f.screenshotCallId ?? 'n/a'}\`, sha256: \`${f.screenshotSha256 ?? 'n/a'}\`, screenshot: \`${f.screenshotPath ?? 'n/a'}\`)`,
           )),
       '',
     ];
@@ -4108,6 +7940,13 @@ export interface AiBrowserQaSuiteResult {
     readonly perRouteEvidence: Readonly<Record<ObservedQaRouteId, AiQaRouteCoverageEvidence>>;
   };
   readonly findings: readonly (AiBrowserQaFinding & { readonly goalId: AiQaGoalId })[];
+  readonly findingReviewSummary?: {
+    readonly reviewerType: 'deterministic-evidence-auditor';
+    readonly totalCandidates: number;
+    readonly verifiedCount: number;
+    readonly needsHumanReviewCount: number;
+    readonly rejectedCount: number;
+  };
 }
 
 const GENERAL_INBOX_HEADING_REGEX = /^\s*-\s+'?heading\s+"AI 总台对话"(?=$|[\s:[\]])/;
@@ -4194,6 +8033,12 @@ export async function runAiBrowserQaSuite(
 
   const goalOutcomes: AiQaSuiteGoalOutcome[] = [];
   const allFindings: Array<AiBrowserQaFinding & { readonly goalId: AiQaGoalId }> = [];
+  const suiteVerifiedForLedger: Array<ReviewedQaFinding & { readonly goalId: AiQaGoalId }> = [];
+  const suiteNeedsHumanReviewForLedger: Array<
+    NeedsHumanReviewQaFinding & { readonly goalId: AiQaGoalId }
+  > = [];
+  const suiteRejectedForLedger: Array<RejectedQaFinding & { readonly goalId: AiQaGoalId }> = [];
+  let suiteTotalCandidates = 0;
 
   const routeMap = new Map<
     ObservedQaRouteId,
@@ -4337,8 +8182,34 @@ export async function runAiBrowserQaSuite(
         }
       }
 
-      for (const finding of runResult.findings) {
+      // F-004 / F-006 / F-007: Route ONLY independently verified findings into suite aggregation and ledger.
+      // NEVER fall back to raw unreviewed `runResult.findings` when both `findingReview` and `verifiedFindings` are absent.
+      const authoritativeVerifiedFindings: readonly ReviewedQaFinding[] =
+        runResult.findingReview !== undefined
+          ? runResult.findingReview.verifiedFindings
+          : runResult.verifiedFindings !== undefined
+            ? runResult.verifiedFindings
+            : [];
+
+      for (const finding of authoritativeVerifiedFindings) {
         allFindings.push({ ...finding, goalId });
+      }
+      if (runResult.findingReview !== undefined) {
+        suiteTotalCandidates += runResult.findingReview.totalCandidates;
+        for (const vf of runResult.findingReview.verifiedFindings) {
+          suiteVerifiedForLedger.push({ ...vf, goalId });
+        }
+        for (const hr of runResult.findingReview.needsHumanReviewFindings) {
+          suiteNeedsHumanReviewForLedger.push({ ...hr, goalId });
+        }
+        for (const rj of runResult.findingReview.rejectedFindings) {
+          suiteRejectedForLedger.push({ ...rj, goalId });
+        }
+      } else if (runResult.verifiedFindings !== undefined) {
+        suiteTotalCandidates += runResult.verifiedFindings.length;
+        for (const vf of runResult.verifiedFindings) {
+          suiteVerifiedForLedger.push({ ...vf, goalId });
+        }
       }
 
       const goalBillingUnresolved = runResult.billingUnresolved === true;
@@ -4368,7 +8239,7 @@ export async function runAiBrowserQaSuite(
         title: goalDef.title,
         status: goalPassed ? 'passed' : 'failed',
         spendMicroUsd: goalSpend.toString(),
-        findingsCount: runResult.findings.length,
+        findingsCount: authoritativeVerifiedFindings.length,
         visitedPages: runResult.visitedPages,
         ...(runResult.goalVerification !== undefined
           ? { goalVerification: runResult.goalVerification }
@@ -4440,7 +8311,9 @@ export async function runAiBrowserQaSuite(
   }
 
   const requestedGoalSet = new Set(options.goals);
-  const isFullAllGoalsSuite = ALL_AI_QA_GOAL_IDS.every((id) => requestedGoalSet.has(id));
+  // F-009: Enforce strict 16-route full-coverage whenever all 7 CORE goals (A-G) are selected
+  // (covers both `--goal=core` and `--goal=all`).
+  const requiresFull16RouteCoverage = CORE_AI_QA_GOAL_IDS.every((id) => requestedGoalSet.has(id));
   const allRequestedGoalsPassed =
     goalOutcomes.length === options.goals.length &&
     goalOutcomes.every((g) => g.status === 'passed');
@@ -4451,7 +8324,7 @@ export async function runAiBrowserQaSuite(
     !anyBillingUnresolved &&
     !anyBudgetExhausted &&
     !tokenLeakedAny &&
-    (!isFullAllGoalsSuite || missingRoutes.length === 0);
+    (!requiresFull16RouteCoverage || missingRoutes.length === 0);
 
   const suiteStatus: AiBrowserQaSuiteStatus = anyBillingUnresolved
     ? 'FAILED_BILLING_UNRESOLVED'
@@ -4460,6 +8333,14 @@ export async function runAiBrowserQaSuite(
       : suitePassed
         ? 'PASSED'
         : 'FAILED';
+
+  const findingReviewSummary = {
+    reviewerType: 'deterministic-evidence-auditor' as const,
+    totalCandidates: suiteTotalCandidates,
+    verifiedCount: suiteVerifiedForLedger.length,
+    needsHumanReviewCount: suiteNeedsHumanReviewForLedger.length,
+    rejectedCount: suiteRejectedForLedger.length,
+  };
 
   const suiteResult: AiBrowserQaSuiteResult = {
     suiteStatus,
@@ -4478,6 +8359,7 @@ export async function runAiBrowserQaSuite(
       perRouteEvidence,
     },
     findings: allFindings,
+    findingReviewSummary,
   };
 
   await writeFile(
@@ -4485,6 +8367,15 @@ export async function runAiBrowserQaSuite(
     JSON.stringify(suiteResult, null, 2),
     'utf8',
   );
+
+  await writeReviewedFindingsArtifacts({
+    outputDir: options.outputDir,
+    scopeLabel: `Suite (${suiteResult.requestedGoals.join(',')})`,
+    verifiedFindings: suiteVerifiedForLedger,
+    needsHumanReviewFindings: suiteNeedsHumanReviewForLedger,
+    rejectedFindings: suiteRejectedForLedger,
+    totalCandidates: suiteTotalCandidates,
+  });
 
   const suiteMdLines = [
     '# OPC OS AI Browser UX QA Suite Summary',
@@ -4494,12 +8385,13 @@ export async function runAiBrowserQaSuite(
     `- **Requested Goals**: ${suiteResult.requestedGoals.map((g) => `\`${g}\``).join(', ')}`,
     `- **Invocation Spend / Cap (micro-USD)**: \`${suiteResult.totalSpendMicroUsd}\` / \`${suiteResult.invocationMaxBudgetMicroUsd}\` (Remaining: \`${suiteResult.remainingBudgetMicroUsd}\`)`,
     `- **16-Route Coverage**: \`${suiteResult.routeCoverage.coveredRoutes.length}/${suiteResult.routeCoverage.totalNamedRoutes}\`${suiteResult.routeCoverage.missingRoutes.length > 0 ? ` (Missing: ${suiteResult.routeCoverage.missingRoutes.map((r) => `\`${r}\``).join(', ')})` : ' (COMPLETE)'}`,
+    `- **Independent Finding Review**: verified=\`${findingReviewSummary.verifiedCount}\`, needsHumanReview=\`${findingReviewSummary.needsHumanReviewCount}\`, rejected=\`${findingReviewSummary.rejectedCount}\` (reviewer: \`${findingReviewSummary.reviewerType}\`)`,
     `- **Token Leakage Check**: \`${suiteResult.tokenLeakedAny ? 'LEAKED' : 'CLEAN'}\``,
     ...(suiteResult.haltedReason !== null ? [`- **Halted Reason**: ${suiteResult.haltedReason}`] : []),
     '',
     '## Goal Results',
     '',
-    '| Goal | Title | Status | Spend (micro-USD) | Findings | Notes |',
+    '| Goal | Title | Status | Spend (micro-USD) | Verified Findings | Notes |',
     '|---|---|---|---:|---:|---|',
     ...suiteResult.goalOutcomes.map(
       (g) =>
@@ -4514,6 +8406,15 @@ export async function runAiBrowserQaSuite(
       const ev = suiteResult.routeCoverage.perRouteEvidence[desc.routeId];
       return `| \`${ev.routeId}\` | \`${ev.canonicalRoute}\` | ${ev.covered ? 'YES' : 'NO'} | ${ev.goalIds.join(', ') || '-'} | \`${ev.samplePageKey ?? '-'}\` | \`${ev.sampleScreenshotCallId ?? '-'}\` |`;
     }),
+    '',
+    '## Authoritative Verified UX Findings',
+    '',
+    ...(suiteResult.findings.length === 0
+      ? ['- No independently verified UX findings in this suite run.']
+      : suiteResult.findings.map(
+          (f) =>
+            `- **[Goal ${f.goalId}] [${f.id}] [${f.severity}] ${f.page} (${f.viewport})** — ${f.summary} (snapshotCallId: \`${f.snapshotCallId ?? 'n/a'}\`, screenshotCallId: \`${f.screenshotCallId ?? 'n/a'}\`, sha256: \`${f.screenshotSha256 ?? 'n/a'}\`)`,
+        )),
     '',
   ];
   await writeFile(
@@ -4571,25 +8472,47 @@ export function parseAiBrowserQaCliArgs(
 
   let goals: readonly AiQaGoalId[] | null = null;
   if (rawGoal !== undefined && rawGoal.length > 0) {
-    if (rawGoal.toLowerCase() === 'all') {
+    const loweredWhole = rawGoal.toLowerCase();
+    if (loweredWhole === 'all') {
       goals = [...ALL_AI_QA_GOAL_IDS];
+    } else if (loweredWhole === 'core') {
+      goals = [...CORE_AI_QA_GOAL_IDS];
+    } else if (loweredWhole === 'deep') {
+      goals = [...DEEP_AI_QA_GOAL_IDS];
     } else {
       const validSet = new Set<string>(ALL_AI_QA_GOAL_IDS);
       const parsedGoals: AiQaGoalId[] = [];
+      const pushGoal = (goalId: AiQaGoalId): void => {
+        if (!parsedGoals.includes(goalId)) {
+          parsedGoals.push(goalId);
+        }
+      };
       for (const token of rawGoal.split(',')) {
-        const upper = token.trim().toUpperCase();
-        if (upper.length === 0) {
+        const trimmed = token.trim();
+        if (trimmed.length === 0) {
           continue;
         }
+        const lowered = trimmed.toLowerCase();
+        if (lowered === 'core') {
+          for (const id of CORE_AI_QA_GOAL_IDS) pushGoal(id);
+          continue;
+        }
+        if (lowered === 'deep') {
+          for (const id of DEEP_AI_QA_GOAL_IDS) pushGoal(id);
+          continue;
+        }
+        if (lowered === 'all') {
+          for (const id of ALL_AI_QA_GOAL_IDS) pushGoal(id);
+          continue;
+        }
+        const upper = trimmed.toUpperCase();
         if (!validSet.has(upper)) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `Unknown AI Browser QA goal "${token}". Expected A, B, C, D, E, F, G, comma-separated list, or "all".`,
+            `Unknown AI Browser QA goal "${token}". Expected A-K, "core", "deep", "all", or comma-separated list.`,
           );
         }
-        if (!parsedGoals.includes(upper as AiQaGoalId)) {
-          parsedGoals.push(upper as AiQaGoalId);
-        }
+        pushGoal(upper as AiQaGoalId);
       }
       if (parsedGoals.length === 0) {
         throw new OpcError('VALIDATION_ERROR', 'Empty --goal specification');

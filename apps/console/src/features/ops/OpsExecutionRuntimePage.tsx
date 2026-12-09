@@ -1735,122 +1735,14 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                   </Badge>
                 </div>
 
-                <form
-                  className="ops-form-row ops-form-row--borderless"
-                  onSubmit={(e) => void handleCreateTask(e)}
-                >
-                  <label className="ops-field ops-field--wide">
-                    <span>Task Title</span>
-                    <input
-                      type="text"
-                      placeholder="Create task title..."
-                      value={taskTitleInput}
-                      onChange={(e) => setTaskTitleInput(e.target.value)}
-                    />
-                  </label>
-                  <label className="ops-field ops-field--wide">
-                    <span>Goal</span>
-                    <input
-                      type="text"
-                      placeholder="Optional goal..."
-                      value={taskGoalInput}
-                      onChange={(e) => setTaskGoalInput(e.target.value)}
-                    />
-                  </label>
-                  <label className="ops-field">
-                    <span>Step Key</span>
-                    <input
-                      type="text"
-                      value={taskStepKeyInput}
-                      onChange={(e) => setTaskStepKeyInput(e.target.value)}
-                    />
-                  </label>
-                  <label className="ops-field">
-                    <span>Tier</span>
-                    <select
-                      value={taskTierInput}
-                      onChange={(e) => {
-                        setCreateTaskError(null);
-                        setTaskTierInput(e.target.value as TaskTier);
-                      }}
-                    >
-                      <option value="T0">T0 (Tool)</option>
-                      <option value="T1">T1</option>
-                      <option value="T2">T2</option>
-                      <option value="T3">T3</option>
-                      <option value="T4">T4</option>
-                      <option value="T5">T5</option>
-                    </select>
-                  </label>
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    disabled={
-                      busyAction ||
-                      isGuardBlocked ||
-                      taskTitleInput.trim().length === 0 ||
-                      (taskTierInput === 'T0' && taskT0CapabilityInput.trim().length === 0)
-                    }
-                  >
-                    Create Task
-                  </Button>
-
-                  {taskTierInput === 'T0' && (
-                    <div className="ops-t0-box">
-                      <label className="ops-field ops-field--wide">
-                        <span>Deterministic Tool (capabilityRef) *</span>
-                        <select
-                          value={taskT0CapabilityInput}
-                          onChange={(e) => {
-                            const nextTool = e.target.value as OpsT0ToolName;
-                            setCreateTaskError(null);
-                            setTaskT0CapabilityInput(nextTool);
-                            setTaskT0ArgsJsonInput(OPS_T0_TOOL_DEFAULT_ARGS[nextTool]);
-                          }}
-                        >
-                          <option value="text.dedupe_lines">text.dedupe_lines</option>
-                          <option value="text.analyze_sources">text.analyze_sources</option>
-                        </select>
-                      </label>
-                      <label className="ops-field ops-field--full">
-                        <span>Tool Arguments JSON *</span>
-                        <textarea
-                          className="ops-mono-input"
-                          rows={4}
-                          value={taskT0ArgsJsonInput}
-                          onChange={(e) => {
-                            setCreateTaskError(null);
-                            setTaskT0ArgsJsonInput(e.target.value);
-                          }}
-                          placeholder='{"text":"line1\nline1\nline2"}'
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  {createTaskError !== null && (
-                    <div className="ops-banner ops-banner--danger ops-field--full" role="alert">
-                      <div className="ops-banner-body">{createTaskError}</div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setCreateTaskError(null)}
-                      >
-                        Dismiss
-                      </Button>
-                    </div>
-                  )}
-                </form>
-
                 {overview.tasks.length === 0 ? (
                   <EmptyState
                     compact
                     title="暂无任务"
-                    description="No tasks created yet. 使用上方快捷表单创建 T0–T5 任务。"
+                    description="No tasks created yet. 使用下方快捷表单创建 T0–T5 任务。"
                   />
                 ) : (
-                  <div className="ops-table-wrap scroll-x">
+                  <div className="ops-table-wrap scroll-x" data-testid="ops-tasks-table">
                     <table className="ops-table">
                       <thead>
                         <tr>
@@ -2292,6 +2184,115 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                     </table>
                   </div>
                 )}
+
+                <form
+                  className="ops-form-row"
+                  data-testid="ops-create-task-form"
+                  onSubmit={(e) => void handleCreateTask(e)}
+                >
+                  <label className="ops-field ops-field--wide">
+                    <span>Task Title</span>
+                    <input
+                      type="text"
+                      placeholder="Create task title..."
+                      value={taskTitleInput}
+                      onChange={(e) => setTaskTitleInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="ops-field ops-field--wide">
+                    <span>Goal</span>
+                    <input
+                      type="text"
+                      placeholder="Optional goal..."
+                      value={taskGoalInput}
+                      onChange={(e) => setTaskGoalInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="ops-field">
+                    <span>Step Key</span>
+                    <input
+                      type="text"
+                      value={taskStepKeyInput}
+                      onChange={(e) => setTaskStepKeyInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="ops-field">
+                    <span>Tier</span>
+                    <select
+                      value={taskTierInput}
+                      onChange={(e) => {
+                        setCreateTaskError(null);
+                        setTaskTierInput(e.target.value as TaskTier);
+                      }}
+                    >
+                      <option value="T0">T0 (Tool)</option>
+                      <option value="T1">T1</option>
+                      <option value="T2">T2</option>
+                      <option value="T3">T3</option>
+                      <option value="T4">T4</option>
+                      <option value="T5">T5</option>
+                    </select>
+                  </label>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      busyAction ||
+                      isGuardBlocked ||
+                      taskTitleInput.trim().length === 0 ||
+                      (taskTierInput === 'T0' && taskT0CapabilityInput.trim().length === 0)
+                    }
+                  >
+                    Create Task
+                  </Button>
+
+                  {taskTierInput === 'T0' && (
+                    <div className="ops-t0-box">
+                      <label className="ops-field ops-field--wide">
+                        <span>Deterministic Tool (capabilityRef) *</span>
+                        <select
+                          value={taskT0CapabilityInput}
+                          onChange={(e) => {
+                            const nextTool = e.target.value as OpsT0ToolName;
+                            setCreateTaskError(null);
+                            setTaskT0CapabilityInput(nextTool);
+                            setTaskT0ArgsJsonInput(OPS_T0_TOOL_DEFAULT_ARGS[nextTool]);
+                          }}
+                        >
+                          <option value="text.dedupe_lines">text.dedupe_lines</option>
+                          <option value="text.analyze_sources">text.analyze_sources</option>
+                        </select>
+                      </label>
+                      <label className="ops-field ops-field--full">
+                        <span>Tool Arguments JSON *</span>
+                        <textarea
+                          className="ops-mono-input"
+                          rows={4}
+                          value={taskT0ArgsJsonInput}
+                          onChange={(e) => {
+                            setCreateTaskError(null);
+                            setTaskT0ArgsJsonInput(e.target.value);
+                          }}
+                          placeholder='{"text":"line1\nline1\nline2"}'
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {createTaskError !== null && (
+                    <div className="ops-banner ops-banner--danger ops-field--full" role="alert">
+                      <div className="ops-banner-body">{createTaskError}</div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setCreateTaskError(null)}
+                      >
+                        Dismiss
+                      </Button>
+                    </div>
+                  )}
+                </form>
               </section>
             </>
           )}

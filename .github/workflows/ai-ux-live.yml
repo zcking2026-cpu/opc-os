@@ -11,11 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       goal:
-        description: 'AI Browser UX exploration goal to execute (all runs Goals A-G sequentially)'
+        description: 'AI Browser UX exploration goal set (core=A-G 16-route contract, deep=H-K deep ops/business flows, all=A-K, or single goal A-K)'
         required: true
         type: choice
-        default: 'all'
+        default: 'core'
         options:
+          - 'core'
+          - 'deep'
           - 'all'
           - 'A'
           - 'B'
@@ -24,6 +26,10 @@ on:
           - 'E'
           - 'F'
           - 'G'
+          - 'H'
+          - 'I'
+          - 'J'
+          - 'K'
       model:
         description: 'Live multimodal model ID from the configured Magpie catalog'
         required: true
@@ -246,7 +252,7 @@ jobs:
           TRIMMED_MAX_BUDGET="${TRIMMED_MAX_BUDGET%"${TRIMMED_MAX_BUDGET##*[![:space:]]}"}"
           if [ -n "$TRIMMED_MAX_BUDGET" ]; then
             BUDGET_DISPLAY="${TRIMMED_MAX_BUDGET}"
-          elif [ "$LIVE_GOAL" = "all" ]; then
+          elif [ "$LIVE_GOAL" = "core" ] || [ "$LIVE_GOAL" = "deep" ] || [ "$LIVE_GOAL" = "all" ]; then
             BUDGET_DISPLAY="2000000 (CLI default for multi-goal)"
           else
             BUDGET_DISPLAY="500000 (CLI default for single-goal)"

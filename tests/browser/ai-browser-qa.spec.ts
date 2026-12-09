@@ -24,6 +24,7 @@ import {
 import { AgentHarness, type ExecutionProfileCandidate } from '../../packages/runtime/src/index.js';
 import { nonNegativeMicroUsd } from '../../packages/shared/src/index.js';
 import {
+  computePngSha256Hex,
   parseAccessibilitySnapshotElements,
   parseSnapshotPageInfo,
   runAiBrowserQaSession,
@@ -159,14 +160,23 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
         const diskPngBytes = await readFile(page.screenshotPath!);
         expect(diskPngBytes.byteLength).toBe(matchingSavedShot!.byteLength);
         expect(diskPngBytes.subarray(0, 8).equals(pngMagic)).toBe(true);
+        const expectedDiskSha = computePngSha256Hex(diskPngBytes);
+        expect(matchingSavedShot?.sha256).toBe(expectedDiskSha);
+        expect(page.screenshotSha256).toBe(expectedDiskSha);
       }
 
-      // F-003 / 5.2-B F-006: Portable forward-slash paths across screenshots, findings, and emitted trace files
+      // F-003 / 5.2-B F-006 / 5.3.1 F-006: Portable paths + independent review ledger artifacts
       expect(result.savedScreenshots.length).toBeGreaterThanOrEqual(4);
       expect(result.savedScreenshots.every((s) => !s.path.includes('\\'))).toBe(true);
+      expect(result.findingReview?.reviewerType).toBe('deterministic-evidence-auditor');
+      expect(result.verifiedFindings).toEqual(result.findings);
+      expect(existsSync(join(outDir, 'ai-ux-reviewed-findings.json'))).toBe(true);
+      expect(existsSync(join(outDir, 'ai-ux-reviewed-findings.md'))).toBe(true);
       for (const finding of result.findings) {
         expect(finding.evidenceCallIds.length).toBeGreaterThanOrEqual(1);
+        expect(typeof finding.snapshotCallId).toBe('string');
         expect(typeof finding.screenshotCallId).toBe('string');
+        expect(finding.screenshotSha256).toMatch(/^[0-9a-f]{64}$/);
         expect(finding.screenshotPath).not.toBeNull();
         expect(finding.screenshotPath).not.toContain('\\');
       }
@@ -844,12 +854,25 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       return '';
     };
 
-    const extractScreenshotCallId = (bodyJson: IncomingRequestBody): string | null => {
+    const extractLedgerEntry = (
+      bodyJson: IncomingRequestBody,
+    ): {
+      readonly screenshotCallId: string;
+      readonly snapshotCallId: string;
+      readonly screenshotSha256: string;
+    } | null => {
       for (const msg of bodyJson.messages ?? []) {
         const text = stringifyMessageContent(msg.content);
-        const m = /MCP callId\(s\):\s*([^\s.,]+)/.exec(text);
-        if (m?.[1]) {
-          return m[1];
+        const m =
+          /screenshotCallId="([^"]+)"\s*\|\s*page="[^"]+"\s*\|\s*hashRoute="[^"]+"\s*\|\s*routeId="[^"]+"\s*\|\s*viewport="[^"]+"\s*\|\s*snapshotCallId="([^"]+)"\s*\|\s*screenshotSha256="([0-9a-f]{64})"/i.exec(
+            text,
+          );
+        if (m?.[1] && m[2] && m[3]) {
+          return {
+            screenshotCallId: m[1],
+            snapshotCallId: m[2],
+            screenshotSha256: m[3],
+          };
         }
       }
       return null;
@@ -947,13 +970,13 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
               args: {},
             };
           } else {
-            const shotCallId = extractScreenshotCallId(parsedBody);
+            const ledgerEntry = extractLedgerEntry(parsedBody);
             decision = {
               type: 'complete',
               summary: 'Live vision pass completed after snapshot, click, and screenshot evidence.',
               outputText: JSON.stringify({
                 findings:
-                  shotCallId !== null
+                  ledgerEntry !== null
                     ? [
                         {
                           id: 'LIVE-UX-01',
@@ -962,12 +985,16 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
                           criterion: '首屏导航与任务页跳转清晰度',
                           severity: 'P2',
                           summary:
-                            '实机视觉巡检通过 snapshot->click 跳转至我的任务页面并记录证据截图。',
-                          userAction: '在工作台首页点击左侧导航「我的任务」并查看任务列表页',
-                          expectedBehavior: '平滑进入我的任务页面并清晰展示筛选栏与任务卡片',
-                          actualBehavior: '页面正常跳转至我的任务视图，记录视觉巡检基线',
-                          evidenceCallIds: [shotCallId],
-                          screenshotCallId: shotCallId,
+                            '实机视觉巡检通过 snapshot->click 跳转至我的任务页面并记录缺少批量导出入口的证据截图。',
+                          userAction: '静态查看我的任务页面顶部操作栏',
+                          expectedBehavior:
+                            '「新建 AI 工作委托」工具栏旁应提供清晰的辅助操作说明与快捷入口。',
+                          actualBehavior:
+                            '我的任务页面展示了「新建 AI 工作委托」按钮，但缺少「批量导出任务」操作入口。',
+                          evidenceCallIds: [ledgerEntry.screenshotCallId],
+                          snapshotCallId: ledgerEntry.snapshotCallId,
+                          screenshotCallId: ledgerEntry.screenshotCallId,
+                          screenshotSha256: ledgerEntry.screenshotSha256,
                         },
                       ]
                     : [],
@@ -981,7 +1008,7 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
             args: {},
           };
         } else {
-          const shotCallId = extractScreenshotCallId(parsedBody);
+          const ledgerEntry = extractLedgerEntry(parsedBody);
           if (activeScenario === 'missing-usage-final-turn') {
             includeUsage = false;
           } else if (activeScenario === 'inflated-usage-overage') {
@@ -993,7 +1020,7 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
             summary: 'Live vision pass completed with screenshot evidence.',
             outputText: JSON.stringify({
               findings:
-                shotCallId !== null
+                ledgerEntry !== null
                   ? [
                       {
                         id: 'LIVE-UX-01',
@@ -1002,11 +1029,13 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
                         criterion: '首屏导航清晰度',
                         severity: 'P2',
                         summary: '实机视觉巡检确认工作台首页完成渲染并记录证据截图。',
-                        userAction: '打开工作台首页并检查首屏导航与核心输入框',
-                        expectedBehavior: '清晰展示工作台导航与任务交办入口',
-                        actualBehavior: '首页正常渲染并完成截图留证',
-                        evidenceCallIds: [shotCallId],
-                        screenshotCallId: shotCallId,
+                        userAction: '静态查看工作台首页并检查首屏导航与核心输入框',
+                        expectedBehavior: '工作台首页应清晰展示导航与任务交办入口',
+                        actualBehavior: '工作台首页展示核心导航「我的任务」与任务输入区域',
+                        evidenceCallIds: [ledgerEntry.screenshotCallId],
+                        snapshotCallId: ledgerEntry.snapshotCallId,
+                        screenshotCallId: ledgerEntry.screenshotCallId,
+                        screenshotSha256: ledgerEntry.screenshotSha256,
                       },
                     ]
                   : [],
@@ -1058,6 +1087,8 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       expect(capturedValidTurn1Prompt).toContain('mcp.qa_browser.browser_navigate');
       expect(capturedValidTurn1Prompt).toContain('mcp.qa_browser.browser_take_screenshot');
       expect(capturedValidTurn1Prompt).toContain('"screenshotCallId":string');
+      expect(capturedValidTurn1Prompt).toContain('"snapshotCallId":string');
+      expect(capturedValidTurn1Prompt).toContain('"screenshotSha256":string');
 
       const descriptorMarker = "matching each tool's inputSchema): ";
       const markerIdx = capturedValidTurn1Prompt.indexOf(descriptorMarker);
@@ -1101,9 +1132,14 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       expect(validResult.mode).toBe('live-multimodal');
       expect(validResult.savedScreenshots.length).toBeGreaterThanOrEqual(1);
       expect(validResult.findings).toHaveLength(1);
+      expect(validResult.verifiedFindings).toHaveLength(1);
+      expect(validResult.findingReview?.rejectedFindings).toHaveLength(0);
       expect(validResult.findings[0]?.id).toBe('LIVE-UX-01');
       expect(validResult.findings[0]?.screenshotCallId).toBe(validResult.savedScreenshots[0]?.callId);
+      expect(validResult.findings[0]?.screenshotSha256).toBe(validResult.savedScreenshots[0]?.sha256);
       expect(validResult.findings[0]?.screenshotPath).toBe(validResult.savedScreenshots[0]?.path);
+      expect(existsSync(join(outDirValid, 'ai-ux-reviewed-findings.json'))).toBe(true);
+      expect(existsSync(join(outDirValid, 'ai-ux-reviewed-findings.md'))).toBe(true);
 
       // 2. Live completion with 0 screenshots fails closed (VALIDATION_ERROR)
       activeScenario = 'zero-screenshots';
@@ -1392,8 +1428,13 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
     type MultiPageScenario = 'distinct-multi-page' | 'cross-page-borrow';
     let scenario: MultiPageScenario = 'distinct-multi-page';
     let turn = 0;
-    let homeShotCallId: string | null = null;
-    let tasksShotCallId: string | null = null;
+    interface LedgerShotMeta {
+      readonly screenshotCallId: string;
+      readonly snapshotCallId: string;
+      readonly screenshotSha256: string;
+    }
+    let homeShotMeta: LedgerShotMeta | null = null;
+    let tasksShotMeta: LedgerShotMeta | null = null;
     let discoveredTasksLinkRef: string | null = null;
 
     interface SseRequestBody {
@@ -1419,20 +1460,38 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       return '';
     };
 
-    const extractLedgerShotIds = (body: SseRequestBody): {
-      readonly homeId: string | null;
-      readonly tasksId: string | null;
+    const extractLedgerShots = (body: SseRequestBody): {
+      readonly home: LedgerShotMeta | null;
+      readonly tasks: LedgerShotMeta | null;
     } => {
-      let foundHome: string | null = null;
-      let foundTasks: string | null = null;
+      let foundHome: LedgerShotMeta | null = null;
+      let foundTasks: LedgerShotMeta | null = null;
       for (const msg of body.messages ?? []) {
         const text = extractTextFromContent(msg.content);
-        const homeMatch = /screenshotCallId="([^"]+)"\s*\|\s*page="#\/home"/.exec(text);
-        if (homeMatch?.[1]) foundHome = homeMatch[1];
-        const tasksMatch = /screenshotCallId="([^"]+)"\s*\|\s*page="#\/tasks"/.exec(text);
-        if (tasksMatch?.[1]) foundTasks = tasksMatch[1];
+        const homeMatch =
+          /screenshotCallId="([^"]+)"\s*\|\s*page="#\/home"\s*\|\s*hashRoute="[^"]+"\s*\|\s*routeId="[^"]+"\s*\|\s*viewport="[^"]+"\s*\|\s*snapshotCallId="([^"]+)"\s*\|\s*screenshotSha256="([0-9a-f]{64})"/i.exec(
+            text,
+          );
+        if (homeMatch?.[1] && homeMatch[2] && homeMatch[3]) {
+          foundHome = {
+            screenshotCallId: homeMatch[1],
+            snapshotCallId: homeMatch[2],
+            screenshotSha256: homeMatch[3],
+          };
+        }
+        const tasksMatch =
+          /screenshotCallId="([^"]+)"\s*\|\s*page="#\/tasks"\s*\|\s*hashRoute="[^"]+"\s*\|\s*routeId="[^"]+"\s*\|\s*viewport="[^"]+"\s*\|\s*snapshotCallId="([^"]+)"\s*\|\s*screenshotSha256="([0-9a-f]{64})"/i.exec(
+            text,
+          );
+        if (tasksMatch?.[1] && tasksMatch[2] && tasksMatch[3]) {
+          foundTasks = {
+            screenshotCallId: tasksMatch[1],
+            snapshotCallId: tasksMatch[2],
+            screenshotSha256: tasksMatch[3],
+          };
+        }
       }
-      return { homeId: foundHome, tasksId: foundTasks };
+      return { home: foundHome, tasks: foundTasks };
     };
 
     const extractLastToolText = (body: SseRequestBody): string => {
@@ -1467,9 +1526,9 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       req.on('end', () => {
         turn += 1;
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as SseRequestBody;
-        const ledgerIds = extractLedgerShotIds(body);
-        if (ledgerIds.homeId !== null) homeShotCallId = ledgerIds.homeId;
-        if (ledgerIds.tasksId !== null) tasksShotCallId = ledgerIds.tasksId;
+        const ledgerShots = extractLedgerShots(body);
+        if (ledgerShots.home !== null) homeShotMeta = ledgerShots.home;
+        if (ledgerShots.tasks !== null) tasksShotMeta = ledgerShots.tasks;
 
         let decision: Record<string, unknown>;
         if (turn === 1) {
@@ -1524,10 +1583,13 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
             args: {},
           };
         } else {
-          const citedShotId =
+          const citedShot =
             scenario === 'cross-page-borrow'
-              ? (homeShotCallId ?? tasksShotCallId ?? 'missing')
-              : (tasksShotCallId ?? 'missing');
+              ? (homeShotMeta ?? tasksShotMeta)
+              : tasksShotMeta;
+          const citedShotId = citedShot?.screenshotCallId ?? 'missing';
+          const citedSnapId = citedShot?.snapshotCallId ?? 'missing';
+          const citedSha256 = citedShot?.screenshotSha256 ?? '0'.repeat(64);
           decision = {
             type: 'complete',
             summary: 'Completed multi-page live exploration across Home and Tasks.',
@@ -1543,12 +1605,14 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
                   viewport: '1440x900',
                   criterion: '任务列表页信息密度与可读性',
                   severity: 'P2',
-                  summary: '任务列表卡片状态标签间距偏紧凑。',
-                  userAction: '从工作台首页点击「我的任务」进入任务列表页',
-                  expectedBehavior: '任务卡片与筛选栏层次清晰',
-                  actualBehavior: '筛选栏与列表卡片首行间距偏紧凑',
+                  summary: '任务列表页顶部操作栏缺少「批量导出任务」快捷入口。',
+                  userAction: '静态查看我的任务页面顶部操作栏',
+                  expectedBehavior: '「新建 AI 工作委托」工具栏旁应提供清晰的辅助操作说明与快捷入口。',
+                  actualBehavior: '我的任务页面展示了「新建 AI 工作委托」按钮，但缺少「批量导出任务」操作入口。',
                   evidenceCallIds: [citedShotId],
+                  snapshotCallId: citedSnapId,
                   screenshotCallId: citedShotId,
+                  screenshotSha256: citedSha256,
                 },
               ],
             }),
@@ -1602,8 +1666,8 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       // 1. Multi-page distinct bracketed screenshots + Post-Claim Worker Ticker
       scenario = 'distinct-multi-page';
       turn = 0;
-      homeShotCallId = null;
-      tasksShotCallId = null;
+      homeShotMeta = null;
+      tasksShotMeta = null;
       discoveredTasksLinkRef = null;
 
       // Capture images through a fresh isolated app when testing distinct multi-page + ticker
@@ -1620,9 +1684,9 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
 
       expect(distinctResult.mode).toBe('live-multimodal');
       expect(distinctResult.harnessStatus).toBe('SUBMITTED_FOR_VERIFICATION');
-      expect(homeShotCallId).not.toBeNull();
-      expect(tasksShotCallId).not.toBeNull();
-      expect(homeShotCallId).not.toBe(tasksShotCallId);
+      expect(homeShotMeta).not.toBeNull();
+      expect(tasksShotMeta).not.toBeNull();
+      expect(homeShotMeta!.screenshotCallId).not.toBe(tasksShotMeta!.screenshotCallId);
 
       const boundHomePage = distinctResult.observedPages.find(
         (p) => p.routeId === 'home' && p.screenshotCallId !== null,
@@ -1634,29 +1698,34 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       expect(boundTasksPage).toBeDefined();
       expect(boundHomePage?.bindingConfidence).toBe('bracketed');
       expect(boundTasksPage?.bindingConfidence).toBe('bracketed');
-      expect(boundHomePage?.screenshotCallId).toBe(homeShotCallId);
-      expect(boundTasksPage?.screenshotCallId).toBe(tasksShotCallId);
+      expect(boundHomePage?.screenshotCallId).toBe(homeShotMeta!.screenshotCallId);
+      expect(boundTasksPage?.screenshotCallId).toBe(tasksShotMeta!.screenshotCallId);
       expect(boundHomePage?.screenshotPath).not.toBe(boundTasksPage?.screenshotPath);
       expect(distinctResult.findings).toHaveLength(1);
-      expect(distinctResult.findings[0]?.screenshotCallId).toBe(tasksShotCallId);
+      expect(distinctResult.verifiedFindings).toHaveLength(1);
+      expect(distinctResult.findings[0]?.screenshotCallId).toBe(tasksShotMeta!.screenshotCallId);
+      expect(distinctResult.findings[0]?.screenshotSha256).toBe(tasksShotMeta!.screenshotSha256);
 
-      // 2. Cross-page screenshot borrowing (citing Home's screenshotCallId for a Tasks finding) MUST fail closed!
+      // 2. Cross-page screenshot borrowing (citing Home's screenshotCallId for a Tasks finding) MUST be
+      //    rejected by the independent review gate into rejectedFindings without aborting artifacts!
       scenario = 'cross-page-borrow';
       turn = 0;
-      homeShotCallId = null;
-      tasksShotCallId = null;
+      homeShotMeta = null;
+      tasksShotMeta = null;
       discoveredTasksLinkRef = null;
-      await expect(
-        runAiBrowserQaSession({
-          outputDir: outDirBorrow,
-          liveVision: true,
-          liveModelBaseUrl: liveBaseUrl,
-        }),
-      ).rejects.toMatchObject({
-        name: 'OpcError',
-        code: 'VALIDATION_ERROR',
-        message: expect.stringMatching(/cross-page\/cross-task/i),
+      const borrowResult = await runAiBrowserQaSession({
+        outputDir: outDirBorrow,
+        liveVision: true,
+        liveModelBaseUrl: liveBaseUrl,
       });
+      expect(borrowResult.verifiedFindings).toHaveLength(0);
+      expect(borrowResult.findings).toHaveLength(0);
+      expect(borrowResult.findingReview?.rejectedFindings).toHaveLength(1);
+      expect(
+        borrowResult.findingReview?.rejectedFindings[0]?.rejectionReasons.join(' | '),
+      ).toMatch(/cross-page\/cross-task/i);
+      expect(existsSync(join(outDirBorrow, 'ai-ux-reviewed-findings.json'))).toBe(true);
+      expect(existsSync(join(outDirBorrow, 'ai-ux-reviewed-findings.md'))).toBe(true);
 
       // 3. Verify post-claim worker ticker advances productTask to VERIFYING while qaStepId retains RUNNING lease
       const qaControlTask = await createTask(appWithProductTask.bus, {

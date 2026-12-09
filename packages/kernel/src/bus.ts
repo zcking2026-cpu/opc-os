@@ -587,7 +587,37 @@ export class CommandBus {
     // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
     let effectiveCompanyStopped = guard.stopped;
     let blockedByReadOnly = false;
-    if (!effectiveCompanyStopped) {
+    const payloadAction =
+      typeof req.payload === 'object' && req.payload !== null
+        ? (req.payload as Record<string, unknown>)['action']
+        : undefined;
+    const isReservationCleanup =
+      req.command === 'RouteOrgRequest' &&
+      (payloadAction === 'release_reservation' || payloadAction === 'cancel_queued_ticket');
+
+    if (effectiveCompanyStopped) {
+      if (isReservationCleanup && !guard.fencedSourcePermanently && !guard.requiresDrRearm) {
+        const regRes = await client.query<{ readonly exists: string | null }>(
+          `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+        );
+        if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+          const safeStopRes = await client.query<{ readonly degradation_tier: string }>(
+            `SELECT degradation_tier
+             FROM opc.provider_continuity_plan
+             WHERE company_id = $1
+               AND degradation_tier = 'SAFE_STOP'
+             LIMIT 1`,
+            [validCompanyId],
+          );
+          if (safeStopRes.rows.length > 0) {
+            // Production SAFE_STOP sets company_guard.stopped = true via enforceSafeStopGuardInTx;
+            // allow authorized release_reservation/cancel_queued_ticket cleanup while preserving
+            // tx.guard.stopped = true (0 queued promotions) and all RBAC/tenant/fencing checks.
+            effectiveCompanyStopped = false;
+          }
+        }
+      }
+    } else {
       const regRes = await client.query<{ readonly exists: string | null }>(
         `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
       );
@@ -601,28 +631,22 @@ export class CommandBus {
         );
         const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
         const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
-        const payloadAction =
-          typeof req.payload === 'object' && req.payload !== null
-            ? (req.payload as Record<string, unknown>)['action']
-            : undefined;
-        const isReleaseReservationCleanup =
-          req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
 
         if (hasSafeStop) {
           // SAFE_STOP mirrors guard.stopped = true under COMMAND_POLICY_REGISTRY
           // (allowing QueryAuthorizedView, StopCompany, RearmCompany, ReconcileFact, SettleUsage,
-          // plus release_reservation cleanup; PublishCapability is NOT permitted under SAFE_STOP).
-          if (!isReleaseReservationCleanup) {
+          // plus release_reservation/cancel_queued_ticket cleanup; PublishCapability is NOT permitted under SAFE_STOP).
+          if (!isReservationCleanup) {
             effectiveCompanyStopped = true;
           }
         } else if (hasReadOnly) {
-          // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation cleanup,
+          // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation/cancel_queued_ticket cleanup,
           // and human/service transition_degradation_tier recovery out of READ_ONLY.
           const isReadOnlyAllowedRecovery =
             actor.kind !== 'agent' &&
             (req.command === 'RouteOrgRequest' || req.command === 'PublishCapability') &&
             payloadAction === 'transition_degradation_tier';
-          if (!isReleaseReservationCleanup && !isReadOnlyAllowedRecovery) {
+          if (!isReservationCleanup && !isReadOnlyAllowedRecovery) {
             effectiveCompanyStopped = true;
             blockedByReadOnly = true;
           }

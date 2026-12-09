@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
@@ -32,12 +32,15 @@ import {
 import {
   ALL_AI_QA_GOAL_IDS,
   ALL_NAMED_QA_ROUTES,
+  CORE_AI_QA_GOAL_IDS,
+  DEEP_AI_QA_GOAL_IDS,
   DEFAULT_MULTI_GOAL_MAX_BUDGET_MICRO_USD,
   DEFAULT_SINGLE_GOAL_MAX_BUDGET_MICRO_USD,
   assertAllObservedPagesVerifiedWithScreenshots,
   buildQaMcpIsolationPolicy,
   classifyObservedPageCoverageRoute,
   computeNormalizedMainContentHash,
+  computePngSha256Hex,
   correlateLiveObservedPagesAndScreenshots,
   createScopedExternalMcpFetchFn,
   doesFindingPageMatchBoundScreenshot,
@@ -45,22 +48,27 @@ import {
   evaluateDeterministicSnapshotUxRules,
   extractAiBrowserQaSessionAccounting,
   formatDiscoveredToolDescriptorsForPrompt,
+  formatObservationLedgerForPrompt,
   isVerifiedGeneralInboxHubSnapshot,
   parseAccessibilitySnapshotElements,
   parseAiBrowserQaCliArgs,
   parseAndValidateLiveQaOutput,
   parseRouterFaithfulPageIdentity,
   parseSnapshotPageInfo,
+  reviewQaFindingsIndependently,
   runAiBrowserQaSession,
   runAiBrowserQaSuite,
   startEphemeralLoopbackMcpServer,
   toPortablePath,
   verifyObservedRouteMainContent,
   wrapAiBrowserQaSessionError,
+  writeReviewedFindingsArtifacts,
   type AiBrowserQaRunResult,
   type BoundQaScreenshot,
+  type CoreAiQaGoalId,
   type ObservedQaRouteId,
   type ObservedVisitedPage,
+  type SavedQaScreenshot,
 } from '../../scripts/ai-browser-qa.js';
 import {
   findActionableRecoveryControlInMainView,
@@ -68,13 +76,21 @@ import {
   hasRealOpsExecutionOperatingData,
   hasValidCanonicalHashRouteShape,
   verifyGoalADeliverableUiEvidence,
+  verifyGoalADeliverablesPreviewControlsUi,
   verifyGoalBPostAnswerUi,
+  verifyGoalCApprovalHistoryUi,
   verifyGoalDUiEvidence,
+  verifyGoalEFixSurfacesUi,
   verifyGoalEUiEvidence,
   verifyGoalFCapabilitiesUiEvidence,
+  verifyGoalFEvolutionEmptyGuidanceUi,
   verifyGoalGPostRevisionUi,
   verifyGoalGRevisionState,
   verifyGoalGStateAndUi,
+  verifyGoalHStateAndUi,
+  verifyGoalIRecoveryStateAndUi,
+  verifyGoalJStateAndUi,
+  verifyGoalKStateAndUi,
   type BoundPageWithText,
 } from '../../scripts/ai-browser-qa-goals.js';
 import { startLoopbackAllowlistProxy } from '../browser/fixtures/loopback-proxy.js';
@@ -3115,7 +3131,7 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       tokenLeaked: false,
     });
 
-    const fullRouteSplit: Readonly<Record<(typeof ALL_AI_QA_GOAL_IDS)[number], readonly ObservedQaRouteId[]>> = {
+    const fullRouteSplit: Readonly<Record<CoreAiQaGoalId, readonly ObservedQaRouteId[]>> = {
       A: ['home', 'conversations', 'conversation-thread', 'tasks', 'task-detail', 'deliverables', 'settings'],
       B: ['home', 'approvals'],
       C: ['approvals', 'ops-governance'],
@@ -3126,18 +3142,18 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
     };
 
     try {
-      // 1. Full 7/7 goals + 16/16 routes within invocation budget -> PASSED + decreasing remaining budget passed to each goal
+      // 1. Full 7/7 core goals + 16/16 routes within invocation budget -> PASSED + decreasing remaining budget passed to each goal
       const observedBudgetsPassed: bigint[] = [];
       const passSuite = await runAiBrowserQaSuite({
         outputDir: outDirPass,
-        goals: ALL_AI_QA_GOAL_IDS,
+        goals: CORE_AI_QA_GOAL_IDS,
         liveVision: true,
         maxBudgetMicroUsd: 700_000n,
         runSingleSession: async (opts) => {
           observedBudgetsPassed.push(opts.maxBudgetMicroUsd ?? 0n);
           return makeFakeResult({
             goalId: opts.goalId!,
-            routes: fullRouteSplit[opts.goalId!],
+            routes: fullRouteSplit[opts.goalId as CoreAiQaGoalId],
             spendMicroUsd: '50000',
           });
         },
@@ -3162,16 +3178,16 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       const summaryMd = await readFile(join(outDirPass, 'ai-ux-suite-summary.md'), 'utf8');
       expect(summaryMd).toContain('16/16');
 
-      // 2. 7/7 goals pass individually, but 1 route ('ops-system') is missing -> --goal=all MUST be FAILED
+      // 2. 7/7 core goals pass individually, but 1 route ('ops-system') is missing -> --goal=core MUST be FAILED
       const missingSuite = await runAiBrowserQaSuite({
         outputDir: outDirMissingRoute,
-        goals: ALL_AI_QA_GOAL_IDS,
+        goals: CORE_AI_QA_GOAL_IDS,
         liveVision: true,
         maxBudgetMicroUsd: 700_000n,
         runSingleSession: async (opts) =>
           makeFakeResult({
             goalId: opts.goalId!,
-            routes: fullRouteSplit[opts.goalId!].filter((r) => r !== 'ops-system'),
+            routes: fullRouteSplit[opts.goalId as CoreAiQaGoalId].filter((r) => r !== 'ops-system'),
             spendMicroUsd: '20000',
           }),
       });
@@ -4500,9 +4516,9 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       matchedLandmark: 'region "AI 对话工作区"',
     };
 
-    // Remaining 14 non-conversation routes across Goals A..G
+    // Remaining 14 non-conversation routes across Core Goals A..G
     const nonConversationRoutesByGoal: Readonly<
-      Record<(typeof ALL_AI_QA_GOAL_IDS)[number], readonly ObservedQaRouteId[]>
+      Record<CoreAiQaGoalId, readonly ObservedQaRouteId[]>
     > = {
       A: ['home', 'tasks', 'task-detail', 'deliverables'],
       B: ['home', 'approvals', 'settings'],
@@ -4520,11 +4536,11 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       // Negative: ONLY general inbox hub captured (after redirect) -> conversations=YES, conversation-thread=NO (15/16, FAILED)
       const hubOnlySuite = await runAiBrowserQaSuite({
         outputDir: outDirHubOnly,
-        goals: ALL_AI_QA_GOAL_IDS,
+        goals: CORE_AI_QA_GOAL_IDS,
         liveVision: true,
         maxBudgetMicroUsd: 500_000n,
         runSingleSession: async (opts) => {
-          const gid = opts.goalId!;
+          const gid = opts.goalId as CoreAiQaGoalId;
           const basePages = nonConversationRoutesByGoal[gid].map((r, i) =>
             makeGenericPage(gid, r, i),
           );
@@ -4556,11 +4572,11 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       // Positive: BOTH general inbox hub (shot-hub) AND concrete task thread (shot-task) -> distinct screenshotCallIds & 16/16 PASSED
       const bothSuite = await runAiBrowserQaSuite({
         outputDir: outDirHubAndTask,
-        goals: ALL_AI_QA_GOAL_IDS,
+        goals: CORE_AI_QA_GOAL_IDS,
         liveVision: true,
         maxBudgetMicroUsd: 500_000n,
         runSingleSession: async (opts) => {
-          const gid = opts.goalId!;
+          const gid = opts.goalId as CoreAiQaGoalId;
           const basePages = nonConversationRoutesByGoal[gid].map((r, i) =>
             makeGenericPage(gid, r, i),
           );
@@ -6519,6 +6535,3034 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       });
       expect(archivedRes.passed).toBe(true);
       expect(archivedRes.matchedPageKey).toBe('#/ops/capabilities');
+    }
+  });
+});
+
+describe('Batch 5.3.1 Track 2 — Independent Finding Review Gate (F-006/F-007), Goal Separation (F-009) & Deep Goals H-K', () => {
+  const validPngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+
+  const makeRecordedCall = (
+    overrides: Partial<RecordedMcpCallEntry> & {
+      readonly callId: string;
+      readonly toolName: string;
+    },
+  ): RecordedMcpCallEntry => ({
+    arguments: {},
+    durationMs: 12,
+    outerIsError: false,
+    remoteIsError: false,
+    rejectedByPolicy: false,
+    thrownError: null,
+    capturedImageCount: 0,
+    outputText: '',
+    ...overrides,
+  });
+
+  it('computes capture-time SHA-256 and propagates screenshotSha256 across correlation, ObservedVisitedPage, and observation ledger (F-006)', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'opc-qa-sha-ledger-'));
+    try {
+      const pngPath = join(tmpDir, 'qa-shot-01-models.png');
+      await writeFile(pngPath, validPngBytes);
+      const expectedSha = computePngSha256Hex(validPngBytes);
+      expect(expectedSha).toMatch(/^[0-9a-f]{64}$/);
+
+      const modelsSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/models',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "模型与路由（Models & Routing）" [level=2] [ref=e2]',
+        '  - tab "Model Gateway Catalog" [selected] [ref=e3]',
+        '  - cell "Quality / Latency" [ref=e4]',
+      ].join('\n');
+
+      const recordedCalls: RecordedMcpCallEntry[] = [
+        makeRecordedCall({
+          callId: 'snap-models-1',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: modelsSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-models-1',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: modelsSnap,
+          postScreenshotSnapshotText: modelsSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(modelsSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(modelsSnap),
+        }),
+      ];
+
+      const corr = correlateLiveObservedPagesAndScreenshots({
+        recordedCalls,
+        savedScreenshots: [
+          {
+            callId: 'shot-models-1',
+            path: pngPath,
+            byteLength: validPngBytes.byteLength,
+            mimeType: 'image/png',
+            sha256: expectedSha,
+          },
+        ],
+        requireBracketedScreenshots: true,
+      });
+
+      const bound = corr.boundScreenshotsByCallId.get('shot-models-1');
+      expect(bound).toBeDefined();
+      expect(bound?.sha256).toBe(expectedSha);
+      expect(bound?.snapshotCallId).toBe('snap-models-1');
+      expect(corr.observedPages[0]?.screenshotSha256).toBe(expectedSha);
+
+      const ledger = formatObservationLedgerForPrompt(corr);
+      expect(ledger).toContain('screenshotCallId="shot-models-1"');
+      expect(ledger).toContain('snapshotCallId="snap-models-1"');
+      expect(ledger).toContain(`screenshotSha256="${expectedSha}"`);
+      expect(ledger).toContain('page="#/ops/models"');
+      expect(ledger).toContain('viewport="1440x900"');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('independently audits findings per-finding: verifies valid static/interactive findings, rejects tampered PNG/binding/malformed candidates without aborting siblings, and blocks contradicted F-007 DR drill claims', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'opc-qa-review-gate-'));
+    try {
+      const systemPngPath = join(tmpDir, 'qa-shot-system.png');
+      const capPngPath = join(tmpDir, 'qa-shot-cap.png');
+      const tamperedPngPath = join(tmpDir, 'qa-shot-tampered.png');
+      await writeFile(systemPngPath, validPngBytes);
+      await writeFile(capPngPath, Buffer.concat([validPngBytes, Buffer.from([0x01, 0x02])]));
+      await writeFile(tamperedPngPath, Buffer.concat([validPngBytes, Buffer.from([0xaa, 0xbb])]));
+
+      const systemSha = computePngSha256Hex(await readFile(systemPngPath));
+      const capSha = computePngSha256Hex(await readFile(capPngPath));
+      const staleRecordedTamperedSha = computePngSha256Hex(validPngBytes);
+
+      const systemSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/system',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "系统运维（System Operations）" [level=2] [ref=e2]',
+        '  - tab "Replay & DR Reliability" [selected] [ref=e2b]',
+        '  - paragraph [ref=e3]: No backups available (0 backups). Create a backup before executing DR drill.',
+        '  - button "Execute DR Drill" [ref=e4] [disabled]',
+        '  - button "Fence Old Site" [ref=e5]',
+      ].join('\n');
+
+      const capSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+        '- Page Title: OPC OS',
+        '- main [ref=e10]:',
+        '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2] [ref=e11]',
+        '  - button "展开工具" [ref=e12]',
+        '  - table [ref=e13]:',
+        '    - row "qa_health_ping read":',
+        '      - cell "qa_health_ping" [ref=e14]',
+        '      - cell "qa_list_sample_metrics" [ref=e15]',
+      ].join('\n');
+
+      const recordedCalls: RecordedMcpCallEntry[] = [
+        makeRecordedCall({
+          callId: 'nav-system',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/ops/system' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-system',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: systemSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-system',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: systemSnap,
+          postScreenshotSnapshotText: systemSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+        }),
+        makeRecordedCall({
+          callId: 'shot-tampered',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: systemSnap,
+          postScreenshotSnapshotText: systemSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+        }),
+        makeRecordedCall({
+          callId: 'nav-cap',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/ops/capabilities' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-cap-pre',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: capSnap,
+        }),
+        makeRecordedCall({
+          callId: 'click-expand-cap',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'e12', element: '展开工具' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-cap-post',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: capSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-cap',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: capSnap,
+          postScreenshotSnapshotText: capSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(capSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(capSnap),
+        }),
+      ];
+
+      const savedScreenshots = [
+        {
+          callId: 'shot-system',
+          path: systemPngPath,
+          byteLength: validPngBytes.byteLength,
+          mimeType: 'image/png' as const,
+          sha256: systemSha,
+        },
+        {
+          callId: 'shot-tampered',
+          path: tamperedPngPath,
+          byteLength: validPngBytes.byteLength + 2,
+          mimeType: 'image/png' as const,
+          sha256: staleRecordedTamperedSha,
+        },
+        {
+          callId: 'shot-cap',
+          path: capPngPath,
+          byteLength: validPngBytes.byteLength + 2,
+          mimeType: 'image/png' as const,
+          sha256: capSha,
+        },
+      ];
+
+      const rawCandidates: unknown[] = [
+        // 0. Valid static observation finding -> verifiedFindings
+        {
+          id: 'VALID-STATIC-01',
+          page: '#/ops/system',
+          viewport: '1440x900',
+          criterion: '高风险灾难恢复操作提示清晰度',
+          severity: 'P2',
+          summary: 'Fence Old Site 旁缺少显式脑裂影响提示。',
+          userAction: '静态检查 #/ops/system 页面 Replay & DR Reliability 子页按钮与提示文案',
+          expectedBehavior: 'Fence Old Site 按钮旁应清晰说明脑裂影响与风险警告。',
+          actualBehavior: 'Replay & DR Reliability 区域展示了 "Fence Old Site" 按钮，但缺少 "脑裂" 风险警告说明。',
+          evidenceCallIds: ['snap-system', 'shot-system'],
+          snapshotCallId: 'snap-system',
+          screenshotCallId: 'shot-system',
+          screenshotSha256: systemSha,
+        },
+        // 1. Valid interactive finding (real click on e12 "展开工具") -> verifiedFindings
+        {
+          id: 'VALID-INTERACTIVE-01',
+          page: '#/ops/capabilities',
+          viewport: '1440x900',
+          criterion: 'MCP 工具列表可读性与风险提示',
+          severity: 'P2',
+          summary: '展开外部 MCP 工具表后缺少中文风险分级说明。',
+          userAction: '点击「展开工具」查看外部 MCP 工具表',
+          expectedBehavior: '展开工具表后应对 qa_health_ping 和 qa_list_sample_metrics 提供中文风险与读写说明。',
+          actualBehavior: '点击「展开工具」后表格列出了 "qa_health_ping" 与 "qa_list_sample_metrics"，但未显示 "只读/写入风险" 中文说明。',
+          evidenceCallIds: ['click-expand-cap', 'snap-cap-post', 'shot-cap'],
+          snapshotCallId: 'snap-cap-post',
+          screenshotCallId: 'shot-cap',
+          screenshotSha256: capSha,
+        },
+        // 2. Malformed candidate (missing required fields) -> rejectedFindings without aborting run
+        {
+          id: 'MALFORMED-01',
+          page: '#/ops/system',
+        },
+        // 3. Tampered PNG on disk (SHA-256 mismatch) -> rejectedFindings
+        {
+          id: 'TAMPERED-PNG-01',
+          page: '#/ops/system',
+          viewport: '1440x900',
+          criterion: '完整性验证',
+          severity: 'P1',
+          summary: '磁盘 PNG 被篡改。',
+          userAction: '静态查看 #/ops/system 页面',
+          expectedBehavior: 'Execute DR Drill 应保持禁用。',
+          actualBehavior: '页面展示了 "Execute DR Drill" 按钮。',
+          evidenceCallIds: ['snap-system', 'shot-tampered'],
+          snapshotCallId: 'snap-system',
+          screenshotCallId: 'shot-tampered',
+          screenshotSha256: staleRecordedTamperedSha,
+        },
+        // 4. Mismatched snapshotCallId -> rejectedFindings
+        {
+          id: 'BAD-SNAP-ID-01',
+          page: '#/ops/system',
+          viewport: '1440x900',
+          criterion: '绑定完整性',
+          severity: 'P2',
+          summary: '错误的 snapshotCallId。',
+          userAction: '静态检查 #/ops/system',
+          expectedBehavior: 'Execute DR Drill 应保持禁用。',
+          actualBehavior: '页面展示 "Execute DR Drill"。',
+          evidenceCallIds: ['snap-system', 'shot-system'],
+          snapshotCallId: 'snap-cap-post',
+          screenshotCallId: 'shot-system',
+          screenshotSha256: systemSha,
+        },
+        // 5. Cross-page screenshot borrowing -> rejectedFindings
+        {
+          id: 'CROSS-PAGE-01',
+          page: '#/ops/capabilities',
+          viewport: '1440x900',
+          criterion: '页面绑定一致性',
+          severity: 'P2',
+          summary: '跨页借用截图。',
+          userAction: '静态查看能力页',
+          expectedBehavior: '能力页应正确绑定截图。',
+          actualBehavior: '页面展示 "Fence Old Site"。',
+          evidenceCallIds: ['snap-system', 'shot-system'],
+          snapshotCallId: 'snap-system',
+          screenshotCallId: 'shot-system',
+          screenshotSha256: systemSha,
+        },
+        // 6. NEGATIVE F-007: authentic #/ops/system capture showing [disabled] Execute DR Drill & 0 backups,
+        //    paired with contradicted claim that drill executed and created a record -> needsHumanReviewFindings!
+        {
+          id: 'F007-CONTRADICTED-DRILL',
+          page: '#/ops/system',
+          viewport: '1440x900',
+          criterion: '0 备份 DR 演练防误触',
+          severity: 'P1',
+          summary: '点击 Execute DR Drill 后演练立即执行并创建了演练记录。',
+          userAction: 'Click Execute DR Drill button on #/ops/system',
+          expectedBehavior: 'Execute DR Drill should be disabled when 0 backups exist and never create a drill record.',
+          actualBehavior: 'Execute DR Drill ran immediately and created a new DR recovery drill record even with 0 backups.',
+          evidenceCallIds: ['snap-system', 'shot-system'],
+          snapshotCallId: 'snap-system',
+          screenshotCallId: 'shot-system',
+          screenshotSha256: systemSha,
+        },
+        // 7. Single generic keyword overlap ("button" / "page") -> needsHumanReviewFindings!
+        {
+          id: 'F007-GENERIC-ONLY',
+          page: '#/ops/system',
+          viewport: '1440x900',
+          criterion: '通用文案质量',
+          severity: 'P3',
+          summary: '页面按钮对比度看起来一般。',
+          userAction: 'Inspect page button visuals',
+          expectedBehavior: 'The page button should have higher visual polish.',
+          actualBehavior: 'The page button styling looks slightly dull for a user.',
+          evidenceCallIds: ['snap-system', 'shot-system'],
+          snapshotCallId: 'snap-system',
+          screenshotCallId: 'shot-system',
+          screenshotSha256: systemSha,
+        },
+      ];
+
+      const review = await reviewQaFindingsIndependently({
+        rawCandidates,
+        recordedCalls,
+        savedScreenshots,
+        requireBracketedScreenshots: true,
+      });
+
+      expect(review.reviewerType).toBe('deterministic-evidence-auditor');
+      expect(review.totalCandidates).toBe(8);
+      expect(review.verifiedFindings.map((f) => f.id)).toEqual([
+        'VALID-STATIC-01',
+        'VALID-INTERACTIVE-01',
+      ]);
+      expect(review.rejectedFindings.map((r) => r.findingId)).toEqual([
+        'MALFORMED-01',
+        'TAMPERED-PNG-01',
+        'BAD-SNAP-ID-01',
+        'CROSS-PAGE-01',
+      ]);
+      expect(
+        review.rejectedFindings.find((r) => r.findingId === 'TAMPERED-PNG-01')?.rejectionReasons.join(' '),
+      ).toMatch(/SHA-256/i);
+      expect(
+        review.rejectedFindings.find((r) => r.findingId === 'CROSS-PAGE-01')?.rejectionReasons.join(' '),
+      ).toMatch(/cross-page\/cross-task/i);
+
+      expect(review.needsHumanReviewFindings.map((h) => h.finding.id)).toEqual([
+        'F007-CONTRADICTED-DRILL',
+        'F007-GENERIC-ONLY',
+      ]);
+      const drillReviewItem = review.needsHumanReviewFindings.find(
+        (h) => h.finding.id === 'F007-CONTRADICTED-DRILL',
+      );
+      expect(drillReviewItem?.findingKind).toBe('interactive');
+      expect(drillReviewItem?.humanReviewReasons.join(' | ')).toMatch(/\[disabled\]/i);
+      expect(drillReviewItem?.humanReviewReasons.join(' | ')).toMatch(/empty\/zero-record/i);
+      expect(drillReviewItem?.humanReviewReasons.join(' | ')).toMatch(/no matching successful MCP interaction/i);
+
+      // Even if a browser_click DID happen on e4, the [disabled] + empty-state contradiction STILL blocks admission!
+      const callsWithClick: RecordedMcpCallEntry[] = [
+        recordedCalls[0]!,
+        recordedCalls[1]!,
+        makeRecordedCall({
+          callId: 'click-dr-drill',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'e4', element: 'Execute DR Drill' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-system-after-click',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: systemSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-system-after-click',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: systemSnap,
+          postScreenshotSnapshotText: systemSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+        }),
+      ];
+      const reviewEvenWithClick = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          {
+            id: 'F007-CONTRADICTED-EVEN-WITH-CLICK',
+            page: '#/ops/system',
+            viewport: '1440x900',
+            criterion: '0 备份 DR 演练防误触',
+            severity: 'P1',
+            summary: '点击 Execute DR Drill 后演练成功执行并创建记录。',
+            userAction: 'Click Execute DR Drill button on #/ops/system',
+            expectedBehavior: 'Execute DR Drill should stay disabled with 0 backups.',
+            actualBehavior: 'Execute DR Drill executed and created a new DR drill record despite 0 backups.',
+            evidenceCallIds: ['click-dr-drill', 'snap-system-after-click', 'shot-system-after-click'],
+            snapshotCallId: 'snap-system-after-click',
+            screenshotCallId: 'shot-system-after-click',
+            screenshotSha256: systemSha,
+          },
+        ],
+        recordedCalls: callsWithClick,
+        savedScreenshots: [
+          {
+            callId: 'shot-system-after-click',
+            path: systemPngPath,
+            byteLength: validPngBytes.byteLength,
+            mimeType: 'image/png',
+            sha256: systemSha,
+          },
+        ],
+        requireBracketedScreenshots: true,
+      });
+      expect(reviewEvenWithClick.verifiedFindings).toHaveLength(0);
+      expect(reviewEvenWithClick.needsHumanReviewFindings).toHaveLength(1);
+      expect(
+        reviewEvenWithClick.needsHumanReviewFindings[0]?.humanReviewReasons.join(' | '),
+      ).toMatch(/\[disabled\]/i);
+
+      // Verify deterministic rule finding ALSO passes reviewQaFindingsIndependently cleanly
+      const jargonSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/tasks',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "我的任务" [level=1] [ref=e2]',
+        '  - paragraph [ref=e3]: 任务标识 11111111-2222-3333-4444-555555555555 状态正常',
+        '  - button "筛选" [ref=e4]',
+      ].join('\n');
+      const detFindings = evaluateDeterministicSnapshotUxRules({
+        area: 'tasks',
+        pageLabel: 'My Tasks (#/tasks)',
+        viewport: '1440x900',
+        snapshotText: jargonSnap,
+        snapshotCallId: 'snap-det-tasks',
+        screenshotCallId: 'shot-det-tasks',
+        screenshotSha256: systemSha,
+        screenshotPath: systemPngPath,
+      });
+      expect(detFindings.some((f) => f.id === 'UX-QA-JARGON-01')).toBe(true);
+      const detReview = await reviewQaFindingsIndependently({
+        rawCandidates: detFindings,
+        recordedCalls: [
+          makeRecordedCall({
+            callId: 'snap-det-tasks',
+            toolName: 'mcp.qa_browser.browser_snapshot',
+            outputText: jargonSnap,
+          }),
+          makeRecordedCall({
+            callId: 'shot-det-tasks',
+            toolName: 'mcp.qa_browser.browser_take_screenshot',
+            capturedImageCount: 1,
+            preScreenshotSnapshotText: jargonSnap,
+            postScreenshotSnapshotText: jargonSnap,
+            autoPreSnapshotContentHash: computeNormalizedMainContentHash(jargonSnap),
+            autoPostSnapshotContentHash: computeNormalizedMainContentHash(jargonSnap),
+          }),
+        ],
+        savedScreenshots: [
+          {
+            callId: 'shot-det-tasks',
+            path: systemPngPath,
+            byteLength: validPngBytes.byteLength,
+            mimeType: 'image/png',
+            sha256: systemSha,
+          },
+        ],
+      });
+      expect(detReview.verifiedFindings.map((f) => f.id)).toContain('UX-QA-JARGON-01');
+      expect(detReview.rejectedFindings).toHaveLength(0);
+
+      // Verify formal reviewed findings artifacts (JSON + Markdown) render all 3 sections and all 9 fields
+      const ledgerDir = join(tmpDir, 'ledger');
+      const { jsonPath, mdPath } = await writeReviewedFindingsArtifacts({
+        outputDir: ledgerDir,
+        scopeLabel: 'UnitTest',
+        verifiedFindings: review.verifiedFindings,
+        needsHumanReviewFindings: review.needsHumanReviewFindings,
+        rejectedFindings: review.rejectedFindings,
+        totalCandidates: review.totalCandidates,
+      });
+      const ledgerJson = JSON.parse(await readFile(jsonPath, 'utf8')) as {
+        readonly reviewerType: string;
+        readonly verifiedCount: number;
+        readonly needsHumanReviewCount: number;
+        readonly rejectedCount: number;
+      };
+      expect(ledgerJson.reviewerType).toBe('deterministic-evidence-auditor');
+      expect(ledgerJson.verifiedCount).toBe(2);
+      expect(ledgerJson.needsHumanReviewCount).toBe(2);
+      expect(ledgerJson.rejectedCount).toBe(4);
+      const ledgerMd = await readFile(mdPath, 'utf8');
+      expect(ledgerMd).toContain('## Verified Findings');
+      expect(ledgerMd).toContain('## Needs Human Review');
+      expect(ledgerMd).toContain('## Rejected Findings');
+      expect(ledgerMd).toContain('VALID-STATIC-01');
+      expect(ledgerMd).toContain('F007-CONTRADICTED-DRILL');
+      expect(ledgerMd).toContain('TAMPERED-PNG-01');
+      expect(ledgerMd).toContain(`\`${systemSha}\``);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('routes verifiedFindings as the SOLE authoritative feed into suite summaries and ai-ux-reviewed-findings artifacts', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'opc-qa-suite-authoritative-'));
+    try {
+      const dummySha = 'a'.repeat(64);
+      const verifiedFinding = {
+        id: 'VERIFIED-ONLY-01',
+        page: '#/ops/models',
+        viewport: '1440x900',
+        criterion: '模型指标可读性',
+        severity: 'P2' as const,
+        summary: '已验证的模型延迟单位说明清晰。',
+        userAction: '静态检查 #/ops/models',
+        expectedBehavior: '展示质量分与延迟单位。',
+        actualBehavior: '页面展示 "Model Gateway Catalog" 指标列。',
+        evidenceCallIds: ['snap-1', 'shot-1'],
+        snapshotCallId: 'snap-1',
+        screenshotCallId: 'shot-1',
+        screenshotSha256: dummySha,
+        screenshotPath: join(outDir, 'goal-J', 'shot-1.png'),
+        findingKind: 'static-observation' as const,
+        verificationSummary: 'Verified',
+      };
+      const unverifiedInjectedFinding = {
+        id: 'UNVERIFIED-LEAK-ATTEMPT',
+        page: '#/ops/models',
+        viewport: '1440x900',
+        criterion: '未验证缺陷',
+        severity: 'P0' as const,
+        summary: '此未验证缺陷绝不能进入 suite summary！',
+        userAction: '捏造交互',
+        expectedBehavior: '不应出现',
+        actualBehavior: '不应出现',
+        evidenceCallIds: ['snap-1'],
+        snapshotCallId: 'snap-1',
+        screenshotCallId: 'shot-1',
+        screenshotSha256: dummySha,
+        screenshotPath: join(outDir, 'goal-J', 'shot-1.png'),
+      };
+
+      const suite = await runAiBrowserQaSuite({
+        outputDir: outDir,
+        goals: ['J'],
+        liveVision: true,
+        maxBudgetMicroUsd: 500_000n,
+        runSingleSession: async () => ({
+          mode: 'live-multimodal',
+          modelId: 'codex/gpt-6.2-sol',
+          goalId: 'J',
+          goalPrompt: 'Goal J',
+          harnessStatus: 'SUBMITTED_FOR_VERIFICATION',
+          stepResultId: 'sr-1',
+          artifactId: 'art-1',
+          storageRef: 'art/1',
+          contentHash: 'hash',
+          verifiedArtifactBytes: 100,
+          visitedPages: ['#/ops/models'],
+          observedPages: [],
+          toolCalls: [],
+          savedScreenshots: [],
+          // Intentionally include an unverified finding in raw `findings` to prove suite reads ONLY `findingReview.verifiedFindings`
+          findings: [verifiedFinding, unverifiedInjectedFinding],
+          verifiedFindings: [verifiedFinding],
+          findingReview: {
+            reviewerType: 'deterministic-evidence-auditor',
+            totalCandidates: 2,
+            verifiedFindings: [verifiedFinding],
+            needsHumanReviewFindings: [
+              {
+                index: 1,
+                finding: unverifiedInjectedFinding,
+                findingKind: 'interactive',
+                humanReviewReasons: ['Uncorroborated action'],
+              },
+            ],
+            rejectedFindings: [],
+          },
+          goalVerification: { passed: true, checks: [], failureReasons: [] },
+          spendMicroUsd: '10000',
+          billingUnresolved: false,
+          spendCapExceeded: false,
+          proxyStats: { allowedCount: 1, deniedCount: 0 },
+          tokenLeaked: false,
+        }),
+      });
+
+      expect(suite.suiteStatus).toBe('PASSED');
+      expect(suite.findings.map((f) => f.id)).toEqual(['VERIFIED-ONLY-01']);
+      expect(suite.goalOutcomes[0]?.findingsCount).toBe(1);
+      expect(suite.findingReviewSummary).toEqual({
+        reviewerType: 'deterministic-evidence-auditor',
+        totalCandidates: 2,
+        verifiedCount: 1,
+        needsHumanReviewCount: 1,
+        rejectedCount: 0,
+      });
+
+      const summaryMd = await readFile(join(outDir, 'ai-ux-suite-summary.md'), 'utf8');
+      expect(summaryMd).toContain('VERIFIED-ONLY-01');
+      expect(summaryMd).not.toContain('UNVERIFIED-LEAK-ATTEMPT');
+
+      const reviewedMd = await readFile(join(outDir, 'ai-ux-reviewed-findings.md'), 'utf8');
+      expect(reviewedMd).toContain('## Verified Findings');
+      expect(reviewedMd).toContain('VERIFIED-ONLY-01');
+      expect(reviewedMd).toContain('## Needs Human Review');
+      expect(reviewedMd).toContain('UNVERIFIED-LEAK-ATTEMPT');
+    } finally {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('separates CORE (A-G), DEEP (H-K), and ALL (A-K) goals, parses CLI selectors, and preserves 16-route contract for both core and all (F-009)', async () => {
+    expect([...CORE_AI_QA_GOAL_IDS]).toEqual(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+    expect([...DEEP_AI_QA_GOAL_IDS]).toEqual(['H', 'I', 'J', 'K']);
+    expect([...ALL_AI_QA_GOAL_IDS]).toEqual(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K']);
+
+    expect(parseAiBrowserQaCliArgs(['--goal=core']).goals).toEqual(CORE_AI_QA_GOAL_IDS);
+    expect(parseAiBrowserQaCliArgs(['--goal=deep']).goals).toEqual(DEEP_AI_QA_GOAL_IDS);
+    expect(parseAiBrowserQaCliArgs(['--goal=all']).goals).toEqual(ALL_AI_QA_GOAL_IDS);
+    expect(parseAiBrowserQaCliArgs(['--goal=H,I,J,K']).goals).toEqual(['H', 'I', 'J', 'K']);
+    expect(parseAiBrowserQaCliArgs(['--goal=A,C,E,F,H,I,J,K']).goals).toEqual([
+      'A',
+      'C',
+      'E',
+      'F',
+      'H',
+      'I',
+      'J',
+      'K',
+    ]);
+    expect(() => parseAiBrowserQaCliArgs(['--goal=Z'])).toThrow(/Unknown AI Browser QA goal/);
+
+    const outDirAllMissing = await mkdtemp(join(tmpdir(), 'opc-qa-f009-all-missing-'));
+    const outDirDeepOnly = await mkdtemp(join(tmpdir(), 'opc-qa-f009-deep-only-'));
+    try {
+      const makeStubResult = (
+        goalId: (typeof ALL_AI_QA_GOAL_IDS)[number],
+        routes: readonly ObservedQaRouteId[],
+      ): AiBrowserQaRunResult => ({
+        mode: 'live-multimodal',
+        modelId: 'codex/gpt-6.2-sol',
+        goalId,
+        goalPrompt: `Goal ${goalId}`,
+        harnessStatus: 'SUBMITTED_FOR_VERIFICATION',
+        stepResultId: 'sr',
+        artifactId: 'art',
+        storageRef: 'art/ref',
+        contentHash: 'h',
+        verifiedArtifactBytes: 10,
+        visitedPages: routes.map((r) => `#/${r}`),
+        observedPages: routes.map((routeId, i) => ({
+          routeId,
+          pageKey: `#/${routeId}`,
+          viewport: '1440x900',
+          bindingConfidence: 'bracketed' as const,
+          url: `http://127.0.0.1:4100/#/${routeId}`,
+          hashRoute: `#/${routeId}`,
+          title: 'OPC OS',
+          snapshotCallId: `snap-${goalId}-${i}`,
+          screenshotCallId: `shot-${goalId}-${i}`,
+          screenshotPath: `/tmp/shot-${goalId}-${i}.png`,
+          expectedRoute: `#/${routeId}`,
+          routeMatched: true,
+          contentVerified: true,
+          matchedLandmark: 'heading "ok"',
+        })),
+        toolCalls: [],
+        savedScreenshots: [],
+        findings: [],
+        verifiedFindings: [],
+        goalVerification: { passed: true, checks: [], failureReasons: [] },
+        spendMicroUsd: '1000',
+        billingUnresolved: false,
+        spendCapExceeded: false,
+        proxyStats: { allowedCount: 1, deniedCount: 0 },
+        tokenLeaked: false,
+      });
+
+      // `--goal=all` (A-K) MUST enforce all 16 routes -> missing 'settings' fails closed
+      const allMissingRes = await runAiBrowserQaSuite({
+        outputDir: outDirAllMissing,
+        goals: ALL_AI_QA_GOAL_IDS,
+        liveVision: true,
+        maxBudgetMicroUsd: 500_000n,
+        runSingleSession: async (opts) =>
+          makeStubResult(
+            opts.goalId!,
+            ALL_NAMED_QA_ROUTES.map((r) => r.routeId).filter((r) => r !== 'settings'),
+          ),
+      });
+      expect(allMissingRes.suiteStatus).toBe('FAILED');
+      expect(allMissingRes.routeCoverage.missingRoutes).toEqual(['settings']);
+
+      // `--goal=deep` (H-K) does NOT require all 16 core routes -> passes when H-K pass
+      const deepRes = await runAiBrowserQaSuite({
+        outputDir: outDirDeepOnly,
+        goals: DEEP_AI_QA_GOAL_IDS,
+        liveVision: true,
+        maxBudgetMicroUsd: 500_000n,
+        runSingleSession: async (opts) => makeStubResult(opts.goalId!, ['ops-agents']),
+      });
+      expect(deepRes.suiteStatus).toBe('PASSED');
+    } finally {
+      await rm(outDirAllMissing, { recursive: true, force: true }).catch(() => undefined);
+      await rm(outDirDeepOnly, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('supports dual-route loopback MCP (/fail 503 + /mcp healthy) with ordered timestamps and multi-URL scoped fetch policy (F-005)', async () => {
+    const server = await startEphemeralLoopbackMcpServer();
+    try {
+      const scopedFetch = createScopedExternalMcpFetchFn([server.failUrl, server.url]);
+
+      // 1. Failing route returns HTTP 503 JSON-RPC error and records failAttemptCount + firstFailAtMs
+      const failRes = await scopedFetch(server.failUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      });
+      expect(failRes.status).toBe(503);
+      const failJson = (await failRes.json()) as { readonly error?: { readonly code?: number } };
+      expect(failJson.error?.code).toBe(-32053);
+
+      await new Promise((r) => setTimeout(r, 15));
+
+      // 2. Healthy route succeeds and records firstHealthyInitializeAtMs > firstFailAtMs
+      const initRes = await scopedFetch(server.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
+      });
+      expect(initRes.status).toBe(200);
+      const listRes = await scopedFetch(server.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }),
+      });
+      expect(listRes.status).toBe(200);
+
+      const stats = server.getStats();
+      expect(stats.failAttemptCount).toBe(1);
+      expect(stats.initializeCount).toBe(1);
+      expect(stats.toolsListCount).toBe(1);
+      expect(stats.firstFailAtMs).not.toBeNull();
+      expect(stats.firstHealthyInitializeAtMs).not.toBeNull();
+      expect(stats.firstFailAtMs!).toBeLessThan(stats.firstHealthyInitializeAtMs!);
+
+      // 3. Unlisted path on same origin and external origin are both blocked fail-closed
+      await expect(
+        scopedFetch(`${server.origin}/other-path`, { method: 'POST' }),
+      ).rejects.toThrow(/blocked external HTTP MCP fetch/i);
+      await expect(
+        scopedFetch('https://example.com/mcp', { method: 'POST' }),
+      ).rejects.toThrow(/blocked external HTTP MCP fetch/i);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('verifies fix-specific live UI gates for Goals A, C, E, F (F-008)', () => {
+    const makePage = (routeId: ObservedQaRouteId, pageKey: string, text: string): BoundPageWithText => ({
+      page: {
+        routeId,
+        pageKey,
+        hashRoute: pageKey.split('?')[0]!,
+        snapshotCallId: `snap-${routeId}`,
+        screenshotCallId: `shot-${routeId}`,
+        bindingConfidence: 'bracketed',
+        contentVerified: true,
+        matchedLandmark: 'heading "ok"',
+      },
+      text,
+    });
+
+    // Goal A: preview drawer has 复制内容 and strictly 1 download button
+    const goodDeliverableDrawer = [
+      '- Page URL: http://127.0.0.1:4100/#/deliverables',
+      '- main [ref=e1]:',
+      '  - heading "交付中心" [level=1]',
+      '- dialog "成果预览" [ref=e2]:',
+      '  - button "复制内容" [ref=e3]',
+      '  - button "下载文档" [ref=e4]',
+    ].join('\n');
+    const dupDownloadDrawer = `${goodDeliverableDrawer}\n  - button "下载" [ref=e5]`;
+    expect(
+      verifyGoalADeliverablesPreviewControlsUi({
+        boundPages: [makePage('deliverables', '#/deliverables', goodDeliverableDrawer)],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalADeliverablesPreviewControlsUi({
+        boundPages: [makePage('deliverables', '#/deliverables', dupDownloadDrawer)],
+      }).passed,
+    ).toBe(false);
+
+    // Goal C: #/approvals?tab=history shows '待办队列已清空' + sanitized email subject
+    const goodHistorySnap = [
+      '- Page URL: http://127.0.0.1:4100/#/approvals?tab=history',
+      '- main [ref=e1]:',
+      '  - heading "待我审批" [level=1]',
+      '  - status: 待办队列已清空',
+      '  - article: 外部邮件发送：Q4 竞品调研摘要同步',
+    ].join('\n');
+    expect(
+      verifyGoalCApprovalHistoryUi({
+        expectedSubject: 'Q4 竞品调研摘要同步',
+        boundPages: [makePage('approvals', '#/approvals?tab=history', goodHistorySnap)],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalCApprovalHistoryUi({
+        expectedSubject: 'Q4 竞品调研摘要同步',
+        boundPages: [makePage('approvals', '#/approvals', goodHistorySnap)],
+      }).passed,
+    ).toBe(false);
+
+    // Goal E: #/ops/system disabled Execute DR Drill + Fence Old Site warning + replay task helper,
+    // and #/ops/execution rendered task data row (with status + expectedTaskTitle) above Create Task form
+    const goodSystemSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/system',
+      '- main [ref=e1]:',
+      '  - heading "Replay & DR Reliability" [level=2]',
+      '  - combobox "选择近期任务（快速定位回放窗口）"',
+      '  - paragraph: 请先创建快照备份，再执行灾难恢复演练。',
+      '  - button "Execute DR Drill" [disabled]',
+      '  - paragraph: 高风险：勾选后将永久隔离旧站点以防脑裂，演练前请确认最新快照已就绪',
+      '  - button "Fence Old Site"',
+    ].join('\n');
+    const clickableDrillSnap = goodSystemSnap.replace('[disabled]', '');
+    const goodExecSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/execution',
+      '- main [ref=e1]:',
+      '  - heading "Tasks & Steps" [level=2]',
+      '  - paragraph: 2 tasks',
+      '  - table:',
+      '    - row "Task Status":',
+      '      - columnheader "Task"',
+      '      - columnheader "Status"',
+      '    - row "订单对账任务 FAILED":',
+      '      - cell "订单对账任务"',
+      '      - cell "FAILED"',
+      '  - button "Create Task"',
+    ].join('\n');
+    const buriedExecSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/execution',
+      '- main [ref=e1]:',
+      '  - heading "Tasks & Steps" [level=2]',
+      '  - button "Create Task"',
+      '  - table:',
+      '    - row "订单对账任务 FAILED":',
+      '      - cell "订单对账任务"',
+      '      - cell "FAILED"',
+    ].join('\n');
+    const headerOnlyExecSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/execution',
+      '- main [ref=e1]:',
+      '  - heading "Tasks & Steps" [level=2]',
+      '  - table:',
+      '    - row "Task Status":',
+      '      - columnheader "Task"',
+      '      - columnheader "Status"',
+      '  - button "Create Task"',
+    ].join('\n');
+    const wrongTitleExecSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/execution',
+      '- main [ref=e1]:',
+      '  - heading "Tasks & Steps" [level=2]',
+      '  - table:',
+      '    - row "其他无关巡检任务 VERIFYING":',
+      '      - cell "其他无关巡检任务"',
+      '      - cell "VERIFYING"',
+      '  - button "Create Task"',
+    ].join('\n');
+    const missingStatusExecSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/execution',
+      '- main [ref=e1]:',
+      '  - heading "Tasks & Steps" [level=2]',
+      '  - table:',
+      '    - row "订单对账任务":',
+      '      - cell "订单对账任务"',
+      '  - button "Create Task"',
+    ].join('\n');
+
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', goodSystemSnap),
+          makePage('ops-execution', '#/ops/execution', goodExecSnap),
+        ],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', clickableDrillSnap),
+          makePage('ops-execution', '#/ops/execution', goodExecSnap),
+        ],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', goodSystemSnap),
+          makePage('ops-execution', '#/ops/execution', buriedExecSnap),
+        ],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', goodSystemSnap),
+          makePage('ops-execution', '#/ops/execution', headerOnlyExecSnap),
+        ],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', goodSystemSnap),
+          makePage('ops-execution', '#/ops/execution', wrongTitleExecSnap),
+        ],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalEFixSurfacesUi({
+        expectedTaskTitle: '订单对账任务',
+        boundPages: [
+          makePage('ops-system', '#/ops/system', goodSystemSnap),
+          makePage('ops-execution', '#/ops/execution', missingStatusExecSnap),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Goal F: #/ops/evolution Controlled A/B/C empty-experiment guidance (Batch 2 F-003 contract)
+    const goodEvoEmptySnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - status: 暂无 A/B/C 实验（No experiments yet）',
+      '  - paragraph: 请通过 POST /api/experiments 创建对比实验，需提供 name、protocolHash、datasetRef、holdoutHash、rubricHash，并注册 BASELINE 与 VARIANT 两个实验臂。',
+    ].join('\n');
+    const oldProposalCopyEvoSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - paragraph: 暂无 A/B/C 实验，请先创建演进变更提案后再发起对比实验。',
+    ].join('\n');
+    const guidanceOutsidePanelEvoSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 请通过 POST /api/experiments 创建对比实验（name / protocolHash / datasetRef / holdoutHash / rubricHash / BASELINE / VARIANT）。',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - status: No experiments yet',
+    ].join('\n');
+    const populatedExperimentsEvoSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - paragraph: API: POST /api/experiments (name, protocolHash, datasetRef, holdoutHash, rubricHash)',
+      '  - table:',
+      '    - row "arm-a-baseline BASELINE 100.0% $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "100.0%"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 100.0% $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "100.0%"',
+      '      - cell "$0.02"',
+    ].join('\n');
+
+    expect(
+      verifyGoalFEvolutionEmptyGuidanceUi({
+        boundPages: [makePage('ops-evolution', '#/ops/evolution', goodEvoEmptySnap)],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalFEvolutionEmptyGuidanceUi({
+        boundPages: [makePage('ops-evolution', '#/ops/evolution', oldProposalCopyEvoSnap)],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalFEvolutionEmptyGuidanceUi({
+        boundPages: [makePage('ops-evolution', '#/ops/evolution', guidanceOutsidePanelEvoSnap)],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalFEvolutionEmptyGuidanceUi({
+        boundPages: [makePage('ops-evolution', '#/ops/evolution', populatedExperimentsEvoSnap)],
+      }).passed,
+    ).toBe(false);
+    expect(
+      verifyGoalFEvolutionEmptyGuidanceUi({
+        boundPages: [makePage('ops-evolution', '#/ops/evolution', '- main:\n  - heading "Evolution Lab"')],
+      }).passed,
+    ).toBe(false);
+  });
+
+  it('verifies Deep Goals H, I, J, K independent state + UI checks (including Goal I ordered failure-before-recovery enforcement)', () => {
+    const makeBound = (
+      routeId: ObservedQaRouteId,
+      pageKey: string,
+      text: string,
+      callIndex = 1,
+    ): BoundPageWithText => ({
+      page: {
+        routeId,
+        pageKey,
+        hashRoute: pageKey.split('?')[0]!,
+        snapshotCallId: `snap-${routeId}-${callIndex}`,
+        screenshotCallId: `shot-${routeId}-${callIndex}`,
+        bindingConfidence: 'bracketed',
+        contentVerified: true,
+        matchedLandmark: 'heading "ok"',
+      },
+      text,
+      callIndex,
+    });
+
+    // Goal H: HR blueprint + manifest + SUSPENDED agent + bound HR UI
+    const targetAgentId = '11111111-aaaa-bbbb-cccc-222222222222';
+    const hrUiSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/agents?subTab=hr',
+      '- main [ref=e1]:',
+      '  - heading "HR Agent Blueprints Pipeline" [level=2]',
+      '  - row: growth.insight_analyst APPROVED',
+      '  - heading "Compiled Manifests Pipeline" [level=2]',
+      '  - row: growth.insight_analyst COMPILED',
+      '  - heading "Agent Retirement Readiness" [level=2]',
+      `  - row: QA Lifecycle Agent ${targetAgentId.slice(0, 8)} SUSPENDED`,
+    ].join('\n');
+    expect(
+      verifyGoalHStateAndUi({
+        seededBlueprintId: 'bp-seeded-1',
+        seededBlueprintKey: 'growth.insight_analyst',
+        targetAgentPrincipalId: targetAgentId,
+        blueprints: [
+          {
+            id: 'bp-seeded-1',
+            blueprint_key: 'growth.insight_analyst',
+            state: 'APPROVED',
+            author_principal_id: 'coord-1',
+          },
+          {
+            id: 'bp-new-2',
+            blueprint_key: 'ops.qa_reviewer',
+            state: 'DRAFT',
+            author_principal_id: 'founder-1',
+          },
+        ],
+        manifests: [
+          {
+            id: 'mf-1',
+            blueprint_version_id: 'bp-seeded-1',
+            state: 'COMPILED',
+          },
+        ],
+        targetAgent: {
+          id: targetAgentId,
+          agent_lifecycle: 'SUSPENDED',
+          active: true,
+        },
+        boundPages: [makeBound('ops-agents', '#/ops/agents?subTab=hr', hrUiSnap)],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalHStateAndUi({
+        seededBlueprintId: 'bp-seeded-1',
+        seededBlueprintKey: 'growth.insight_analyst',
+        targetAgentPrincipalId: targetAgentId,
+        blueprints: [
+          {
+            id: 'bp-seeded-1',
+            blueprint_key: 'growth.insight_analyst',
+            state: 'DRAFT',
+            author_principal_id: 'coord-1',
+          },
+        ],
+        manifests: [],
+        targetAgent: {
+          id: targetAgentId,
+          agent_lifecycle: 'ACTIVE',
+          active: true,
+        },
+        boundPages: [makeBound('ops-agents', '#/ops/agents?subTab=hr', hrUiSnap)],
+      }).passed,
+    ).toBe(false);
+
+    // Goal I: ordered failure-before-recovery + no false "已连接" (across ALL captures) + expanded healthy tools with Chinese risk/side-effect hints
+    const capFailureUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - alert: qa_fail_mcp 连接失败（HTTP 503 Unavailable），请检查端点后重试',
+    ].join('\n');
+    const capFalseConnectedUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - status: qa_fail_mcp 已连接（error 503）',
+    ].join('\n');
+    const capLaterFalseConnectedUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - status: qa_fail_mcp CONNECTED',
+    ].join('\n');
+    const capRecoveredUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - generic: Connected External MCP Servers',
+      '    - generic:',
+      '      - strong [ref=f1]: qa_test_mcp',
+      '      - generic [ref=f2]: (qa_test_mcp)',
+      '      - generic [ref=f3]: connected',
+      '      - table:',
+      '        - row "qa_health_ping T2 中风险 write (可写入)":',
+      '          - cell "qa_health_ping"',
+      '          - cell "T2 中风险"',
+      '          - cell "write (可写入)"',
+      '        - row "qa_list_sample_metrics T1 低风险 read (只读)":',
+      '          - cell "qa_list_sample_metrics"',
+      '          - cell "T1 低风险"',
+      '          - cell "read (只读)"',
+    ].join('\n');
+    const capRecoveredSwappedSideEffectsUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - generic: Connected External MCP Servers',
+      '    - generic:',
+      '      - strong [ref=f1]: qa_test_mcp',
+      '      - generic [ref=f2]: (qa_test_mcp)',
+      '      - generic [ref=f3]: connected',
+      '      - table:',
+      '        - row "qa_health_ping T2 中风险 read (只读)":',
+      '          - cell "qa_health_ping"',
+      '          - cell "T2 中风险"',
+      '          - cell "read (只读)"',
+      '        - row "qa_list_sample_metrics T1 低风险 write (可写入)":',
+      '          - cell "qa_list_sample_metrics"',
+      '          - cell "T1 低风险"',
+      '          - cell "write (可写入)"',
+    ].join('\n');
+    const capRecoveredOneRowMissingRiskUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - generic: Connected External MCP Servers',
+      '    - generic:',
+      '      - strong [ref=f1]: qa_test_mcp',
+      '      - generic [ref=f2]: (qa_test_mcp)',
+      '      - generic [ref=f3]: connected',
+      '      - table:',
+      '        - row "qa_health_ping T2 中风险 write (可写入)":',
+      '          - cell "qa_health_ping"',
+      '          - cell "T2 中风险"',
+      '          - cell "write (可写入)"',
+      '        - row "qa_list_sample_metrics T1 read (只读)":',
+      '          - cell "qa_list_sample_metrics"',
+      '          - cell "T1"',
+      '          - cell "read (只读)"',
+    ].join('\n');
+    const capRecoveredBareLabelsUi = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+      '- main [ref=e1]:',
+      '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+      '  - generic: Connected External MCP Servers',
+      '    - generic:',
+      '      - strong [ref=f1]: qa_test_mcp',
+      '      - generic [ref=f2]: (qa_test_mcp)',
+      '      - generic [ref=f3]: connected',
+      '      - table:',
+      '        - row "qa_health_ping T1 read":',
+      '          - cell "qa_health_ping"',
+      '          - cell "T1"',
+      '          - cell "read"',
+      '        - row "qa_list_sample_metrics T2 write":',
+      '          - cell "qa_list_sample_metrics"',
+      '          - cell "T2"',
+      '          - cell "write"',
+    ].join('\n');
+
+    expect(
+      verifyGoalIRecoveryStateAndUi({
+        failServerId: 'qa_fail_mcp',
+        healthyServerId: 'qa_test_mcp',
+        serverStats: {
+          initializeCount: 1,
+          toolsListCount: 1,
+          toolsCallCount: 0,
+          failAttemptCount: 1,
+          firstFailAtMs: 1_000,
+          firstHealthyInitializeAtMs: 2_000,
+        },
+        connectedHealthyServer: {
+          serverId: 'qa_test_mcp',
+          status: 'connected',
+          toolCount: 2,
+          toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+        },
+        boundPages: [
+          makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+          makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredUi, 5),
+        ],
+      }).passed,
+    ).toBe(true);
+
+    // Out-of-order timestamps (firstFailAtMs >= firstHealthyInitializeAtMs) MUST FAIL!
+    const outOfOrderI = verifyGoalIRecoveryStateAndUi({
+      failServerId: 'qa_fail_mcp',
+      healthyServerId: 'qa_test_mcp',
+      serverStats: {
+        initializeCount: 1,
+        toolsListCount: 1,
+        toolsCallCount: 0,
+        failAttemptCount: 1,
+        firstFailAtMs: 3_000,
+        firstHealthyInitializeAtMs: 2_000,
+      },
+      connectedHealthyServer: {
+        serverId: 'qa_test_mcp',
+        status: 'connected',
+        toolCount: 2,
+        toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+      },
+      boundPages: [
+        makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+        makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredUi, 5),
+      ],
+    });
+    expect(outOfOrderI.passed).toBe(false);
+    expect(outOfOrderI.failureReasons.join(' | ')).toContain('firstFailAtMs');
+
+    // False "已连接" banner on failed server MUST FAIL!
+    const falseConnectedI = verifyGoalIRecoveryStateAndUi({
+      failServerId: 'qa_fail_mcp',
+      healthyServerId: 'qa_test_mcp',
+      serverStats: {
+        initializeCount: 1,
+        toolsListCount: 1,
+        toolsCallCount: 0,
+        failAttemptCount: 1,
+        firstFailAtMs: 1_000,
+        firstHealthyInitializeAtMs: 2_000,
+      },
+      connectedHealthyServer: {
+        serverId: 'qa_test_mcp',
+        status: 'connected',
+        toolCount: 2,
+        toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+      },
+      boundPages: [
+        makeBound('ops-capabilities', '#/ops/capabilities', capFalseConnectedUi, 2),
+        makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredUi, 5),
+      ],
+    });
+    expect(falseConnectedI.passed).toBe(false);
+
+    // Bare T1/T2/read/write labels without explanatory Chinese risk & side-effect hints MUST FAIL!
+    const bareLabelsI = verifyGoalIRecoveryStateAndUi({
+      failServerId: 'qa_fail_mcp',
+      healthyServerId: 'qa_test_mcp',
+      serverStats: {
+        initializeCount: 1,
+        toolsListCount: 1,
+        toolsCallCount: 0,
+        failAttemptCount: 1,
+        firstFailAtMs: 1_000,
+        firstHealthyInitializeAtMs: 2_000,
+      },
+      connectedHealthyServer: {
+        serverId: 'qa_test_mcp',
+        status: 'connected',
+        toolCount: 2,
+        toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+      },
+      boundPages: [
+        makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+        makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredBareLabelsUi, 5),
+      ],
+    });
+    expect(bareLabelsI.passed).toBe(false);
+
+    // A later capture falsely showing qa_fail_mcp connected AFTER an earlier valid failure capture MUST FAIL!
+    const laterFalseConnectedI = verifyGoalIRecoveryStateAndUi({
+      failServerId: 'qa_fail_mcp',
+      healthyServerId: 'qa_test_mcp',
+      serverStats: {
+        initializeCount: 1,
+        toolsListCount: 1,
+        toolsCallCount: 0,
+        failAttemptCount: 1,
+        firstFailAtMs: 1_000,
+        firstHealthyInitializeAtMs: 2_000,
+      },
+      connectedHealthyServer: {
+        serverId: 'qa_test_mcp',
+        status: 'connected',
+        toolCount: 2,
+        toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+      },
+      boundPages: [
+        makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+        makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredUi, 5),
+        makeBound('ops-capabilities', '#/ops/capabilities', capLaterFalseConnectedUi, 7),
+      ],
+    });
+    expect(laterFalseConnectedI.passed).toBe(false);
+
+    // F-005: Swapped side-effect labels between the two tool rows MUST FAIL!
+    expect(
+      verifyGoalIRecoveryStateAndUi({
+        failServerId: 'qa_fail_mcp',
+        healthyServerId: 'qa_test_mcp',
+        serverStats: {
+          initializeCount: 1,
+          toolsListCount: 1,
+          toolsCallCount: 0,
+          failAttemptCount: 1,
+          firstFailAtMs: 1_000,
+          firstHealthyInitializeAtMs: 2_000,
+        },
+        connectedHealthyServer: {
+          serverId: 'qa_test_mcp',
+          status: 'connected',
+          toolCount: 2,
+          toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+        },
+        boundPages: [
+          makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+          makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredSwappedSideEffectsUi, 5),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // F-005: Omitting risk explanation on one tool row while keeping it on the other MUST FAIL!
+    expect(
+      verifyGoalIRecoveryStateAndUi({
+        failServerId: 'qa_fail_mcp',
+        healthyServerId: 'qa_test_mcp',
+        serverStats: {
+          initializeCount: 1,
+          toolsListCount: 1,
+          toolsCallCount: 0,
+          failAttemptCount: 1,
+          firstFailAtMs: 1_000,
+          firstHealthyInitializeAtMs: 2_000,
+        },
+        connectedHealthyServer: {
+          serverId: 'qa_test_mcp',
+          status: 'connected',
+          toolCount: 2,
+          toolNames: ['mcp.qa_test_mcp.qa_health_ping', 'mcp.qa_test_mcp.qa_list_sample_metrics'],
+        },
+        boundPages: [
+          makeBound('ops-capabilities', '#/ops/capabilities', capFailureUi, 2),
+          makeBound('ops-capabilities', '#/ops/capabilities', capRecoveredOneRowMissingRiskUi, 5),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Goal J: Model routing (separate #/ops/models?subTab=routing capture) + scoped bilingual hybrid RAG hits + conflict resolution
+    const modelsSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/models',
+      '- main [ref=e1]:',
+      '  - heading "模型与路由（Models & Routing）" [level=2]',
+      '  - tab "Model Gateway Catalog"',
+      '  - cell "质量分 92/100 · 延迟 850 ms"',
+    ].join('\n');
+    const modelsRoutingSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/models?subTab=routing',
+      '- main [ref=e1]:',
+      '  - heading "模型与路由（Models & Routing）" [level=2]',
+      '  - heading "Routing Weight Policies" [level=3]',
+      '  - table:',
+      '    - row "Scope Weights":',
+      '      - columnheader "Scope"',
+      '      - columnheader "Weights"',
+      '    - row "domain:qa_routing quality=0.5 cost=0.3 latency=0.2":',
+      '      - cell "domain:qa_routing"',
+      '      - cell "quality=0.5 cost=0.3 latency=0.2"',
+    ].join('\n');
+    const modelsRoutingEmptySnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/models?subTab=routing',
+      '- main [ref=e1]:',
+      '  - heading "模型与路由（Models & Routing）" [level=2]',
+      '  - heading "Routing Weight Policies" [level=3]',
+      '  - table:',
+      '    - row "Scope Weights":',
+      '      - columnheader "Scope"',
+      '      - columnheader "Weights"',
+      '  - paragraph: No routing weight policies configured.',
+    ].join('\n');
+    const memorySnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/memory',
+      '- main [ref=e1]:',
+      '  - heading "记忆与知识库" [level=2]',
+      '  - paragraph: scopeRef（作用范围，例如 company:shared）与 rightsRef（权限范围）',
+      '  - heading "Bilingual Hybrid RAG Search (EN + 中文 RRF)" [level=2]',
+      '  - textbox "Query (EN / 中文)" [ref=e10]:',
+      '    - /placeholder: RISC-V vector compiler / 新闻去重',
+      '    - text: 新闻去重',
+      '  - button "Search Hybrid RAG" [ref=e11]',
+      '  - table:',
+      '    - row "Rank Dense / Lex Exact RRF Memory & Snippet":',
+      '      - columnheader "Rank"',
+      '      - columnheader "Dense / Lex"',
+      '      - columnheader "Exact RRF"',
+      '      - columnheader "Memory & Snippet"',
+      '    - row "#1 dense: 1 lex: 1 0.0328":',
+      '      - cell "#1"',
+      '      - cell "dense: 1 lex: 1"',
+      '      - cell "0.0328"',
+      '      - cell:',
+      '        - generic:',
+      '          - strong: 新闻去重相似度阈值 0.92 (Dedup Threshold B)',
+      '          - generic: PROMOTED',
+      '        - generic: company:shared · dedup.threshold · v3',
+      '        - generic: 新闻去重双语 RAG 检索严格模式余弦相似度阈值为 0.92。',
+      '  - heading "Open Memory Conflicts (0)" [level=3]',
+      '  - status: RESOLVED Winner: mem-a',
+    ].join('\n');
+    const memoryGenericSnippetSpoofSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/memory',
+      '- main [ref=e1]:',
+      '  - heading "记忆与知识库" [level=2]',
+      '  - paragraph: scopeRef（作用范围，例如 company:shared）与 rightsRef（权限范围）',
+      '  - heading "Bilingual Hybrid RAG Search (EN + 中文 RRF)" [level=2]',
+      '  - textbox "Query (EN / 中文)" [ref=e10]:',
+      '    - /placeholder: RISC-V vector compiler / 新闻去重',
+      '    - text: 新闻去重',
+      '  - button "Search Hybrid RAG" [ref=e11]',
+      '  - table:',
+      '    - row "Rank Dense / Lex Exact RRF Memory & Snippet":',
+      '      - columnheader "Rank"',
+      '      - columnheader "Dense / Lex"',
+      '      - columnheader "Exact RRF"',
+      '      - columnheader "Memory & Snippet"',
+      '    - row "#1 dense: 1 lex: 1 0.0328":',
+      '      - cell "#1"',
+      '      - cell "dense: 1 lex: 1"',
+      '      - cell "0.0328"',
+      '      - cell:',
+      '        - generic:',
+      '          - strong: 季度预算审批指南',
+      '          - generic: PROMOTED',
+      '        - generic: finance:ops · budget.policy · v1',
+      '        - generic: Note: unrelated snippet mentioning Dedup Threshold for illustration.',
+      '  - heading "Open Memory Conflicts (0)" [level=3]',
+      '  - status: RESOLVED Winner: mem-a',
+    ].join('\n');
+    const memoryUnrelatedRagSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/memory',
+      '- main [ref=e1]:',
+      '  - heading "记忆与知识库" [level=2]',
+      '  - paragraph: scopeRef（作用范围，例如 company:shared）与 rightsRef（权限范围）',
+      '  - heading "Bilingual Hybrid RAG Search (EN + 中文 RRF)" [level=2]',
+      '  - textbox "Query (EN / 中文)" [ref=e10]:',
+      '    - /placeholder: RISC-V vector compiler / 新闻去重',
+      '    - text: 新闻去重',
+      '  - button "Search Hybrid RAG" [ref=e11]',
+      '  - table:',
+      '    - row "Rank Dense / Lex Exact RRF Memory & Snippet":',
+      '      - columnheader "Rank"',
+      '      - columnheader "Dense / Lex"',
+      '      - columnheader "Exact RRF"',
+      '      - columnheader "Memory & Snippet"',
+      '    - row "#1 dense: 0.91 lex: 0.84 0.0328 季度财务预算审批纪要":',
+      '      - cell "#1"',
+      '      - cell "dense: 0.91 lex: 0.84"',
+      '      - cell "0.0328"',
+      '      - cell "季度财务预算审批纪要"',
+      '  - heading "Open Memory Conflicts (0)" [level=3]',
+      '  - status: RESOLVED Winner: mem-a',
+      '  - heading "Authorized Memory Catalog" [level=3]',
+      '  - table:',
+      '    - row "mem-a 新闻去重相似度阈值 0.92 (Dedup Threshold B)":',
+      '      - cell "mem-a"',
+      '      - cell "新闻去重相似度阈值 0.92 (Dedup Threshold B)"',
+    ].join('\n');
+
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'RESOLVED',
+          winning_memory_id: 'mem-a',
+        },
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 1),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingSnap, 2),
+          makeBound('ops-memory', '#/ops/memory', memorySnap, 3),
+        ],
+      }).passed,
+    ).toBe(true);
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'OPEN',
+          winning_memory_id: null,
+        },
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 1),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingSnap, 2),
+          makeBound('ops-memory', '#/ops/memory', memorySnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+    // Empty routing policy table on #/ops/models?subTab=routing MUST FAIL!
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'RESOLVED',
+          winning_memory_id: 'mem-a',
+        },
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 1),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingEmptySnap, 2),
+          makeBound('ops-memory', '#/ops/memory', memorySnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+    // Unrelated RAG hit row where seeded term appears ONLY in query textbox or memory catalog MUST FAIL!
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'RESOLVED',
+          winning_memory_id: 'mem-a',
+        },
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 1),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingSnap, 2),
+          makeBound('ops-memory', '#/ops/memory', memoryUnrelatedRagSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+    // F-006: Unrelated ranked hit mentioning generic "Dedup Threshold" only in snippet MUST FAIL!
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'RESOLVED',
+          winning_memory_id: 'mem-a',
+        },
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 1),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingSnap, 2),
+          makeBound('ops-memory', '#/ops/memory', memoryGenericSnippetSpoofSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+    // F-006: Stale result table from a DIFFERENT submitted query (input edited to 新闻去重 without re-submitting) MUST FAIL!
+    const staleQueryRecordedCalls: RecordedMcpCallEntry[] = [
+      {
+        callId: 'j-snap-0',
+        toolName: 'mcp.qa_browser.browser_snapshot',
+        arguments: {},
+        durationMs: 5,
+        outerIsError: false,
+        remoteIsError: false,
+        rejectedByPolicy: false,
+        thrownError: null,
+        capturedImageCount: 0,
+        outputText: memorySnap,
+      },
+      {
+        callId: 'j-type-other',
+        toolName: 'mcp.qa_browser.browser_type',
+        arguments: { target: 'e10', element: 'Query (EN / 中文)', text: '预算策略' },
+        durationMs: 5,
+        outerIsError: false,
+        remoteIsError: false,
+        rejectedByPolicy: false,
+        thrownError: null,
+        capturedImageCount: 0,
+        outputText: '',
+      },
+      {
+        callId: 'j-click-search',
+        toolName: 'mcp.qa_browser.browser_click',
+        arguments: { target: 'e11', element: 'Search Hybrid RAG' },
+        durationMs: 5,
+        outerIsError: false,
+        remoteIsError: false,
+        rejectedByPolicy: false,
+        thrownError: null,
+        capturedImageCount: 0,
+        outputText: '',
+      },
+      {
+        callId: 'j-type-unsubmitted',
+        toolName: 'mcp.qa_browser.browser_type',
+        arguments: { target: 'e10', element: 'Query (EN / 中文)', text: '新闻去重' },
+        durationMs: 5,
+        outerIsError: false,
+        remoteIsError: false,
+        rejectedByPolicy: false,
+        thrownError: null,
+        capturedImageCount: 0,
+        outputText: '',
+      },
+      {
+        callId: 'j-shot-after',
+        toolName: 'mcp.qa_browser.browser_take_screenshot',
+        arguments: {},
+        durationMs: 5,
+        outerIsError: false,
+        remoteIsError: false,
+        rejectedByPolicy: false,
+        thrownError: null,
+        capturedImageCount: 1,
+        outputText: '',
+        postScreenshotSnapshotText: memorySnap,
+      },
+    ];
+    expect(
+      verifyGoalJStateAndUi({
+        conflictId: 'conflict-j-1',
+        policyScope: 'domain:qa_routing',
+        conflictRow: {
+          id: 'conflict-j-1',
+          status: 'RESOLVED',
+          winning_memory_id: 'mem-a',
+        },
+        recordedCalls: staleQueryRecordedCalls,
+        boundPages: [
+          makeBound('ops-models', '#/ops/models', modelsSnap, 0),
+          makeBound('ops-models', '#/ops/models?subTab=routing', modelsRoutingSnap, 0),
+          makeBound('ops-memory', '#/ops/memory', memorySnap, 4),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Goal K: Evolution decision + audit ALLOW + Controlled A/B/C report rows (% + $) + previews + in-place task revision + budgets ledger
+    const evoSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "Proposal & Status Governance":',
+      '      - columnheader "Proposal & Status"',
+      '      - columnheader "Governance"',
+      '    - row "升级渠道评分技能 v2 CANARY":',
+      '      - cell "升级渠道评分技能 v2 CANARY"',
+      '      - cell:',
+      '        - combobox "Decision":',
+      '          - option "PROMOTE"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - combobox "Select Experiment":',
+      '    - option "渠道评分模型 A/B 对比实验 (COMPLETED)" [selected]',
+      '    - option "其他无关历史实验 (COMPLETED)"',
+      '  - button "Evaluate Report"',
+      '  - generic:',
+      '    - text: "Status:"',
+      '    - strong: COMPLETED',
+      '    - text: "Dataset:"',
+      '    - strong: dataset://qa-channel-scoring-holdout',
+      '  - table:',
+      '    - row "Arm Role Pass Rate Full Cost":',
+      '      - columnheader "Arm"',
+      '      - columnheader "Role"',
+      '      - columnheader "Pass Rate"',
+      '      - columnheader "Full Cost"',
+      '    - row "arm-a-baseline BASELINE 100.0% 2P / 0F / 0U $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "100.0% (2P / 0F / 0U)"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 100.0% 1P / 0F / 0U $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "100.0% (1P / 0F / 0U)"',
+      '      - cell "$0.02"',
+    ].join('\n');
+    const evoOtherSelectedExperimentSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "Proposal & Status Governance":',
+      '      - columnheader "Proposal & Status"',
+      '      - columnheader "Governance"',
+      '    - row "升级渠道评分技能 v2 CANARY":',
+      '      - cell "升级渠道评分技能 v2 CANARY"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - combobox "Select Experiment":',
+      '    - option "渠道评分模型 A/B 对比实验 (COMPLETED)"',
+      '    - option "其他无关历史实验 (COMPLETED)" [selected]',
+      '  - button "Evaluate Report"',
+      '  - generic:',
+      '    - text: "Status:"',
+      '    - strong: COMPLETED',
+      '    - text: "Dataset:"',
+      '    - strong: dataset://qa-channel-scoring-holdout',
+      '  - table:',
+      '    - row "arm-a-baseline BASELINE 100.0% 2P / 0F / 0U $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "100.0% (2P / 0F / 0U)"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 100.0% 1P / 0F / 0U $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "100.0% (1P / 0F / 0U)"',
+      '      - cell "$0.02"',
+    ].join('\n');
+    const evoWrongDatasetReportSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "Proposal & Status Governance":',
+      '      - columnheader "Proposal & Status"',
+      '      - columnheader "Governance"',
+      '    - row "升级渠道评分技能 v2 CANARY":',
+      '      - cell "升级渠道评分技能 v2 CANARY"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - combobox "Select Experiment":',
+      '    - option "渠道评分模型 A/B 对比实验 (COMPLETED)" [selected]',
+      '  - button "Evaluate Report"',
+      '  - generic:',
+      '    - text: "Status:"',
+      '    - strong: COMPLETED',
+      '    - text: "Dataset:"',
+      '    - strong: dataset://other-experiment-dataset',
+      '  - table:',
+      '    - row "arm-a-baseline BASELINE 100.0% 2P / 0F / 0U $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "100.0% (2P / 0F / 0U)"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 100.0% 1P / 0F / 0U $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "100.0% (1P / 0F / 0U)"',
+      '      - cell "$0.02"',
+    ].join('\n');
+    const evoStaleSelectOptionSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "Proposal & Status Governance":',
+      '      - columnheader "Proposal & Status"',
+      '      - columnheader "Governance"',
+      '    - row:',
+      '      - cell "升级渠道评分技能 v2 EXPERIMENT"',
+      '      - cell:',
+      '        - combobox "Decision":',
+      '          - option "CANARY" [selected]',
+      '          - option "PROMOTE"',
+      '        - button "Apply CANARY"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - paragraph: 渠道评分模型 A/B 对比实验 (exp-k-001)',
+      '  - table:',
+      '    - row "arm-a-baseline BASELINE 100.0% 2P / 0F / 0U $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "100.0%"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 100.0% 1P / 0F / 0U $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "100.0%"',
+      '      - cell "$0.02"',
+    ].join('\n');
+    const evoArmMetricsOutsideRowsSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "升级渠道评分技能 v2 CANARY":',
+      '      - cell "升级渠道评分技能 v2 CANARY"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - paragraph: 渠道评分模型 A/B 对比实验 (exp-k-001)',
+      '  - paragraph: arm-a-baseline BASELINE 100.0% $0.05 | arm-b-candidate VARIANT 100.0% $0.02',
+    ].join('\n');
+    const evoArmRowsMissingPassRateSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+      '- main [ref=e1]:',
+      '  - heading "Evolution Lab" [level=2]',
+      '  - paragraph: 当前流量上限：10.00% | 折合美元：$0.50',
+      '  - table:',
+      '    - row "升级渠道评分技能 v2 CANARY":',
+      '      - cell "升级渠道评分技能 v2 CANARY"',
+      '  - heading "Controlled A/B/C Full-Cost Economics Proof" [level=2]',
+      '  - paragraph: 渠道评分模型 A/B 对比实验 (exp-k-001)',
+      '  - table:',
+      '    - row "arm-a-baseline BASELINE 2P / 0F / 0U $0.05":',
+      '      - cell "arm-a-baseline"',
+      '      - cell "BASELINE"',
+      '      - cell "2P / 0F / 0U"',
+      '      - cell "$0.05"',
+      '    - row "arm-b-candidate VARIANT 1P / 0F / 0U $0.02":',
+      '      - cell "arm-b-candidate"',
+      '      - cell "VARIANT"',
+      '      - cell "1P / 0F / 0U"',
+      '      - cell "$0.02"',
+    ].join('\n');
+    const taskPostRevSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/tasks/task-k-1',
+      '- main [ref=e1]:',
+      '  - heading "全国季度渠道复盘专项任务" [level=1]',
+      '  - status: 方案 v2',
+      '  - region "执行步骤":',
+      '    - listitem: 华东区渠道复盘',
+    ].join('\n');
+    const budgetsSnap = [
+      '- Page URL: http://127.0.0.1:4100/#/ops/governance?subTab=budgets',
+      '- main [ref=e1]:',
+      '  - heading "Budget Ledger" [level=2]',
+      '  - heading "Budget Envelopes" [level=3]',
+      '  - row: QA 演进增长专项预算包 $10.00',
+    ].join('\n');
+
+    const baseGoalKInput = {
+      proposalId: 'prop-k-12345678',
+      proposalTitle: '升级渠道评分技能 v2',
+      proposalRow: { id: 'prop-k-12345678', status: 'CANARY' },
+      publishAuditCount: 1,
+      experimentId: 'exp-k-001',
+      experimentName: '渠道评分模型 A/B 对比实验',
+      expectedArmCodes: ['arm-a-baseline', 'arm-b-candidate'],
+      budgetEnvelopeId: 'env-k-1',
+      budgetEnvelopeLabel: 'QA 演进增长专项预算包',
+      targetTaskId: 'task-k-1',
+      baselineTaskIds: ['task-k-1'],
+      seededTitle: '全国季度渠道复盘专项任务',
+      baselineGoal: '汇总全国渠道数据',
+      baselinePlanVersion: 1,
+      requiredStepTitle: '华东区渠道复盘',
+      targetTask: {
+        id: 'task-k-1',
+        title: '全国季度渠道复盘专项任务',
+        goal: '汇总全国渠道数据并新增华东区渠道复盘',
+        status: 'RUNNING',
+        plan_version: 2,
+      },
+      targetSteps: [
+        {
+          step_key: 'step_k_1',
+          title: '全国渠道基线数据汇总',
+          status: 'COMPLETED',
+          plan_version: 2,
+          in_active_plan: true,
+        },
+        {
+          step_key: 'step_k_2',
+          title: '华东区渠道复盘',
+          status: 'READY',
+          plan_version: 2,
+          in_active_plan: true,
+        },
+      ],
+      companyTasks: [
+        {
+          id: 'task-k-1',
+          title: '全国季度渠道复盘专项任务',
+          goal: '汇总全国渠道数据并新增华东区渠道复盘',
+          status: 'RUNNING',
+          plan_version: 2,
+        },
+      ],
+    };
+
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(true);
+
+    // Reject stale EXPERIMENT proposal row whose <select>/combobox contains option "CANARY"
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoStaleSelectOptionSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Reject arm names/metrics appearing outside rendered report rows
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoArmMetricsOutsideRowsSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // F-007: Unselected seeded experiment option alongside another experiment's valid report MUST FAIL!
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoOtherSelectedExperimentSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // F-007: Selected seeded experiment whose displayed report Dataset belongs to another experiment MUST FAIL!
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoWrongDatasetReportSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Reject rendered arm rows missing % pass-rate metric
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoArmRowsMissingPassRateSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance?subTab=budgets', budgetsSnap, 3),
+        ],
+      }).passed,
+    ).toBe(false);
+
+    // Reject if budgets subTab capture was only on approvals tab (missing seeded envelope) or missing audit ALLOW
+    expect(
+      verifyGoalKStateAndUi({
+        ...baseGoalKInput,
+        publishAuditCount: 0,
+        targetSteps: [
+          {
+            step_key: 'step_k_2',
+            title: '华东区渠道复盘',
+            status: 'READY',
+            plan_version: 2,
+            in_active_plan: true,
+          },
+        ],
+        boundPages: [
+          makeBound('ops-evolution', '#/ops/evolution', evoSnap, 1),
+          makeBound('task-detail', '#/tasks/task-k-1', taskPostRevSnap, 2),
+          makeBound('ops-governance', '#/ops/governance', '- main:\n  - heading "Pending Action Approvals"', 3),
+        ],
+      }).passed,
+    ).toBe(false);
+  });
+
+  it('blocks unmeasured visual clipping claims, echoed textbox payloads, and ungrounded expectedBehavior (Batch 3 F-001)', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'opc-qa-b3-f001-'));
+    try {
+      const evoPngPath = join(tmpDir, 'shot-evo.png');
+      const tasksPngPath = join(tmpDir, 'shot-tasks.png');
+      await writeFile(evoPngPath, validPngBytes);
+      await writeFile(tasksPngPath, Buffer.concat([validPngBytes, Buffer.from([0x11, 0x22])]));
+      const evoSha = computePngSha256Hex(await readFile(evoPngPath));
+      const tasksSha = computePngSha256Hex(await readFile(tasksPngPath));
+
+      const evoFormSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/evolution',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "Evolution Lab" [level=2] [ref=e2]',
+        '  - textbox "touchedPaths" [ref=e3]: apps/console/src/features/approvals/ApprovalsPage.tsx',
+        '  - textbox "Approval Ref" [ref=e4]: appr-ref-2026-q4-external-mail-review',
+        '  - button "Save Draft" [ref=e5]',
+      ].join('\n');
+
+      const tasksUuidSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/tasks',
+        '- Page Title: OPC OS',
+        '- main [ref=e10]:',
+        '  - heading "我的任务" [level=1] [ref=e11]',
+        '  - status [ref=e12]: 同步正常',
+        '  - textbox "搜索任务" [ref=e13]: 渠道复盘',
+        '  - paragraph [ref=e14]: 任务条目 11111111-2222-3333-4444-555555555555 正在处理中',
+        '  - button "新建 AI 工作委托" [ref=e15]',
+      ].join('\n');
+
+      const recordedCalls: RecordedMcpCallEntry[] = [
+        makeRecordedCall({
+          callId: 'nav-evo',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/ops/evolution' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-evo',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: evoFormSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-evo',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: evoFormSnap,
+          postScreenshotSnapshotText: evoFormSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(evoFormSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(evoFormSnap),
+        }),
+        makeRecordedCall({
+          callId: 'nav-tasks',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/tasks' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-tasks',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: tasksUuidSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-tasks',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: tasksUuidSnap,
+          postScreenshotSnapshotText: tasksUuidSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(tasksUuidSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(tasksUuidSnap),
+        }),
+      ];
+
+      const savedScreenshots = [
+        {
+          callId: 'shot-evo',
+          path: evoPngPath,
+          byteLength: validPngBytes.byteLength,
+          mimeType: 'image/png' as const,
+          sha256: evoSha,
+        },
+        {
+          callId: 'shot-tasks',
+          path: tasksPngPath,
+          byteLength: validPngBytes.byteLength + 2,
+          mimeType: 'image/png' as const,
+          sha256: tasksSha,
+        },
+      ];
+
+      const review = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          // 1. Visual clipping / truncation claim on touchedPaths & Approval Ref against ARIA snapshot with full text and NO geometry box -> needsHumanReviewFindings
+          {
+            id: 'F001-VISUAL-CLIP-NO-BOX',
+            page: '#/ops/evolution',
+            viewport: '1440x900',
+            criterion: '表单输入框可见宽度与完整渲染',
+            severity: 'P2',
+            summary: 'touchedPaths 与 Approval Ref 输入框内容被截断/裁切显示不全。',
+            userAction: '静态检查 #/ops/evolution 页面表单输入字段显示',
+            expectedBehavior: 'touchedPaths 与 Approval Ref 输入框应完整渲染文本并避免边界裁切与截断。',
+            actualBehavior: '表单中的 "touchedPaths" 和 "Approval Ref" 输入框长文本右侧被截断、裁切并显示不全。',
+            evidenceCallIds: ['snap-evo', 'shot-evo'],
+            snapshotCallId: 'snap-evo',
+            screenshotCallId: 'shot-evo',
+            screenshotSha256: evoSha,
+          },
+          // 2. Echoing an input textbox value without proving a UI defect -> needsHumanReviewFindings
+          {
+            id: 'F001-ECHO-TEXTBOX-VALUE',
+            page: '#/ops/evolution',
+            viewport: '1440x900',
+            criterion: '表单输入框提示清晰度',
+            severity: 'P3',
+            summary: '输入框保留了文件路径字符串。',
+            userAction: '静态检查 #/ops/evolution 页面 touchedPaths 输入框内容',
+            expectedBehavior: 'touchedPaths 输入框应提供清晰可读说明。',
+            actualBehavior: '输入框当前仍显示 "apps/console/src/features/approvals/ApprovalsPage.tsx" 与 "appr-ref-2026-q4-external-mail-review"。',
+            evidenceCallIds: ['snap-evo', 'shot-evo'],
+            snapshotCallId: 'snap-evo',
+            screenshotCallId: 'shot-evo',
+            screenshotSha256: evoSha,
+          },
+          // 3. expectedBehavior merely echoes actualBehavior (lacks normative UX criterion / independent grounding) -> needsHumanReviewFindings
+          {
+            id: 'F001-EXPECTED-ECHOES-ACTUAL',
+            page: '#/tasks',
+            viewport: '1440x900',
+            criterion: '技术标识符可读性',
+            severity: 'P2',
+            summary: '任务卡片直接暴露原始 UUID 标识符。',
+            userAction: '静态检查 #/tasks 页面任务卡片展示',
+            expectedBehavior: '页面展示了原始标识 11111111-2222-3333-4444-555555555555。',
+            actualBehavior: '页面直接展示了原始 UUID 11111111-2222-3333-4444-555555555555。',
+            evidenceCallIds: ['snap-tasks', 'shot-tasks'],
+            snapshotCallId: 'snap-tasks',
+            screenshotCallId: 'shot-tasks',
+            screenshotSha256: tasksSha,
+          },
+          // 4. expectedBehavior only cites a bare route label ("我的任务") without grounding to a concrete control or verified defect rule -> needsHumanReviewFindings
+          {
+            id: 'F001-EXPECTED-BARE-ROUTE',
+            page: '#/tasks',
+            viewport: '1440x900',
+            criterion: '任务列表展示质量',
+            severity: 'P2',
+            summary: '任务列表直接暴露原始 UUID。',
+            userAction: '静态检查 #/tasks 页面任务列表展示',
+            expectedBehavior: '「我的任务」页面应展示更清晰的可读名称与说明。',
+            actualBehavior: '页面直接展示了原始 UUID 11111111-2222-3333-4444-555555555555。',
+            evidenceCallIds: ['snap-tasks', 'shot-tasks'],
+            snapshotCallId: 'snap-tasks',
+            screenshotCallId: 'shot-tasks',
+            screenshotSha256: tasksSha,
+          },
+          // 5. Positive control on same #/tasks capture: grounded raw UUID defect + grounded normative UUID rule -> verifiedFindings
+          {
+            id: 'F001-GROUNDED-UUID-OK',
+            page: '#/tasks',
+            viewport: '1440x900',
+            criterion: '原始技术标识符隐藏',
+            severity: 'P2',
+            summary: '任务列表向业务用户暴露原始 UUID。',
+            userAction: '静态检查 #/tasks 页面任务列表展示',
+            expectedBehavior: '任务列表应隐藏原始 UUID 并展示人类可读名称。',
+            actualBehavior: '页面直接展示了原始 UUID 11111111-2222-3333-4444-555555555555。',
+            evidenceCallIds: ['snap-tasks', 'shot-tasks'],
+            snapshotCallId: 'snap-tasks',
+            screenshotCallId: 'shot-tasks',
+            screenshotSha256: tasksSha,
+          },
+        ],
+        recordedCalls,
+        savedScreenshots,
+        requireBracketedScreenshots: true,
+      });
+
+      expect(review.rejectedFindings).toHaveLength(0);
+      expect(review.verifiedFindings.map((f) => f.id)).toEqual(['F001-GROUNDED-UUID-OK']);
+      expect(review.needsHumanReviewFindings.map((h) => h.finding.id)).toEqual([
+        'F001-VISUAL-CLIP-NO-BOX',
+        'F001-ECHO-TEXTBOX-VALUE',
+        'F001-EXPECTED-ECHOES-ACTUAL',
+        'F001-EXPECTED-BARE-ROUTE',
+      ]);
+
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F001-VISUAL-CLIP-NO-BOX')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/pixel or bounding-box measurement unavailable in ARIA snapshot text/i);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F001-ECHO-TEXTBOX-VALUE')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/echoing control\/input text is insufficient/i);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F001-EXPECTED-ECHOES-ACTUAL')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/expectedBehavior/i);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F001-EXPECTED-BARE-ROUTE')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/bare route labels are insufficient/i);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('enforces structured target resolution, multi-action completeness, and rejects arbitrary JSON arg spoofing on interactive findings (Batch 3 F-002)', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'opc-qa-b3-f002-'));
+    try {
+      const capPngPath = join(tmpDir, 'shot-cap.png');
+      await writeFile(capPngPath, validPngBytes);
+      const capSha = computePngSha256Hex(await readFile(capPngPath));
+
+      const capSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2] [ref=e2]',
+        '  - button "刷新列表" [ref=e10]',
+        '  - button "展开工具" [ref=e12]',
+        '  - table [ref=e13]:',
+        '    - row "qa_health_ping read":',
+        '      - cell "qa_health_ping" [ref=e14]',
+      ].join('\n');
+
+      // Episode only clicked e10 ("刷新列表") — NEVER clicked e12 ("展开工具") or any recovery switch.
+      // Intentionally embed "展开工具" inside unrelated JSON argument keys and misleading `element` text
+      // while `target: 'e10'` resolves cleanly to button "刷新列表" in snap-cap-pre.
+      const recordedCalls: RecordedMcpCallEntry[] = [
+        makeRecordedCall({
+          callId: 'nav-cap',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/ops/capabilities' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-cap-pre',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: capSnap,
+        }),
+        makeRecordedCall({
+          callId: 'click-refresh-only',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: {
+            target: 'e10',
+            element: '展开工具',
+            unrelatedDebugNote: '展开工具 灾难恢复自动切换开关',
+            arbitraryNestedPayload: { spoofedControl: '展开工具' },
+          },
+        }),
+        makeRecordedCall({
+          callId: 'snap-cap-post',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: capSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-cap',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: capSnap,
+          postScreenshotSnapshotText: capSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(capSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(capSnap),
+        }),
+      ];
+
+      const savedScreenshots = [
+        {
+          callId: 'shot-cap',
+          path: capPngPath,
+          byteLength: validPngBytes.byteLength,
+          mimeType: 'image/png' as const,
+          sha256: capSha,
+        },
+      ];
+
+      const review = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          // 1. Unquoted nonexistent target control after an unrelated click on the same page -> needsHumanReviewFindings
+          {
+            id: 'F002-UNRESOLVED-NONEXISTENT-TARGET',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: 'MCP 工具风险说明',
+            severity: 'P2',
+            summary: '点击不存在的灾难恢复切换开关后缺少风险说明。',
+            userAction: '点击灾难恢复自动切换开关',
+            expectedBehavior: 'qa_health_ping 工具表应提供中文风险分级说明。',
+            actualBehavior: '页面列出了 "qa_health_ping"，但缺少 "只读/写入风险" 说明。',
+            evidenceCallIds: ['click-refresh-only', 'snap-cap-post', 'shot-cap'],
+            snapshotCallId: 'snap-cap-post',
+            screenshotCallId: 'shot-cap',
+            screenshotSha256: capSha,
+          },
+          // 2. Multi-action interactive claim where only 1 of 2 claimed actions occurred -> needsHumanReviewFindings
+          {
+            id: 'F002-PARTIAL-MULTI-ACTION',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: 'MCP 工具风险说明',
+            severity: 'P2',
+            summary: '刷新并展开工具后仍缺少中文风险说明。',
+            userAction: '点击「刷新列表」然后点击「展开工具」',
+            expectedBehavior: 'qa_health_ping 工具表应提供中文风险分级说明。',
+            actualBehavior: '页面列出了 "qa_health_ping"，但缺少 "只读/写入风险" 说明。',
+            evidenceCallIds: ['click-refresh-only', 'snap-cap-post', 'shot-cap'],
+            snapshotCallId: 'snap-cap-post',
+            screenshotCallId: 'shot-cap',
+            screenshotSha256: capSha,
+          },
+          // 3. Arbitrary unrelated JSON arguments & spoofed `element` cannot override snapshot-resolved target e10 ("刷新列表") -> needsHumanReviewFindings
+          {
+            id: 'F002-ARBITRARY-JSON-ARGS-REJECTED',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: 'MCP 工具风险说明',
+            severity: 'P2',
+            summary: '点击展开工具后缺少中文风险说明。',
+            userAction: '点击「展开工具」查看外部 MCP 工具表',
+            expectedBehavior: 'qa_health_ping 工具表应提供中文风险分级说明。',
+            actualBehavior: '页面列出了 "qa_health_ping"，但缺少 "只读/写入风险" 说明。',
+            evidenceCallIds: ['click-refresh-only', 'snap-cap-post', 'shot-cap'],
+            snapshotCallId: 'snap-cap-post',
+            screenshotCallId: 'shot-cap',
+            screenshotSha256: capSha,
+          },
+          // 4. Positive control: accurately citing the single recorded click target 「刷新列表」 -> verifiedFindings
+          {
+            id: 'F002-EXACT-RECORDED-ACTION-OK',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: 'MCP 工具风险说明',
+            severity: 'P2',
+            summary: '刷新列表后工具行仍缺少中文风险说明。',
+            userAction: '点击「刷新列表」检查外部 MCP 工具表',
+            expectedBehavior: 'qa_health_ping 工具表应提供中文风险分级说明。',
+            actualBehavior: '点击「刷新列表」后页面列出了 "qa_health_ping"，但缺少 "只读/写入风险" 说明。',
+            evidenceCallIds: ['click-refresh-only', 'snap-cap-post', 'shot-cap'],
+            snapshotCallId: 'snap-cap-post',
+            screenshotCallId: 'shot-cap',
+            screenshotSha256: capSha,
+          },
+        ],
+        recordedCalls,
+        savedScreenshots,
+        requireBracketedScreenshots: true,
+      });
+
+      expect(review.rejectedFindings).toHaveLength(0);
+      expect(review.verifiedFindings.map((f) => f.id)).toEqual(['F002-EXACT-RECORDED-ACTION-OK']);
+      expect(review.needsHumanReviewFindings.map((h) => h.finding.id)).toEqual([
+        'F002-UNRESOLVED-NONEXISTENT-TARGET',
+        'F002-PARTIAL-MULTI-ACTION',
+        'F002-ARBITRARY-JSON-ARGS-REJECTED',
+      ]);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F002-UNRESOLVED-NONEXISTENT-TARGET')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/could not be resolved against recorded episode MCP actions/i);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F002-PARTIAL-MULTI-ACTION')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/do not match all material interactions.*展开工具/i);
+      expect(
+        review.needsHumanReviewFindings
+          .find((h) => h.finding.id === 'F002-ARBITRARY-JSON-ARGS-REJECTED')
+          ?.humanReviewReasons.join(' | '),
+      ).toMatch(/do not match all material interactions.*展开工具/i);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('enforces exact canonical pageKey matching and navigation episode boundaries across click URL changes and navigate_back (Batch 3 F-003)', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'opc-qa-b3-f003-'));
+    try {
+      const historyPngPath = join(tmpDir, 'shot-approvals-history.png');
+      const approvalsReturnPngPath = join(tmpDir, 'shot-approvals-return.png');
+      const backReturnPngPath = join(tmpDir, 'shot-system-back.png');
+      await writeFile(historyPngPath, validPngBytes);
+      await writeFile(approvalsReturnPngPath, Buffer.concat([validPngBytes, Buffer.from([0x31])]));
+      await writeFile(backReturnPngPath, Buffer.concat([validPngBytes, Buffer.from([0x32])]));
+      const historySha = computePngSha256Hex(await readFile(historyPngPath));
+      const approvalsReturnSha = computePngSha256Hex(await readFile(approvalsReturnPngPath));
+      const backReturnSha = computePngSha256Hex(await readFile(backReturnPngPath));
+
+      const approvalsSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/approvals',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "待我审批" [level=1] [ref=e2]',
+        '  - tab "待处理" [selected] [ref=e3]',
+        '  - tab "审批历史" [ref=e4]',
+        '  - button "展开核对" [ref=e5]',
+      ].join('\n');
+      const approvalsHistorySnap = [
+        '- Page URL: http://127.0.0.1:4100/#/approvals?tab=history',
+        '- Page Title: OPC OS',
+        '- main [ref=e1]:',
+        '  - heading "待我审批" [level=1] [ref=e2]',
+        '  - tab "待处理" [ref=e3]',
+        '  - tab "审批历史" [selected] [ref=e4]',
+        '  - status [ref=e5]: 待办队列已清空',
+        '  - button "查看归档详情" [ref=e6]',
+      ].join('\n');
+      const systemSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/system',
+        '- Page Title: OPC OS',
+        '- main [ref=e20]:',
+        '  - heading "系统运维（System Operations）" [level=2] [ref=e21]',
+        '  - tab "Replay & DR Reliability" [selected] [ref=e22]',
+        '  - button "Fence Old Site" [ref=e23]',
+      ].join('\n');
+
+      // Direct unit check on requireExactPageKey: #/approvals and bare label MUST NOT match #/approvals?tab=history
+      const historyBoundShot: BoundQaScreenshot = {
+        callId: 'shot-history',
+        path: historyPngPath,
+        byteLength: validPngBytes.byteLength,
+        mimeType: 'image/png',
+        sha256: historySha,
+        snapshotCallId: 'snap-history',
+        snapshotText: approvalsHistorySnap,
+        mainContentHash: computeNormalizedMainContentHash(approvalsHistorySnap),
+        url: 'http://127.0.0.1:4100/#/approvals?tab=history',
+        pageKey: '#/approvals?tab=history',
+        hashRoute: '#/approvals',
+        routeId: 'approvals',
+        title: 'OPC OS',
+        viewport: '1440x900',
+        contentVerified: true,
+        matchedLandmark: 'heading "待我审批"',
+        bindingConfidence: 'bracketed',
+      };
+      expect(
+        doesFindingPageMatchBoundScreenshot('#/approvals', historyBoundShot, {
+          requireExactPageKey: true,
+        }),
+      ).toBe(false);
+      expect(
+        doesFindingPageMatchBoundScreenshot('待我审批', historyBoundShot, {
+          requireExactPageKey: true,
+        }),
+      ).toBe(false);
+      expect(
+        doesFindingPageMatchBoundScreenshot('#/approvals?tab=history', historyBoundShot, {
+          requireExactPageKey: true,
+        }),
+      ).toBe(true);
+
+      const recordedCalls: RecordedMcpCallEntry[] = [
+        // Visit 1: #/approvals
+        makeRecordedCall({
+          callId: 'nav-approvals-1',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/approvals' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-approvals-visit1',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: approvalsSnap,
+        }),
+        // Click switches URL to #/approvals?tab=history (episode boundary via - Page URL:)
+        makeRecordedCall({
+          callId: 'click-tab-history',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'e4', element: '审批历史' },
+          outputText: '- Page URL: http://127.0.0.1:4100/#/approvals?tab=history\n- Page Title: OPC OS',
+        }),
+        makeRecordedCall({
+          callId: 'snap-history',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: approvalsHistorySnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-history',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: approvalsHistorySnap,
+          postScreenshotSnapshotText: approvalsHistorySnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(approvalsHistorySnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(approvalsHistorySnap),
+        }),
+        // Click returns URL back to #/approvals (second distinct visit episode!)
+        makeRecordedCall({
+          callId: 'click-tab-pending',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'e3', element: '待处理' },
+          outputText: '- Page URL: http://127.0.0.1:4100/#/approvals\n- Page Title: OPC OS',
+        }),
+        makeRecordedCall({
+          callId: 'snap-approvals-visit2',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: approvalsSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-approvals-visit2',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: approvalsSnap,
+          postScreenshotSnapshotText: approvalsSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(approvalsSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(approvalsSnap),
+        }),
+        // System visit 1 -> browser_navigate_back -> System visit 2
+        makeRecordedCall({
+          callId: 'nav-system-1',
+          toolName: 'mcp.qa_browser.browser_navigate',
+          arguments: { url: 'http://127.0.0.1:4100/#/ops/system' },
+        }),
+        makeRecordedCall({
+          callId: 'snap-system-visit1',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: systemSnap,
+        }),
+        makeRecordedCall({
+          callId: 'nav-back-to-system',
+          toolName: 'mcp.qa_browser.browser_navigate_back',
+          outputText: '- Page URL: http://127.0.0.1:4100/#/ops/system\n- Page Title: OPC OS',
+        }),
+        makeRecordedCall({
+          callId: 'snap-system-visit2',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          outputText: systemSnap,
+        }),
+        makeRecordedCall({
+          callId: 'shot-system-visit2',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          capturedImageCount: 1,
+          preScreenshotSnapshotText: systemSnap,
+          postScreenshotSnapshotText: systemSnap,
+          autoPreSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+          autoPostSnapshotContentHash: computeNormalizedMainContentHash(systemSnap),
+        }),
+      ];
+
+      const savedScreenshots = [
+        {
+          callId: 'shot-history',
+          path: historyPngPath,
+          byteLength: validPngBytes.byteLength,
+          mimeType: 'image/png' as const,
+          sha256: historySha,
+        },
+        {
+          callId: 'shot-approvals-visit2',
+          path: approvalsReturnPngPath,
+          byteLength: validPngBytes.byteLength + 1,
+          mimeType: 'image/png' as const,
+          sha256: approvalsReturnSha,
+        },
+        {
+          callId: 'shot-system-visit2',
+          path: backReturnPngPath,
+          byteLength: validPngBytes.byteLength + 1,
+          mimeType: 'image/png' as const,
+          sha256: backReturnSha,
+        },
+      ];
+
+      const review = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          // 1. Claiming #/approvals against #/approvals?tab=history bound capture -> rejectedFindings!
+          {
+            id: 'F003-WRONG-QUERY-PAGEKEY',
+            page: '#/approvals',
+            viewport: '1440x900',
+            criterion: '审批历史页筛选提示',
+            severity: 'P2',
+            summary: '审批历史页缺少导出归档按钮。',
+            userAction: '静态检查 #/approvals?tab=history 审批历史视图',
+            expectedBehavior: '「查看归档详情」工具栏应提供清晰的操作说明。',
+            actualBehavior: '页面展示了 "查看归档详情" 按钮，但缺少 "批量导出归档" 入口。',
+            evidenceCallIds: ['snap-history', 'shot-history'],
+            snapshotCallId: 'snap-history',
+            screenshotCallId: 'shot-history',
+            screenshotSha256: historySha,
+          },
+          // 2. Citing evidenceCallId from prior visit to #/approvals separated by browser_click (- Page URL: change) -> rejectedFindings!
+          {
+            id: 'F003-PRIOR-EPISODE-ACROSS-CLICK-URL',
+            page: '#/approvals',
+            viewport: '1440x900',
+            criterion: '待我审批页筛选提示',
+            severity: 'P2',
+            summary: '跨访问周期借用首次访问的 snapshotCallId。',
+            userAction: '静态检查 #/approvals 待处理视图',
+            expectedBehavior: '「展开核对」区域应提供清晰的操作说明。',
+            actualBehavior: '页面展示了 "展开核对" 按钮，但缺少 "批量驳回" 入口。',
+            evidenceCallIds: ['snap-approvals-visit1', 'snap-approvals-visit2', 'shot-approvals-visit2'],
+            snapshotCallId: 'snap-approvals-visit2',
+            screenshotCallId: 'shot-approvals-visit2',
+            screenshotSha256: approvalsReturnSha,
+          },
+          // 3. Citing evidenceCallId from prior visit separated by browser_navigate_back -> rejectedFindings!
+          {
+            id: 'F003-PRIOR-EPISODE-ACROSS-NAVIGATE-BACK',
+            page: '#/ops/system',
+            viewport: '1440x900',
+            criterion: '灾难恢复风险提示',
+            severity: 'P2',
+            summary: '跨 browser_navigate_back 边界借用先前访问的 snapshotCallId。',
+            userAction: '静态检查 #/ops/system 页面按钮与风险提示',
+            expectedBehavior: 'Fence Old Site 按钮旁应提供明确的脑裂风险警告。',
+            actualBehavior: '页面展示了 "Fence Old Site" 按钮，但缺少 "脑裂" 风险警告说明。',
+            evidenceCallIds: ['snap-system-visit1', 'snap-system-visit2', 'shot-system-visit2'],
+            snapshotCallId: 'snap-system-visit2',
+            screenshotCallId: 'shot-system-visit2',
+            screenshotSha256: backReturnSha,
+          },
+          // 4. Positive control: exact canonical pageKey #/approvals?tab=history + same-episode evidence -> verifiedFindings!
+          {
+            id: 'F003-EXACT-PAGEKEY-AND-EPISODE-OK',
+            page: '#/approvals?tab=history',
+            viewport: '1440x900',
+            criterion: '审批历史页筛选提示',
+            severity: 'P2',
+            summary: '审批历史页缺少批量导出归档入口。',
+            userAction: '静态检查 #/approvals?tab=history 审批历史视图',
+            expectedBehavior: '「查看归档详情」区域应提供清晰的操作说明。',
+            actualBehavior: '页面展示了 "查看归档详情" 按钮，但缺少 "批量导出归档" 入口。',
+            evidenceCallIds: ['snap-history', 'shot-history'],
+            snapshotCallId: 'snap-history',
+            screenshotCallId: 'shot-history',
+            screenshotSha256: historySha,
+          },
+        ],
+        recordedCalls,
+        savedScreenshots,
+        requireBracketedScreenshots: true,
+      });
+
+      expect(review.verifiedFindings.map((f) => f.id)).toEqual(['F003-EXACT-PAGEKEY-AND-EPISODE-OK']);
+      expect(review.needsHumanReviewFindings).toHaveLength(0);
+      expect(review.rejectedFindings.map((r) => r.findingId)).toEqual([
+        'F003-WRONG-QUERY-PAGEKEY',
+        'F003-PRIOR-EPISODE-ACROSS-CLICK-URL',
+        'F003-PRIOR-EPISODE-ACROSS-NAVIGATE-BACK',
+      ]);
+      expect(
+        review.rejectedFindings
+          .find((r) => r.findingId === 'F003-WRONG-QUERY-PAGEKEY')
+          ?.rejectionReasons.join(' | '),
+      ).toMatch(/does not match bound screenshot.*#\/approvals\?tab=history/i);
+      expect(
+        review.rejectedFindings
+          .find((r) => r.findingId === 'F003-PRIOR-EPISODE-ACROSS-CLICK-URL')
+          ?.rejectionReasons.join(' | '),
+      ).toMatch(/prior navigation episode/i);
+      expect(
+        review.rejectedFindings
+          .find((r) => r.findingId === 'F003-PRIOR-EPISODE-ACROSS-NAVIGATE-BACK')
+          ?.rejectionReasons.join(' | '),
+      ).toMatch(/prior navigation episode/i);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('never falls back to raw runResult.findings in runAiBrowserQaSuite when both findingReview and verifiedFindings are omitted (Batch 3 F-004)', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'opc-qa-b3-f004-'));
+    try {
+      const rawUnreviewedFinding = {
+        id: 'F004-RAW-UNREVIEWED-SHOULD-NOT-LEAK',
+        page: '#/ops/models',
+        viewport: '1440x900',
+        criterion: '未审查原始缺陷',
+        severity: 'P1' as const,
+        summary: '缺少独立审查结果时不得回退采信原始 findings。',
+        userAction: '静态检查 #/ops/models',
+        expectedBehavior: '应提供清晰单位说明。',
+        actualBehavior: '原始未审查条目。',
+        evidenceCallIds: ['snap-1', 'shot-1'],
+        snapshotCallId: 'snap-1',
+        screenshotCallId: 'shot-1',
+        screenshotSha256: 'b'.repeat(64),
+        screenshotPath: join(outDir, 'goal-J', 'shot-1.png'),
+      };
+
+      const suite = await runAiBrowserQaSuite({
+        outputDir: outDir,
+        goals: ['J'],
+        liveVision: true,
+        maxBudgetMicroUsd: 500_000n,
+        runSingleSession: async () => ({
+          mode: 'live-multimodal',
+          modelId: 'codex/gpt-6.2-sol',
+          goalId: 'J',
+          goalPrompt: 'Goal J',
+          harnessStatus: 'SUBMITTED_FOR_VERIFICATION',
+          stepResultId: 'sr-f004',
+          artifactId: 'art-f004',
+          storageRef: 'art/f004',
+          contentHash: 'hash-f004',
+          verifiedArtifactBytes: 120,
+          visitedPages: ['#/ops/models'],
+          observedPages: [],
+          toolCalls: [],
+          savedScreenshots: [],
+          // Custom runner returns raw findings while omitting BOTH `findingReview` and `verifiedFindings`
+          findings: [rawUnreviewedFinding],
+          goalVerification: { passed: true, checks: [], failureReasons: [] },
+          spendMicroUsd: '5000',
+          billingUnresolved: false,
+          spendCapExceeded: false,
+          proxyStats: { allowedCount: 1, deniedCount: 0 },
+          tokenLeaked: false,
+        }),
+      });
+
+      expect(suite.suiteStatus).toBe('PASSED');
+      expect(suite.findings).toEqual([]);
+      expect(suite.goalOutcomes[0]?.findingsCount).toBe(0);
+      expect(suite.findingReviewSummary).toEqual({
+        reviewerType: 'deterministic-evidence-auditor',
+        totalCandidates: 0,
+        verifiedCount: 0,
+        needsHumanReviewCount: 0,
+        rejectedCount: 0,
+      });
+
+      const summaryMd = await readFile(join(outDir, 'ai-ux-suite-summary.md'), 'utf8');
+      expect(summaryMd).not.toContain('F004-RAW-UNREVIEWED-SHOULD-NOT-LEAK');
+      const reviewedJson = JSON.parse(
+        await readFile(join(outDir, 'ai-ux-reviewed-findings.json'), 'utf8'),
+      ) as {
+        readonly totalCandidates: number;
+        readonly verifiedCount: number;
+        readonly verifiedFindings: readonly unknown[];
+      };
+      expect(reviewedJson.totalCandidates).toBe(0);
+      expect(reviewedJson.verifiedCount).toBe(0);
+      expect(reviewedJson.verifiedFindings).toEqual([]);
+      const reviewedMd = await readFile(join(outDir, 'ai-ux-reviewed-findings.md'), 'utf8');
+      expect(reviewedMd).not.toContain('F004-RAW-UNREVIEWED-SHOULD-NOT-LEAK');
+    } finally {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('enforces polarity-aware control state checks, independent expectedBehavior grounding, chronological interaction order, and strict capture-index cutoffs (Batch 3 R2 F-001, F-002, F-003)', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'opc-qa-b3-r2-'));
+    try {
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+        'base64',
+      );
+      const pngPath = join(outDir, 'r2-cap.png');
+      await writeFile(pngPath, pngBytes);
+      const pngSha = createHash('sha256').update(pngBytes).digest('hex');
+
+      const capsSnap = [
+        '- Page URL: http://127.0.0.1:4100/#/ops/capabilities',
+        '- Page Title: OPC OS — Founder Console v1.3',
+        '- main [ref=e1]:',
+        '  - heading "能力注册表与外部 MCP（Capabilities & Skills）" [level=2]',
+        '  - button "Export report" [ref=b1]',
+        '  - button "展开工具列表" [ref=b2]',
+        '  - button "刷新列表" [ref=b3]',
+      ].join('\n');
+
+      // Case 1 (F-001): Enabled "Export report" button claimed "not clickable" or demanding an uncorroborated confirmation dialog MUST route to Needs Human Review
+      const f001Calls: RecordedMcpCallEntry[] = [
+        {
+          callId: 'r2-snap-1',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          arguments: {},
+          durationMs: 5,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 0,
+          outputText: capsSnap,
+        },
+        {
+          callId: 'r2-shot-1',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          arguments: {},
+          durationMs: 8,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 1,
+          outputText: '',
+          preScreenshotSnapshotText: capsSnap,
+          postScreenshotSnapshotText: capsSnap,
+        },
+      ];
+      const f001Shots: SavedQaScreenshot[] = [
+        {
+          callId: 'r2-shot-1',
+          path: pngPath,
+          byteLength: pngBytes.byteLength,
+          mimeType: 'image/png',
+          sha256: pngSha,
+        },
+      ];
+      const f001Res = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          {
+            id: 'R2-F001-NEGATED-CLICKABLE',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: '交互控件可用性',
+            severity: 'P2',
+            summary: 'Export report button is not clickable.',
+            userAction: '静态检查 #/ops/capabilities 顶部操作按钮',
+            expectedBehavior: 'Export report button must be clickable and enabled.',
+            actualBehavior: 'Export report button is not clickable on the capabilities page.',
+            evidenceCallIds: ['r2-snap-1', 'r2-shot-1'],
+            snapshotCallId: 'r2-snap-1',
+            screenshotCallId: 'r2-shot-1',
+            screenshotSha256: pngSha,
+          },
+          {
+            id: 'R2-F001-UNCORROBORATED-CONFIRM',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: '安全确认护栏',
+            severity: 'P2',
+            summary: 'Export report button lacks a confirmation dialog.',
+            userAction: '静态检查 #/ops/capabilities 操作按钮',
+            expectedBehavior: 'Export report button must display a confirmation dialog before running.',
+            actualBehavior: 'Export report button is still clickable without confirmation.',
+            evidenceCallIds: ['r2-snap-1', 'r2-shot-1'],
+            snapshotCallId: 'r2-snap-1',
+            screenshotCallId: 'r2-shot-1',
+            screenshotSha256: pngSha,
+          },
+        ],
+        recordedCalls: f001Calls,
+        savedScreenshots: f001Shots,
+        requireBracketedScreenshots: true,
+      });
+      expect(f001Res.verifiedFindings).toHaveLength(0);
+      expect(f001Res.needsHumanReviewFindings).toHaveLength(2);
+
+      // Case 2 (F-002): Trace expands tools (idx 1) then refreshes list (idx 2); reverse-order claim ("刷新列表" then "展开工具列表") MUST route to Needs Human Review, while true chronological order passes!
+      const f002Calls: RecordedMcpCallEntry[] = [
+        {
+          callId: 'ord-snap-0',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          arguments: {},
+          durationMs: 5,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 0,
+          outputText: capsSnap,
+        },
+        {
+          callId: 'ord-click-expand',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'b2', element: '展开工具列表' },
+          durationMs: 6,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 0,
+          outputText: '',
+        },
+        {
+          callId: 'ord-click-refresh',
+          toolName: 'mcp.qa_browser.browser_click',
+          arguments: { target: 'b3', element: '刷新列表' },
+          durationMs: 6,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 0,
+          outputText: '',
+        },
+        {
+          callId: 'ord-shot-3',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          arguments: {},
+          durationMs: 8,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 1,
+          outputText: '',
+          preScreenshotSnapshotText: capsSnap,
+          postScreenshotSnapshotText: capsSnap,
+        },
+      ];
+      const f002Shots: SavedQaScreenshot[] = [
+        {
+          callId: 'ord-shot-3',
+          path: pngPath,
+          byteLength: pngBytes.byteLength,
+          mimeType: 'image/png',
+          sha256: pngSha,
+        },
+      ];
+      const f002Res = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          {
+            id: 'R2-F002-REVERSE-ORDER',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: '交互顺序核验',
+            severity: 'P2',
+            summary: '先刷新再展开后仍缺少导出说明。',
+            userAction: '先点击「刷新列表」再点击「展开工具列表」',
+            expectedBehavior: '「展开工具列表」旁应提供清晰的风险说明与导出提示。',
+            actualBehavior: '页面展示了「展开工具列表」按钮，但缺少「批量导出清单」操作入口。',
+            evidenceCallIds: ['ord-snap-0', 'ord-click-expand', 'ord-click-refresh', 'ord-shot-3'],
+            snapshotCallId: 'ord-shot-3',
+            screenshotCallId: 'ord-shot-3',
+            screenshotSha256: pngSha,
+          },
+          {
+            id: 'R2-F002-TRUE-ORDER',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: '交互顺序核验',
+            severity: 'P2',
+            summary: '先展开再刷新后仍缺少导出说明。',
+            userAction: '先点击「展开工具列表」再点击「刷新列表」',
+            expectedBehavior: '「展开工具列表」旁应提供清晰的风险说明与导出提示。',
+            actualBehavior: '页面展示了「展开工具列表」按钮，但缺少「批量导出清单」操作入口。',
+            evidenceCallIds: ['ord-snap-0', 'ord-click-expand', 'ord-click-refresh', 'ord-shot-3'],
+            snapshotCallId: 'ord-shot-3',
+            screenshotCallId: 'ord-shot-3',
+            screenshotSha256: pngSha,
+          },
+        ],
+        recordedCalls: f002Calls,
+        savedScreenshots: f002Shots,
+        requireBracketedScreenshots: true,
+      });
+      expect(f002Res.verifiedFindings.map((f) => f.id)).toEqual(['R2-F002-TRUE-ORDER']);
+      expect(f002Res.needsHumanReviewFindings.map((f) => f.finding.id)).toEqual([
+        'R2-F002-REVERSE-ORDER',
+      ]);
+      expect(
+        f002Res.needsHumanReviewFindings[0]?.humanReviewReasons.join(' | '),
+      ).toMatch(/chronological order/i);
+
+      // Case 3 (F-003): A following explicit snapshot MUST NOT become boundShot.snapshotCallId and citing it in evidenceCallIds MUST BE REJECTED!
+      const f003Calls: RecordedMcpCallEntry[] = [
+        {
+          callId: 'f3-shot-0',
+          toolName: 'mcp.qa_browser.browser_take_screenshot',
+          arguments: {},
+          durationMs: 8,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 1,
+          outputText: '',
+          preScreenshotSnapshotText: capsSnap,
+          postScreenshotSnapshotText: capsSnap,
+        },
+        {
+          callId: 'f3-later-snap-1',
+          toolName: 'mcp.qa_browser.browser_snapshot',
+          arguments: {},
+          durationMs: 5,
+          outerIsError: false,
+          remoteIsError: false,
+          rejectedByPolicy: false,
+          thrownError: null,
+          capturedImageCount: 0,
+          outputText: capsSnap,
+        },
+      ];
+      const f003Shots: SavedQaScreenshot[] = [
+        {
+          callId: 'f3-shot-0',
+          path: pngPath,
+          byteLength: pngBytes.byteLength,
+          mimeType: 'image/png',
+          sha256: pngSha,
+        },
+      ];
+      const f003Corr = correlateLiveObservedPagesAndScreenshots({
+        recordedCalls: f003Calls,
+        savedScreenshots: f003Shots,
+        requireBracketedScreenshots: true,
+      });
+      expect(f003Corr.boundScreenshotsByCallId.get('f3-shot-0')?.snapshotCallId).toBe('f3-shot-0');
+
+      const f003Res = await reviewQaFindingsIndependently({
+        rawCandidates: [
+          {
+            id: 'R2-F003-LATER-SNAPSHOT-CITED',
+            page: '#/ops/capabilities',
+            viewport: '1440x900',
+            criterion: '时间顺序截断校验',
+            severity: 'P2',
+            summary: '引用截图之后的快照必须被拒绝。',
+            userAction: '静态检查 #/ops/capabilities 操作按钮',
+            expectedBehavior: '「展开工具列表」旁应提供清晰的风险说明与导出提示。',
+            actualBehavior: '页面展示了「展开工具列表」按钮，但缺少「批量导出清单」操作入口。',
+            evidenceCallIds: ['f3-shot-0', 'f3-later-snap-1'],
+            snapshotCallId: 'f3-shot-0',
+            screenshotCallId: 'f3-shot-0',
+            screenshotSha256: pngSha,
+          },
+        ],
+        recordedCalls: f003Calls,
+        savedScreenshots: f003Shots,
+        requireBracketedScreenshots: true,
+      });
+      expect(f003Res.verifiedFindings).toHaveLength(0);
+      expect(f003Res.rejectedFindings).toHaveLength(1);
+      expect(f003Res.rejectedFindings[0]?.rejectionReasons.join(' | ')).toMatch(/AFTER cited capture/i);
+    } finally {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 });

@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createKernelRuntimePort } from '../../apps/server/src/background-runtime.js';
 import {
   CommandBus,
   addProviderLimitRule,
@@ -13,12 +16,15 @@ import {
   delegateEnvelope,
   getBudgetAccount,
   getEnvelope,
+  lockCompanyGuard,
   markTicketHandoff,
   moveReservationToRisk,
   openEnvelope,
+  promoteQueuedTickets,
   reconcileRiskReservationInTx,
   registerProviderAccount,
   releaseOrObserveTicket,
+  releaseOrObserveTicketInTx,
   releaseReservation,
   requestGatewaySlot,
   reserveBudget,
@@ -30,8 +36,23 @@ import {
   withTransaction,
 } from '../../packages/kernel/src/index.js';
 import {
+  LocalArtifactStore,
+  MockMcpServer,
+  type ModelCapabilities,
+  type ModelGatewayPort,
+} from '../../packages/gateway/src/index.js';
+import {
+  AgentHarness,
+  type RuntimeKernelPort,
+} from '../../packages/runtime/src/index.js';
+import {
+  registerContinuityPlan,
+  transitionDegradationTier,
+} from '../../packages/operations/src/index.js';
+import {
   OpcError,
   microUsd,
+  nonNegativeMicroUsd,
   type MicroUsd,
   type TicketId,
 } from '../../packages/shared/src/index.js';
@@ -1194,7 +1215,7 @@ describe('M1 Task 4: Hierarchical Budget Ledger, Gateway Concurrency Slots, Prov
         deploymentRef: 'gpt-4o',
         dimension: 'RPM',
         limitValue: 1n,
-        windowMs: 120n,
+        windowMs: 500n,
       });
       await addProviderLimitRule(bus, {
         companyId: companyA.companyId,
@@ -1222,7 +1243,7 @@ describe('M1 Task 4: Hierarchical Budget Ledger, Gateway Concurrency Slots, Prov
         'QUOTA_EXCEEDED',
       );
 
-      // 1st RPM call admitted, handed off, and RELEASED; 2nd call within 120ms window still QUEUED!
+      // 1st RPM call admitted, handed off, and RELEASED; 2nd call within 500ms window still QUEUED!
       const rpm1 = await requestGatewaySlot(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: agent.result.principalId,
@@ -1279,8 +1300,8 @@ describe('M1 Task 4: Hierarchical Budget Ledger, Gateway Concurrency Slots, Prov
         idempotencyKey: 'cancel-other-dep',
       });
 
-      // After 150ms, RPM window decays -> new request promotes rpm2Queued ahead of itself (no queue jumping)!
-      await sleepMs(160);
+      // After 560ms, RPM window decays -> new request promotes rpm2Queued ahead of itself (no queue jumping)!
+      await sleepMs(560);
       const rpm3 = await requestGatewaySlot(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: agent.result.principalId,
@@ -1575,6 +1596,1374 @@ describe('M1 Task 4: Hierarchical Budget Ledger, Gateway Concurrency Slots, Prov
         }),
         'BUDGET_EXCEEDED',
       );
+    });
+  });
+
+  it('Batch 5.3.1: enforces multi-connection RPM/TPM rolling-window conservation, rejects impossible TPM under saturated RPM, and binds post-reservation provider rules at handoff', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'RPM Concurrency Conservation Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 5, maxQueued: 20, maxWaitMs: 60_000 },
+        idempotencyKey: 'boot-rpm-conc',
+      });
+      const bus = new CommandBus(pool);
+
+      const reconciler = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rpm-conc-reconciler',
+        kind: 'service',
+        name: 'RPM-Reconciler',
+        permissions: ['action.reconcile'],
+      });
+      const agent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rpm-conc-agent',
+        kind: 'agent',
+        name: 'RPM-Agent',
+        permissions: ['org.request.route'],
+      });
+
+      const prov = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rpm-conc-prov',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rpm-conc-01',
+        credentialRef: 'env:OPENAI_RPM_CONC_KEY',
+      });
+
+      // 1. Post-reservation new provider rule MUST be enforced & bound at markTicketHandoff (no over-issuance).
+      const preRule1 = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-handoff-guard',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'pre-rule-1',
+        requestedTokens: 300n,
+        idempotencyKey: 'pre-rule-1',
+      });
+      const preRule2 = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-handoff-guard',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'pre-rule-2',
+        requestedTokens: 300n,
+        idempotencyKey: 'pre-rule-2',
+      });
+      expect(preRule1.result.state).toBe('RESERVED');
+      expect(preRule2.result.state).toBe('RESERVED');
+
+      // Now add a strict CONCURRENCY = 1 rule for 'gpt-4o-handoff-guard' AFTER both tickets were RESERVED.
+      const postResRule = await addProviderLimitRule(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'post-res-conc-1',
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-handoff-guard',
+        dimension: 'CONCURRENCY',
+        limitValue: 1n,
+      });
+
+      // First ticket hands off cleanly and binds the newly added rule in opc.provider_ticket_binding.
+      const hoPre1 = await markTicketHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        ticketId: preRule1.result.ticketId,
+        idempotencyKey: 'ho-pre-rule-1',
+      });
+      expect(hoPre1.result.state).toBe('HANDOFF_MARKED');
+
+      const boundPre1 = await pool.query<{ readonly reserved_units: string }>(
+        `SELECT reserved_units FROM opc.provider_ticket_binding
+         WHERE company_id = $1 AND ticket_id = $2 AND rule_id = $3`,
+        [seeded.companyId, preRule1.result.ticketId, postResRule.result.ruleId],
+      );
+      expect(boundPre1.rows).toHaveLength(1);
+      expect(boundPre1.rows[0]?.reserved_units).toBe('1');
+
+      // Second already-RESERVED ticket MUST NOT over-issue the newly added CONCURRENCY = 1 rule at handoff!
+      await expectOpcErrorCode(
+        markTicketHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          ticketId: preRule2.result.ticketId,
+          idempotencyKey: 'ho-pre-rule-2-blocked',
+        }),
+        'RESOURCE_BUSY',
+      );
+
+      // Clean up preRule1 and preRule2.
+      await releaseOrObserveTicket(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reconciler.result.principalId,
+        ticketId: preRule1.result.ticketId,
+        outcome: 'RELEASED',
+        evidenceRef: 'pre-rule-1-done',
+        idempotencyKey: 'rel-pre-rule-1',
+      });
+      await cancelQueuedTicket(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        ticketId: preRule2.result.ticketId,
+        idempotencyKey: 'cancel-pre-rule-2',
+      });
+
+      // 2. Multi-connection concurrent RPM=1 / TPM=1000 burst on 'gpt-4o-concurrent' (6 independent PG pools).
+      const rpmRule = await addProviderLimitRule(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'conc-rpm-rule',
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-concurrent',
+        dimension: 'RPM',
+        limitValue: 1n,
+        windowMs: 600n,
+      });
+      await addProviderLimitRule(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'conc-tpm-rule',
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-concurrent',
+        dimension: 'TPM',
+        limitValue: 1000n,
+        windowMs: 5_000n,
+      });
+
+      const pools = Array.from({ length: 6 }, () => clonePgPool(pool));
+      try {
+        const burstResults = await Promise.all(
+          pools.map((p, idx) =>
+            requestGatewaySlot(new CommandBus(p), {
+              companyId: seeded.companyId,
+              actorPrincipalId: agent.result.principalId,
+              providerAccountId: prov.result.providerAccountId,
+              deploymentRef: 'gpt-4o-concurrent',
+              requestKind: 'MODEL_CALL',
+              requestKey: `burst-${idx}`,
+              requestedTokens: 400n,
+              priority: idx === 5 ? 10 : 1,
+              idempotencyKey: `burst-req-${idx}`,
+            }),
+          ),
+        );
+
+        const burstReserved = burstResults.filter((r) => r.result.state === 'RESERVED');
+        const burstQueued = burstResults.filter((r) => r.result.state === 'QUEUED');
+        expect(burstReserved).toHaveLength(1);
+        expect(burstQueued).toHaveLength(5);
+
+        // Even while RPM=1 is SATURATED (used=1/1), an impossible TPM request (1500 > 1000)
+        // MUST still fail immediately with QUOTA_EXCEEDED rather than enqueueing as QUEUED!
+        await expectOpcErrorCode(
+          requestGatewaySlot(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-concurrent',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'impossible-tpm-under-saturated-rpm',
+            requestedTokens: 1500n,
+            idempotencyKey: 'impossible-tpm-under-saturated-rpm',
+          }),
+          'QUOTA_EXCEEDED',
+        );
+
+        // Handoff & release the 1 reserved ticket; during the 600ms rolling window,
+        // concurrent promoteQueuedTickets + requestGatewaySlot across 4 connections MUST NOT over-issue!
+        const winnerTicketId = burstReserved[0]!.result.ticketId;
+        await markTicketHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          ticketId: winnerTicketId,
+          idempotencyKey: 'burst-ho-0',
+        });
+        const relWinner = await releaseOrObserveTicket(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reconciler.result.principalId,
+          ticketId: winnerTicketId,
+          outcome: 'RELEASED',
+          evidenceRef: 'burst-done-0',
+          idempotencyKey: 'burst-rel-0',
+        });
+        expect(relWinner.result.promotedTickets).toHaveLength(0);
+
+        const midWindowOps = await Promise.all([
+          promoteQueuedTickets(pools[0]!, seeded.companyId),
+          promoteQueuedTickets(pools[1]!, seeded.companyId),
+          requestGatewaySlot(new CommandBus(pools[2]!), {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-concurrent',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'mid-window-new-1',
+            requestedTokens: 200n,
+            idempotencyKey: 'mid-window-new-1',
+          }),
+          requestGatewaySlot(new CommandBus(pools[3]!), {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-concurrent',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'mid-window-new-2',
+            requestedTokens: 200n,
+            idempotencyKey: 'mid-window-new-2',
+          }),
+        ]);
+        expect(midWindowOps[0].promotedCount).toBe(0);
+        expect(midWindowOps[1].promotedCount).toBe(0);
+        expect(midWindowOps[2].result.state).toBe('QUEUED');
+        expect(midWindowOps[3].result.state).toBe('QUEUED');
+
+        // Verify DB conservation inside rolling window: 0 RESERVED/HANDOFF/UNKNOWN + 1 RELEASED binding = 1/1 RPM.
+        const activeBindingsMid = await pool.query<{ readonly cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM opc.provider_ticket_binding b
+           JOIN opc.agent_request_ticket t ON t.company_id = b.company_id AND t.id = b.ticket_id
+           WHERE b.company_id = $1 AND b.rule_id = $2
+             AND t.state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
+          [seeded.companyId, rpmRule.result.ruleId],
+        );
+        expect(Number(activeBindingsMid.rows[0]?.cnt ?? '-1')).toBe(0);
+
+        // Wait past the 600ms RPM window -> race 4 concurrent promotions/requests across independent pools:
+        // STRICTLY 1 queued ticket is promoted to RESERVED (never 2!), preserving RPM=1 conservation!
+        await sleepMs(660);
+        const postWindowPromos = await Promise.all([
+          promoteQueuedTickets(pools[0]!, seeded.companyId),
+          promoteQueuedTickets(pools[1]!, seeded.companyId),
+          promoteQueuedTickets(pools[2]!, seeded.companyId),
+          requestGatewaySlot(new CommandBus(pools[3]!), {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-concurrent',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'post-window-late',
+            requestedTokens: 200n,
+            idempotencyKey: 'post-window-late',
+          }),
+        ]);
+
+        const totalPromoted =
+          postWindowPromos[0].promotedCount +
+          postWindowPromos[1].promotedCount +
+          postWindowPromos[2].promotedCount;
+        const lateState = postWindowPromos[3].result.state;
+        // Either one of the 3 promoters promoted 1 queued ticket (and late request was QUEUED),
+        // OR the late request ran first, promoted 1 queued ticket inside requestGatewaySlot, and was itself QUEUED!
+        expect(lateState).toBe('QUEUED');
+        expect(totalPromoted).toBeLessThanOrEqual(1);
+
+        const activeBindingsPost = await pool.query<{ readonly cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM opc.provider_ticket_binding b
+           JOIN opc.agent_request_ticket t ON t.company_id = b.company_id AND t.id = b.ticket_id
+           WHERE b.company_id = $1 AND b.rule_id = $2
+             AND t.state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
+          [seeded.companyId, rpmRule.result.ruleId],
+        );
+        expect(Number(activeBindingsPost.rows[0]?.cnt ?? '-1')).toBe(1);
+      } finally {
+        await Promise.all(pools.map((p) => p.end()));
+      }
+
+      // Helper to cancel leftover QUEUED (first) then RESERVED tickets so subsequent phases run cleanly.
+      const cleanupOpenTickets = async (prefix: string): Promise<void> => {
+        const openRes = await pool.query<{ readonly id: string }>(
+          `SELECT id
+           FROM opc.agent_request_ticket
+           WHERE company_id = $1 AND state IN ('QUEUED', 'RESERVED')
+           ORDER BY CASE WHEN state = 'QUEUED' THEN 0 ELSE 1 END, queue_seq ASC`,
+          [seeded.companyId],
+        );
+        for (const [idx, row] of openRes.rows.entries()) {
+          await cancelQueuedTicket(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            ticketId: row.id as TicketId,
+            idempotencyKey: `${prefix}-cleanup-${idx}-${row.id}`,
+          });
+        }
+      };
+
+      await cleanupOpenTickets('post-rpm-conc');
+
+      // 3. F-001: Rule added BETWEEN two handoffs backfills existing HANDOFF_MARKED usage,
+      //    and rule added right after recent RELEASED backfills in-window RPM usage.
+      {
+        const betweenA = await requestGatewaySlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-between-handoffs',
+          requestKind: 'MODEL_CALL',
+          requestKey: 'between-a',
+          requestedTokens: 300n,
+          idempotencyKey: 'between-a-slot',
+        });
+        const betweenB = await requestGatewaySlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-between-handoffs',
+          requestKind: 'MODEL_CALL',
+          requestKey: 'between-b',
+          requestedTokens: 300n,
+          idempotencyKey: 'between-b-slot',
+        });
+        expect(betweenA.result.state).toBe('RESERVED');
+        expect(betweenB.result.state).toBe('RESERVED');
+
+        // Hand off Ticket A FIRST (before any rule exists on 'gpt-4o-between-handoffs').
+        const hoBetweenA = await markTicketHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          ticketId: betweenA.result.ticketId,
+          idempotencyKey: 'between-a-handoff',
+        });
+        expect(hoBetweenA.result.state).toBe('HANDOFF_MARKED');
+
+        // THEN add CONCURRENCY = 1 rule -> MUST backfill Ticket A's binding immediately.
+        const betweenConcRule = await addProviderLimitRule(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'between-conc-1-rule',
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-between-handoffs',
+          dimension: 'CONCURRENCY',
+          limitValue: 1n,
+        });
+
+        const backfilledConc = await pool.query<{ readonly reserved_units: string }>(
+          `SELECT reserved_units
+           FROM opc.provider_ticket_binding
+           WHERE company_id = $1 AND ticket_id = $2 AND rule_id = $3`,
+          [seeded.companyId, betweenA.result.ticketId, betweenConcRule.result.ruleId],
+        );
+        expect(backfilledConc.rows).toHaveLength(1);
+        expect(backfilledConc.rows[0]?.reserved_units).toBe('1');
+
+        // Ticket B handoff MUST fail with RESOURCE_BUSY (zero over-issuance!).
+        await expectOpcErrorCode(
+          markTicketHandoff(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            ticketId: betweenB.result.ticketId,
+            idempotencyKey: 'between-b-handoff-blocked',
+          }),
+          'RESOURCE_BUSY',
+        );
+
+        await cancelQueuedTicket(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          ticketId: betweenB.result.ticketId,
+          idempotencyKey: 'between-b-cancel',
+        });
+
+        // Release Ticket A -> right AFTER release, add RPM = 1 (windowMs: 500n).
+        const relBetweenA = await releaseOrObserveTicket(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reconciler.result.principalId,
+          ticketId: betweenA.result.ticketId,
+          outcome: 'RELEASED',
+          evidenceRef: 'between-a-done',
+          idempotencyKey: 'between-a-release',
+        });
+        expect(relBetweenA.result.state).toBe('RELEASED');
+
+        const postReleaseRpmRule = await addProviderLimitRule(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'between-post-release-rpm-1',
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-between-handoffs',
+          dimension: 'RPM',
+          limitValue: 1n,
+          windowMs: 500n,
+        });
+
+        const backfilledRpm = await pool.query<{ readonly reserved_units: string }>(
+          `SELECT reserved_units
+           FROM opc.provider_ticket_binding
+           WHERE company_id = $1 AND ticket_id = $2 AND rule_id = $3`,
+          [seeded.companyId, betweenA.result.ticketId, postReleaseRpmRule.result.ruleId],
+        );
+        expect(backfilledRpm.rows).toHaveLength(1);
+        expect(backfilledRpm.rows[0]?.reserved_units).toBe('1');
+
+        // Next request on 'gpt-4o-between-handoffs' within the 500ms window MUST be QUEUED (not RESERVED)!
+        const betweenC = await requestGatewaySlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-between-handoffs',
+          requestKind: 'MODEL_CALL',
+          requestKey: 'between-c-after-rpm-backfill',
+          requestedTokens: 200n,
+          idempotencyKey: 'between-c-slot',
+        });
+        expect(betweenC.result.state).toBe('QUEUED');
+
+        await cleanupOpenTickets('post-f001');
+      }
+
+      // 4. F-003: 6-pool TPM conservation phase with spare RPM (RPM=10, TPM=1000, windowMs=500n).
+      {
+        await addProviderLimitRule(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'tpm-conc-rpm-10',
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-tpm-conc',
+          dimension: 'RPM',
+          limitValue: 10n,
+          windowMs: 500n,
+        });
+        const tpmConcRule = await addProviderLimitRule(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'tpm-conc-tpm-1000',
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-tpm-conc',
+          dimension: 'TPM',
+          limitValue: 1000n,
+          windowMs: 500n,
+        });
+
+        const tpmPools = Array.from({ length: 6 }, () => clonePgPool(pool));
+        try {
+          const tpmBurst = await Promise.all(
+            tpmPools.map((p, idx) =>
+              requestGatewaySlot(new CommandBus(p), {
+                companyId: seeded.companyId,
+                actorPrincipalId: agent.result.principalId,
+                providerAccountId: prov.result.providerAccountId,
+                deploymentRef: 'gpt-4o-tpm-conc',
+                requestKind: 'MODEL_CALL',
+                requestKey: `tpm-burst-${idx}`,
+                requestedTokens: 400n,
+                idempotencyKey: `tpm-burst-req-${idx}`,
+              }),
+            ),
+          );
+
+          const tpmReserved = tpmBurst.filter((r) => r.result.state === 'RESERVED');
+          const tpmQueued = tpmBurst.filter((r) => r.result.state === 'QUEUED');
+          expect(tpmReserved).toHaveLength(2);
+          expect(tpmQueued).toHaveLength(4);
+
+          const sumActiveInitial = await pool.query<{ readonly total_units: string }>(
+            `SELECT COALESCE(SUM(b.reserved_units), 0)::text AS total_units
+             FROM opc.provider_ticket_binding b
+             JOIN opc.agent_request_ticket t ON t.company_id = b.company_id AND t.id = b.ticket_id
+             WHERE b.company_id = $1 AND b.rule_id = $2
+               AND t.state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
+            [seeded.companyId, tpmConcRule.result.ruleId],
+          );
+          expect(BigInt(sumActiveInitial.rows[0]?.total_units ?? '-1')).toBe(800n);
+
+          // Hand off & release 1 of the 2 reserved tickets inside the 500ms TPM window.
+          const firstReservedId = tpmReserved[0]!.result.ticketId;
+          await markTicketHandoff(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            ticketId: firstReservedId,
+            idempotencyKey: 'tpm-conc-ho-0',
+          });
+          const relTpm0 = await releaseOrObserveTicket(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: reconciler.result.principalId,
+            ticketId: firstReservedId,
+            outcome: 'RELEASED',
+            evidenceRef: 'tpm-conc-done-0',
+            idempotencyKey: 'tpm-conc-rel-0',
+          });
+          expect(relTpm0.result.promotedTickets).toHaveLength(0);
+
+          const sumWithWindow = await pool.query<{ readonly total_units: string }>(
+            `SELECT COALESCE(SUM(b.reserved_units), 0)::text AS total_units
+             FROM opc.provider_ticket_binding b
+             JOIN opc.agent_request_ticket t ON t.company_id = b.company_id AND t.id = b.ticket_id
+             JOIN opc.provider_limit_rule r ON r.company_id = b.company_id AND r.id = b.rule_id
+             WHERE b.company_id = $1 AND b.rule_id = $2
+               AND (
+                 t.state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')
+                 OR (
+                   t.state = 'RELEASED'
+                   AND t.ended_at > clock_timestamp() - (r.window_ms * interval '1 millisecond')
+                 )
+               )`,
+            [seeded.companyId, tpmConcRule.result.ruleId],
+          );
+          expect(BigInt(sumWithWindow.rows[0]?.total_units ?? '-1')).toBe(800n);
+
+          const midWindowTpmReq = await requestGatewaySlot(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-tpm-conc',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'tpm-mid-window-400',
+            requestedTokens: 400n,
+            idempotencyKey: 'tpm-mid-window-400',
+          });
+          expect(midWindowTpmReq.result.state).toBe('QUEUED');
+
+          // Wait past 500ms TPM window -> concurrent promotions across 3 pools resume admission strictly up to 800n (<= 1000n).
+          await sleepMs(560);
+          const tpmPromos = await Promise.all([
+            promoteQueuedTickets(tpmPools[0]!, seeded.companyId),
+            promoteQueuedTickets(tpmPools[1]!, seeded.companyId),
+            promoteQueuedTickets(tpmPools[2]!, seeded.companyId),
+          ]);
+          const totalTpmPromoted =
+            tpmPromos[0].promotedCount + tpmPromos[1].promotedCount + tpmPromos[2].promotedCount;
+          expect(totalTpmPromoted).toBe(1);
+
+          const sumActivePostWindow = await pool.query<{ readonly total_units: string }>(
+            `SELECT COALESCE(SUM(b.reserved_units), 0)::text AS total_units
+             FROM opc.provider_ticket_binding b
+             JOIN opc.agent_request_ticket t ON t.company_id = b.company_id AND t.id = b.ticket_id
+             WHERE b.company_id = $1 AND b.rule_id = $2
+               AND t.state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
+            [seeded.companyId, tpmConcRule.result.ruleId],
+          );
+          expect(BigInt(sumActivePostWindow.rows[0]?.total_units ?? '-1')).toBe(800n);
+        } finally {
+          await Promise.all(tpmPools.map((p) => p.end()));
+        }
+
+        await cleanupOpenTickets('post-f003');
+      }
+
+      // 5. F-012 / F-003: 2-connection PG16 post-lock clock sampling check (materialized CTE in lockCompanyGuard)
+      //    with deterministic pg_blocking_pids() observation before RPM window expiry.
+      {
+        const postLockWindowMs = 500n;
+        await addProviderLimitRule(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'postlock-rpm-1-500ms',
+          providerAccountId: prov.result.providerAccountId,
+          deploymentRef: 'gpt-4o-postlock-clock',
+          dimension: 'RPM',
+          limitValue: 1n,
+          windowMs: postLockWindowMs,
+        });
+
+        const pool2 = clonePgPool(pool);
+        const lockClient = await pool.connect();
+        let lockHeld = false;
+        let r2Promise: Promise<Awaited<ReturnType<typeof requestGatewaySlot>>> | null = null;
+        try {
+          // Capture Connection 1 & Connection 2 backend PIDs upfront (warming pool2 so Connection 2
+          // immediately enters lockCompanyGuard on the exact known backend PID).
+          const conn1PidRes = await lockClient.query<{ readonly pid: number }>(
+            'SELECT pg_backend_pid()::int AS pid',
+          );
+          const conn1Pid = conn1PidRes.rows[0]!.pid;
+          const conn2PidRes = await pool2.query<{ readonly pid: number }>(
+            'SELECT pg_backend_pid()::int AS pid',
+          );
+          const conn2Pid = conn2PidRes.rows[0]!.pid;
+
+          const r1 = await requestGatewaySlot(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-postlock-clock',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'postlock-r1',
+            idempotencyKey: 'postlock-r1',
+          });
+          expect(r1.result.state).toBe('RESERVED');
+
+          await markTicketHandoff(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            ticketId: r1.result.ticketId,
+            idempotencyKey: 'postlock-r1-ho',
+          });
+          const relR1 = await releaseOrObserveTicket(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: reconciler.result.principalId,
+            ticketId: r1.result.ticketId,
+            outcome: 'RELEASED',
+            evidenceRef: 'postlock-r1-done',
+            idempotencyKey: 'postlock-r1-rel',
+          });
+          expect(relR1.result.endedAtIso).not.toBeNull();
+          const r1EndedAtIso = relR1.result.endedAtIso!;
+
+          // Immediately acquire company_guard FOR UPDATE on Connection 1 without modifying the row.
+          await lockClient.query('BEGIN');
+          lockHeld = true;
+          await lockClient.query(
+            'SELECT company_id FROM opc.company_guard WHERE company_id = $1 FOR UPDATE',
+            [seeded.companyId],
+          );
+
+          // Launch Connection 2 BEFORE the 500ms window expires so it blocks on FOR UPDATE inside lockCompanyGuard.
+          let r2Settled = false;
+          r2Promise = requestGatewaySlot(new CommandBus(pool2), {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            providerAccountId: prov.result.providerAccountId,
+            deploymentRef: 'gpt-4o-postlock-clock',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'postlock-r2',
+            idempotencyKey: 'postlock-r2',
+          });
+          void r2Promise.finally(() => {
+            r2Settled = true;
+          });
+
+          // Deterministically observe via pg_stat_activity + pg_blocking_pids() that Connection 1
+          // is actively blocking Connection 2 on opc.company_guard BEFORE the RPM window expires.
+          interface BlockingObservation {
+            readonly pid: number;
+            readonly wait_event_type: string | null;
+            readonly query: string;
+            readonly blocking_pids: readonly number[];
+            readonly still_in_window: boolean;
+          }
+          let observedBlock: BlockingObservation | null = null;
+          const blockPollDeadline = Date.now() + 2_000;
+          while (Date.now() < blockPollDeadline) {
+            const actRes = await pool.query<BlockingObservation>(
+              `SELECT a.pid::int AS pid,
+                      a.wait_event_type,
+                      a.query,
+                      pg_blocking_pids(a.pid) AS blocking_pids,
+                      (clock_timestamp() < ($2::timestamptz + ($3::bigint * interval '1 millisecond'))) AS still_in_window
+               FROM pg_stat_activity a
+               WHERE a.datname = current_database()
+                 AND a.pid = $1
+                 AND $4 = ANY(pg_blocking_pids(a.pid))`,
+              [conn2Pid, r1EndedAtIso, postLockWindowMs.toString(), conn1Pid],
+            );
+            if (actRes.rows[0] !== undefined) {
+              observedBlock = actRes.rows[0];
+              break;
+            }
+            await sleepMs(10);
+          }
+
+          expect(observedBlock).not.toBeNull();
+          expect(observedBlock!.pid).toBe(conn2Pid);
+          expect(observedBlock!.blocking_pids.map(Number)).toContain(conn1Pid);
+          expect(observedBlock!.wait_event_type).toBe('Lock');
+          expect(observedBlock!.query).toMatch(/opc\.company_guard[\s\S]*FOR UPDATE/i);
+          expect(observedBlock!.still_in_window).toBe(true);
+          expect(r2Settled).toBe(false);
+
+          // Wait until PostgreSQL's own clock_timestamp() strictly passes r1.ended_at + window_ms
+          // before committing Connection 1.
+          const expiryPollDeadline = Date.now() + 3_000;
+          let pastWindow = false;
+          while (Date.now() < expiryPollDeadline) {
+            const pastRes = await pool.query<{ readonly past_window: boolean }>(
+              `SELECT (clock_timestamp() > ($1::timestamptz + ($2::bigint * interval '1 millisecond'))) AS past_window`,
+              [r1EndedAtIso, postLockWindowMs.toString()],
+            );
+            if (pastRes.rows[0]?.past_window === true) {
+              pastWindow = true;
+              break;
+            }
+            await sleepMs(15);
+          }
+          expect(pastWindow).toBe(true);
+          expect(r2Settled).toBe(false);
+
+          await lockClient.query('COMMIT');
+          lockHeld = false;
+
+          // Because lockCompanyGuard samples clock_timestamp() strictly AFTER FOR UPDATE acquisition,
+          // Connection 2 sees the aged-out RELEASED ticket as expired and admits r2 immediately as RESERVED.
+          const r2 = await r2Promise;
+          expect(r2.result.state).toBe('RESERVED');
+        } finally {
+          if (lockHeld) {
+            await lockClient.query('ROLLBACK').catch(() => undefined);
+          }
+          lockClient.release();
+          if (r2Promise !== null) {
+            await r2Promise.catch(() => undefined);
+          }
+          await pool2.end();
+        }
+      }
+
+      // 6) Real CommandBus + createKernelRuntimePort + AgentHarness READ_ONLY continuity transition:
+      //    When continuity transitions to READ_ONLY between requestGatewaySlot (RESERVED) and
+      //    markTicketHandoff, handoff fails closed, AgentHarness immediately cancels the RESERVED
+      //    ticket via authorized cancel_queued_ticket cleanup with 0 queued promotions, 0 model
+      //    calls, and preserves the original handoff error.
+      {
+        await cleanupOpenTickets('cleanup-pre-s6');
+        await setQuotaPolicy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'policy-s6-readonly-cleanup',
+          expectedVersion: 1,
+          maxAgents: 10,
+          maxRequests: 1,
+          maxQueued: 10,
+          maxWaitMs: 60_000,
+        });
+
+        const continuityPlanId = randomUUID();
+        await pool.query(
+          `INSERT INTO opc.provider_continuity_plan (
+             company_id, id, provider_key, primary_account_id, degradation_tier,
+             max_429_backoff_ms, emergency_reserve_slots, aging_threshold_seconds
+           ) VALUES ($1, $2, 'openai-s6-readonly', $3, 'FULL', 1000, 0, 60)`,
+          [seeded.companyId, continuityPlanId, prov.result.providerAccountId],
+        );
+
+        const s6Agent = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 's6-readonly-harness-agent',
+          kind: 'agent',
+          name: 'S6-Harness-Agent',
+          permissions: [
+            'step.claim',
+            'step.result.submit',
+            'view.query',
+            'org.request.route',
+            'action.prepare',
+          ],
+        });
+
+        const s6Task = await createTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'task-s6-readonly-handoff',
+          title: 'S6 READ_ONLY Handoff Recovery Task',
+          steps: [
+            {
+              stepKey: 's1',
+              executionTier: 'T1',
+              capabilityRef: 'model.chat',
+              input: { prompt: 'Summarize quarterly notes' },
+              assignedPrincipalId: s6Agent.result.principalId,
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'task-s6-readonly-ready',
+          taskId: s6Task.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+        });
+
+        const stepId = s6Task.result.steps[0]!.stepId;
+        const basePort = createKernelRuntimePort({ bus });
+        let reservedTicketId: TicketId | null = null;
+        let queuedTicketId: TicketId | null = null;
+        let modelCalls = 0;
+
+        const wrappedPort: RuntimeKernelPort = {
+          ...basePort,
+          async requestGatewaySlot(slotInput) {
+            const slot = await basePort.requestGatewaySlot(slotInput);
+            reservedTicketId = slot.ticketId;
+            // Enqueue a second waiting ticket while the 1 slot is occupied, then transition to READ_ONLY
+            // right before AgentHarness calls markTicketHandoff.
+            const waiting = await requestGatewaySlot(bus, {
+              companyId: seeded.companyId,
+              actorPrincipalId: s6Agent.result.principalId,
+              idempotencyKey: 's6-queued-peer-ticket',
+              requestKind: 'MODEL_CALL',
+              requestKey: 's6-queued-peer-key',
+              priority: 5,
+            });
+            expect(waiting.result.state).toBe('QUEUED');
+            queuedTicketId = waiting.result.ticketId;
+
+            await pool.query(
+              `UPDATE opc.provider_continuity_plan
+               SET degradation_tier = 'READ_ONLY'
+               WHERE company_id = $1 AND id = $2`,
+              [seeded.companyId, continuityPlanId],
+            );
+            return slot;
+          },
+        };
+
+        const modelCaps: ModelCapabilities = {
+          modelId: 's6-test-model',
+          providerId: 'test',
+          maxContextTokens: 8192,
+          maxOutputTokens: 1024,
+          supportsStreaming: true,
+          supportsToolCalls: false,
+          supportsJsonMode: true,
+        };
+        const countingGateway: ModelGatewayPort = {
+          describe: () => modelCaps,
+          listModels: () => [modelCaps],
+          async *invokeStream() {
+            modelCalls += 1;
+            const text = JSON.stringify({
+              type: 'complete',
+              summary: 'must not execute',
+              outputText: 'must not execute',
+            });
+            yield { type: 'chunk', delta: text, index: 0 };
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: text,
+              usage: {
+                inputTokens: 10,
+                outputTokens: 5,
+                costMicroUsd: nonNegativeMicroUsd(1n),
+              },
+              usageReported: true,
+            };
+          },
+        };
+
+        const artifactDir = mkdtempSync(join(tmpdir(), 'opc-s6-readonly-'));
+        try {
+          const harness = new AgentHarness({
+            kernel: wrappedPort,
+            modelGateway: countingGateway,
+            mcpGateway: new MockMcpServer(),
+            artifactStore: new LocalArtifactStore(artifactDir),
+          });
+
+          const handoffErr = await expectOpcErrorCode(
+            harness.executeStep({
+              companyId: seeded.companyId,
+              actorPrincipalId: s6Agent.result.principalId,
+              reconcilerPrincipalId: seeded.founderPrincipalId,
+              stepId,
+              providerAccountId: prov.result.providerAccountId,
+              constitutionPolicy: 'Policy.',
+              goalAcceptance: 'Goal.',
+              taskContract: 'Summarize quarterly notes.',
+              profileCandidates: [
+                {
+                  profileId: 'p-s6-1',
+                  supportedTiers: ['T1'],
+                  modelId: 's6-test-model',
+                  providerId: 'test',
+                  dataRegions: ['us-east-1'],
+                  capabilities: [],
+                  maxSensitivity: 'internal',
+                  qualityScore: 90,
+                  expectedLatencyMs: 500,
+                  expectedModelCostMicroUsd: nonNegativeMicroUsd(100n),
+                },
+              ],
+              allowedDataRegions: ['us-east-1'],
+              dataSensitivity: 'internal',
+              minQualityScore: 70,
+              remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+            }),
+            'COMPANY_STOPPED',
+          );
+          expect(handoffErr.message).toMatch(/READ_ONLY|stopped/i);
+          expect(modelCalls).toBe(0);
+          expect(reservedTicketId).not.toBeNull();
+          expect(queuedTicketId).not.toBeNull();
+
+          const stateRes = await pool.query<{ readonly id: string; readonly state: string }>(
+            `SELECT id, state
+             FROM opc.agent_request_ticket
+             WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+            [seeded.companyId, [reservedTicketId!, queuedTicketId!]],
+          );
+          const stateById = new Map(stateRes.rows.map((r) => [r.id, r.state]));
+          expect(stateById.get(reservedTicketId!)).toBe('CANCELLED');
+          expect(stateById.get(queuedTicketId!)).toBe('QUEUED');
+        } finally {
+          rmSync(artifactDir, { recursive: true, force: true });
+        }
+      }
+    });
+  });
+
+  it('Batch 1 Round 1 F-001: allows AgentHarness pre-handoff RESERVED ticket cancellation under real transitionDegradationTier(SAFE_STOP) while keeping manual StopCompany strict and queued promotions at 0', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Real SAFE_STOP Cleanup Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 1, maxQueued: 10, maxWaitMs: 60_000 },
+        idempotencyKey: 'boot-real-safe-stop-cleanup',
+      });
+      const bus = new CommandBus(pool);
+
+      const prov = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'safe-stop-prov',
+        providerName: 'openai',
+        accountFingerprint: 'fp-safe-stop-01',
+        credentialRef: 'env:OPENAI_SAFE_STOP_KEY',
+      });
+
+      const plan = await registerContinuityPlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'safe-stop-plan-reg',
+        providerKey: 'openai-safe-stop',
+        primaryAccountId: prov.result.providerAccountId,
+        fallbackTargets: [],
+        degradationTier: 'FULL',
+        max429BackoffMs: 1_000,
+        emergencyReserveSlots: 0,
+        agingThresholdSeconds: 60,
+      });
+
+      const harnessAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'safe-stop-harness-agent',
+        kind: 'agent',
+        name: 'SafeStop-Harness-Agent',
+        permissions: [
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'org.request.route',
+          'action.prepare',
+        ],
+      });
+
+      const task = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-safe-stop-handoff',
+        title: 'Production SAFE_STOP Handoff Cleanup Task',
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            capabilityRef: 'model.chat',
+            input: { prompt: 'Draft weekly status summary' },
+            assignedPrincipalId: harnessAgent.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-safe-stop-ready',
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const stepId = task.result.steps[0]!.stepId;
+      const basePort = createKernelRuntimePort({ bus });
+      let reservedTicketId: TicketId | null = null;
+      let queuedTicketId: TicketId | null = null;
+      let modelCalls = 0;
+
+      const wrappedPort: RuntimeKernelPort = {
+        ...basePort,
+        async requestGatewaySlot(slotInput) {
+          const slot = await basePort.requestGatewaySlot(slotInput);
+          reservedTicketId = slot.ticketId;
+
+          // Enqueue a waiting peer ticket while the single slot is occupied.
+          const waiting = await requestGatewaySlot(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: harnessAgent.result.principalId,
+            idempotencyKey: 'safe-stop-queued-peer',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'safe-stop-queued-peer-key',
+            priority: 5,
+          });
+          expect(waiting.result.state).toBe('QUEUED');
+          queuedTicketId = waiting.result.ticketId;
+
+          // Execute the REAL production transitionDegradationTier -> SAFE_STOP
+          // (which calls enforceSafeStopGuardInTx, flipping company_guard.stopped = true and fencing leases).
+          const transitioned = await transitionDegradationTier(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'safe-stop-real-transition',
+            planId: plan.result.planId,
+            expectedVersion: plan.result.version,
+            nextTier: 'SAFE_STOP',
+            triggerReason: 'Production SAFE_STOP triggered between reservation and handoff',
+          });
+          expect(transitioned.result.plan.degradationTier).toBe('SAFE_STOP');
+
+          return slot;
+        },
+      };
+
+      const modelCaps: ModelCapabilities = {
+        modelId: 'safe-stop-test-model',
+        providerId: 'test',
+        maxContextTokens: 8192,
+        maxOutputTokens: 1024,
+        supportsStreaming: true,
+        supportsToolCalls: false,
+        supportsJsonMode: true,
+      };
+      const countingGateway: ModelGatewayPort = {
+        describe: () => modelCaps,
+        listModels: () => [modelCaps],
+        async *invokeStream() {
+          modelCalls += 1;
+          const text = JSON.stringify({
+            type: 'complete',
+            summary: 'must not execute',
+            outputText: 'must not execute',
+          });
+          yield { type: 'chunk', delta: text, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: text,
+            usage: {
+              inputTokens: 10,
+              outputTokens: 5,
+              costMicroUsd: nonNegativeMicroUsd(1n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const artifactDir = mkdtempSync(join(tmpdir(), 'opc-safe-stop-cleanup-'));
+      try {
+        const harness = new AgentHarness({
+          kernel: wrappedPort,
+          modelGateway: countingGateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(artifactDir),
+        });
+
+        await expectOpcErrorCode(
+          harness.executeStep({
+            companyId: seeded.companyId,
+            actorPrincipalId: harnessAgent.result.principalId,
+            reconcilerPrincipalId: seeded.founderPrincipalId,
+            stepId,
+            providerAccountId: prov.result.providerAccountId,
+            constitutionPolicy: 'Policy.',
+            goalAcceptance: 'Goal.',
+            taskContract: 'Draft weekly status summary.',
+            profileCandidates: [
+              {
+                profileId: 'p-safe-stop-1',
+                supportedTiers: ['T1'],
+                modelId: 'safe-stop-test-model',
+                providerId: 'test',
+                dataRegions: ['us-east-1'],
+                capabilities: [],
+                maxSensitivity: 'internal',
+                qualityScore: 90,
+                expectedLatencyMs: 500,
+                expectedModelCostMicroUsd: nonNegativeMicroUsd(100n),
+              },
+            ],
+            allowedDataRegions: ['us-east-1'],
+            dataSensitivity: 'internal',
+            minQualityScore: 70,
+            remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+          }),
+          'COMPANY_STOPPED',
+        );
+
+        expect(modelCalls).toBe(0);
+        expect(reservedTicketId).not.toBeNull();
+        expect(queuedTicketId).not.toBeNull();
+
+        // Confirm production SAFE_STOP really flipped company_guard.stopped = true and fenced active leases.
+        const guardRes = await pool.query<{ readonly stopped: boolean; readonly stop_epoch: string | number }>(
+          'SELECT stopped, stop_epoch FROM opc.company_guard WHERE company_id = $1',
+          [seeded.companyId],
+        );
+        expect(guardRes.rows[0]?.stopped).toBe(true);
+        expect(Number(guardRes.rows[0]?.stop_epoch)).toBeGreaterThanOrEqual(1);
+
+        const leaseRes = await pool.query<{ readonly active: boolean; readonly revoked: boolean }>(
+          'SELECT active, revoked FROM opc.lease WHERE company_id = $1',
+          [seeded.companyId],
+        );
+        expect(leaseRes.rows.length).toBeGreaterThanOrEqual(1);
+        expect(leaseRes.rows.every((r) => r.active === false && r.revoked === true)).toBe(true);
+
+        // Reserved ticket MUST be cancelled cleanly while queued peer stays strictly QUEUED (0 promotions).
+        const stateRes = await pool.query<{ readonly id: string; readonly state: string }>(
+          `SELECT id, state
+           FROM opc.agent_request_ticket
+           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+          [seeded.companyId, [reservedTicketId!, queuedTicketId!]],
+        );
+        const stateById = new Map(stateRes.rows.map((r) => [r.id, r.state]));
+        expect(stateById.get(reservedTicketId!)).toBe('CANCELLED');
+        expect(stateById.get(queuedTicketId!)).toBe('QUEUED');
+
+        // Negative control 1: non-cleanup RouteOrgRequest still fails closed with COMPANY_STOPPED under SAFE_STOP.
+        await expectOpcErrorCode(
+          requestGatewaySlot(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: harnessAgent.result.principalId,
+            idempotencyKey: 'safe-stop-new-slot-blocked',
+            requestKind: 'MODEL_CALL',
+            requestKey: 'safe-stop-new-slot-blocked',
+          }),
+          'COMPANY_STOPPED',
+        );
+
+        // Negative control 2: manual StopCompany WITHOUT a persisted SAFE_STOP continuity row
+        // continues to reject cancelQueuedTicket with COMPANY_STOPPED.
+        const manualStopCompany = await bootstrapCompany(pool, {
+          companyName: 'Manual Stop Strict Corp',
+          capMicroUsd: microUsd(5_000_000n),
+          quotaPolicy: { maxAgents: 5, maxRequests: 1, maxQueued: 5, maxWaitMs: 60_000 },
+          idempotencyKey: 'boot-manual-stop-strict',
+        });
+        const manualAgent = await createPrincipal(bus, {
+          companyId: manualStopCompany.companyId,
+          actorPrincipalId: manualStopCompany.founderPrincipalId,
+          idempotencyKey: 'manual-stop-agent',
+          kind: 'agent',
+          name: 'Manual-Stop-Agent',
+          permissions: ['org.request.route'],
+        });
+        const manualSlot = await requestGatewaySlot(bus, {
+          companyId: manualStopCompany.companyId,
+          actorPrincipalId: manualAgent.result.principalId,
+          idempotencyKey: 'manual-stop-slot-1',
+          requestKind: 'MODEL_CALL',
+          requestKey: 'manual-stop-slot-1',
+        });
+        expect(manualSlot.result.state).toBe('RESERVED');
+
+        await stopCompany(bus, {
+          companyId: manualStopCompany.companyId,
+          actorPrincipalId: manualStopCompany.founderPrincipalId,
+          idempotencyKey: 'manual-stop-trigger',
+          reason: 'Manual emergency stop without SAFE_STOP continuity plan',
+        });
+
+        await expectOpcErrorCode(
+          cancelQueuedTicket(bus, {
+            companyId: manualStopCompany.companyId,
+            actorPrincipalId: manualAgent.result.principalId,
+            idempotencyKey: 'manual-stop-cancel-blocked',
+            ticketId: manualSlot.result.ticketId,
+          }),
+          'COMPANY_STOPPED',
+        );
+      } finally {
+        rmSync(artifactDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('Batch 1 Round 1 F-002: releaseOrObserveTicketInTx honors post-lock tx.nowIso for ended_at and release-triggered RPM promotion without mixing transaction clocks', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Release Clock Consistency Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 5, maxQueued: 20, maxWaitMs: 60_000 },
+        idempotencyKey: 'boot-release-clock-consistency',
+      });
+      const bus = new CommandBus(pool);
+
+      const reconciler = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rel-clock-reconciler',
+        kind: 'service',
+        name: 'Release-Clock-Reconciler',
+        permissions: ['action.reconcile'],
+      });
+      const agent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rel-clock-agent',
+        kind: 'agent',
+        name: 'Release-Clock-Agent',
+        permissions: ['org.request.route'],
+      });
+      const prov = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rel-clock-prov',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rel-clock-01',
+        credentialRef: 'env:OPENAI_REL_CLOCK_KEY',
+      });
+
+      const rpmWindowMs = 500n;
+      await addProviderLimitRule(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rel-clock-rpm-1-500ms',
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-release-clock',
+        dimension: 'RPM',
+        limitValue: 1n,
+        windowMs: rpmWindowMs,
+      });
+
+      // Prepare two in-flight tickets on an uncapped deployment so releasing them triggers
+      // grantEligibleQueuedTicketsInTx independently of the RPM=1 deployment.
+      const otherT1 = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-release-other',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'rel-clock-other-1',
+        idempotencyKey: 'rel-clock-other-1',
+      });
+      expect(otherT1.result.state).toBe('RESERVED');
+      await markTicketHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        ticketId: otherT1.result.ticketId,
+        idempotencyKey: 'rel-clock-other-1-ho',
+      });
+
+      const otherT2 = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-release-other',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'rel-clock-other-2',
+        idempotencyKey: 'rel-clock-other-2',
+      });
+      expect(otherT2.result.state).toBe('RESERVED');
+      await markTicketHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        ticketId: otherT2.result.ticketId,
+        idempotencyKey: 'rel-clock-other-2-ho',
+      });
+
+      // Saturate the RPM=1 rolling window on 'gpt-4o-release-clock', then queue a peer behind it.
+      const rpmT1 = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-release-clock',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'rel-clock-rpm-1',
+        idempotencyKey: 'rel-clock-rpm-1',
+      });
+      expect(rpmT1.result.state).toBe('RESERVED');
+      await markTicketHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        ticketId: rpmT1.result.ticketId,
+        idempotencyKey: 'rel-clock-rpm-1-ho',
+      });
+      const relRpm1 = await releaseOrObserveTicket(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reconciler.result.principalId,
+        ticketId: rpmT1.result.ticketId,
+        outcome: 'RELEASED',
+        evidenceRef: 'rel-clock-rpm-1-done',
+        idempotencyKey: 'rel-clock-rpm-1-rel',
+      });
+      expect(relRpm1.result.endedAtIso).not.toBeNull();
+      const rpmT1EndedAtIso = relRpm1.result.endedAtIso!;
+
+      const rpmT2Queued = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        providerAccountId: prov.result.providerAccountId,
+        deploymentRef: 'gpt-4o-release-clock',
+        requestKind: 'MODEL_CALL',
+        requestKey: 'rel-clock-rpm-2',
+        idempotencyKey: 'rel-clock-rpm-2',
+      });
+      expect(rpmT2Queued.result.state).toBe('QUEUED');
+
+      // Lock company_guard BEFORE the 500ms RPM window expires, sleep across the RPM boundary
+      // while holding the lock, and then run releaseOrObserveTicketInTx with the post-lock clock
+      // (guard.nowMs / guard.nowIso). Because ended_at and promoter usage both use guard.nowIso,
+      // rpmT1 is still in-window at guard.nowIso -> rpmT2Queued MUST NOT be prematurely promoted!
+      await withTransaction(pool, async (client) => {
+        const guard = await lockCompanyGuard(client, seeded.companyId);
+
+        const inWindowRes = await client.query<{ readonly in_window: boolean }>(
+          `SELECT ($1::timestamptz > ($2::timestamptz - ($3::bigint * interval '1 millisecond'))) AS in_window`,
+          [rpmT1EndedAtIso, guard.nowIso, rpmWindowMs.toString()],
+        );
+        expect(inWindowRes.rows[0]?.in_window).toBe(true);
+
+        const expiryDeadline = Date.now() + 3_000;
+        let pastWindow = false;
+        while (Date.now() < expiryDeadline) {
+          const pastRes = await client.query<{ readonly past_window: boolean }>(
+            `SELECT (clock_timestamp() > ($1::timestamptz + ($2::bigint * interval '1 millisecond'))) AS past_window`,
+            [rpmT1EndedAtIso, rpmWindowMs.toString()],
+          );
+          if (pastRes.rows[0]?.past_window === true) {
+            pastWindow = true;
+            break;
+          }
+          await sleepMs(15);
+        }
+        expect(pastWindow).toBe(true);
+
+        const txOut = await releaseOrObserveTicketInTx(client, {
+          companyId: seeded.companyId,
+          ticketId: otherT1.result.ticketId,
+          outcome: 'RELEASED',
+          evidenceRef: 'rel-clock-other-1-done',
+          companyStopped: guard.stopped,
+          nowMs: guard.nowMs,
+          nowIso: guard.nowIso,
+        });
+        expect(txOut.result.state).toBe('RELEASED');
+        expect(txOut.result.endedAtIso).toBe(guard.nowIso);
+        expect(txOut.result.promotedTickets).toHaveLength(0);
+      });
+
+      const afterPinnedRelease = await pool.query<{ readonly state: string }>(
+        'SELECT state FROM opc.agent_request_ticket WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, rpmT2Queued.result.ticketId],
+      );
+      expect(afterPinnedRelease.rows[0]?.state).toBe('QUEUED');
+
+      // Once a subsequent releaseOrObserveTicket samples a fresh post-window tx.nowIso via CommandBus,
+      // rpmT1 has aged out and rpmT2Queued is immediately promoted to RESERVED.
+      const relOther2 = await releaseOrObserveTicket(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reconciler.result.principalId,
+        ticketId: otherT2.result.ticketId,
+        outcome: 'RELEASED',
+        evidenceRef: 'rel-clock-other-2-done',
+        idempotencyKey: 'rel-clock-other-2-rel',
+      });
+      expect(relOther2.result.promotedTickets.map((t) => t.ticketId)).toEqual([
+        rpmT2Queued.result.ticketId,
+      ]);
+
+      const afterPostWindowRelease = await pool.query<{ readonly state: string }>(
+        'SELECT state FROM opc.agent_request_ticket WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, rpmT2Queued.result.ticketId],
+      );
+      expect(afterPostWindowRelease.rows[0]?.state).toBe('RESERVED');
     });
   });
 });

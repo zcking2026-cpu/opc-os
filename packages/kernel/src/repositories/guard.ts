@@ -204,7 +204,8 @@ export function serializeJsonObject(
 }
 
 /**
- * Acquires a row-level `FOR UPDATE` lock on `opc.company_guard` and reads authoritative PostgreSQL `clock_timestamp()`.
+ * Acquires a row-level `FOR UPDATE` lock on `opc.company_guard` and reads authoritative PostgreSQL `clock_timestamp()`
+ * strictly after the row lock is acquired (via a materialized CTE).
  * Throws opaque `NOT_FOUND_OR_FORBIDDEN` if the company guard does not exist.
  */
 export async function lockCompanyGuard(
@@ -213,22 +214,25 @@ export async function lockCompanyGuard(
 ): Promise<CompanyGuardRow> {
   const validCompanyId = companyId(targetCompanyId);
   const res = await client.query<RawGuardRow>(
-    `SELECT
-       company_id,
-       stop_epoch,
-       recovery_epoch,
-       stopped,
-       requires_dr_rearm,
-       dr_required_recovery_epoch,
-       fenced_source_permanently,
-       dr_handover_target_id,
-       dr_handover_completed,
-       event_seq,
-       updated_at,
-       clock_timestamp() AS db_now
-     FROM opc.company_guard
-     WHERE company_id = $1
-     FOR UPDATE`,
+    `WITH locked AS MATERIALIZED (
+       SELECT
+         company_id,
+         stop_epoch,
+         recovery_epoch,
+         stopped,
+         requires_dr_rearm,
+         dr_required_recovery_epoch,
+         fenced_source_permanently,
+         dr_handover_target_id,
+         dr_handover_completed,
+         event_seq,
+         updated_at
+       FROM opc.company_guard
+       WHERE company_id = $1
+       FOR UPDATE
+     )
+     SELECT locked.*, clock_timestamp() AS db_now
+     FROM locked`,
     [validCompanyId],
   );
 

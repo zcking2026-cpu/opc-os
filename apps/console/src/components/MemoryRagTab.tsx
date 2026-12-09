@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   EPISTEMIC_TYPES_LIST,
   MEMORY_KINDS_LIST,
@@ -86,6 +86,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
   const [contentText, setContentText] = useState<string>('');
   const [sourceRef, setSourceRef] = useState<string>('source://console/manual');
   const [selectedOrgId, setSelectedOrgId] = useState<string>('');
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bilingual Hybrid RAG search state
   const [ragQuery, setRagQuery] = useState<string>('');
@@ -208,9 +209,13 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
           style={{ borderTop: 'none', paddingTop: 0 }}
           onSubmit={(e) => void handleProposeSubmit(e)}
         >
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Kind (10)</span>
-            <select value={kind} onChange={(e) => setKind(e.target.value as MemoryKindDto)}>
+            <select
+              style={{ width: '100%' }}
+              value={kind}
+              onChange={(e) => setKind(e.target.value as MemoryKindDto)}
+            >
               {MEMORY_KINDS_LIST.map((k) => (
                 <option key={k} value={k}>
                   {k}
@@ -218,9 +223,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Epistemic Type</span>
             <select
+              style={{ width: '100%' }}
               value={epistemicType}
               onChange={(e) => setEpistemicType(e.target.value as EpistemicTypeDto)}
             >
@@ -231,9 +237,13 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Org Scope (Opt)</span>
-            <select value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
+            <select
+              style={{ width: '100%' }}
+              value={selectedOrgId}
+              onChange={(e) => setSelectedOrgId(e.target.value)}
+            >
               <option value="">Actor Default</option>
               {(orgTree?.nodes ?? []).map((n) => (
                 <option key={n.id} value={n.id}>
@@ -242,46 +252,103 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field field-wide">
-            <span>scopeRef</span>
-            <input
-              type="text"
-              value={scopeRef}
-              onChange={(e) => setScopeRef(e.target.value)}
-              placeholder="company:shared or org:engineering"
-            />
-          </label>
-          <label className="field">
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+              flex: '1 1 280px',
+              minWidth: 'min(100%, 280px)',
+            }}
+          >
+            <label className="field field-wide" style={{ width: '100%' }}>
+              <span>scopeRef</span>
+              <input
+                type="text"
+                style={{ width: '100%' }}
+                value={scopeRef}
+                onChange={(e) => setScopeRef(e.target.value)}
+                placeholder="company:shared or org:engineering"
+              />
+            </label>
+            <span
+              data-testid="memory-scope-hint"
+              style={{ fontSize: '11px', color: 'var(--ds-text-secondary, #475569)' }}
+            >
+              记忆作用域，例如 company / team / project
+            </span>
+          </div>
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>factKey (Opt)</span>
             <input
               type="text"
+              style={{ width: '100%' }}
               value={factKey}
               onChange={(e) => setFactKey(e.target.value)}
               placeholder="news.policy"
             />
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>purpose</span>
-            <input type="text" value={purpose} onChange={(e) => setPurpose(e.target.value)} />
-          </label>
-          <label className="field">
-            <span>rightsRef</span>
-            <input type="text" value={rightsRef} onChange={(e) => setRightsRef(e.target.value)} />
-          </label>
-          <label className="field field-wide">
-            <span>sourceRef</span>
-            <input type="text" value={sourceRef} onChange={(e) => setSourceRef(e.target.value)} />
-          </label>
-          <label className="field field-wide">
-            <span>Title (EN / 中文)</span>
             <input
               type="text"
+              style={{ width: '100%' }}
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+            />
+          </label>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+              flex: '1 1 240px',
+              minWidth: 'min(100%, 220px)',
+            }}
+          >
+            <label className="field" style={{ width: '100%' }}>
+              <span>rightsRef</span>
+              <input
+                type="text"
+                style={{ width: '100%' }}
+                value={rightsRef}
+                onChange={(e) => setRightsRef(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="memory-rights-hint"
+              style={{ fontSize: '11px', color: 'var(--ds-text-secondary, #475569)' }}
+            >
+              访问权限范围，例如 internal / public
+            </span>
+          </div>
+          <label
+            className="field field-wide"
+            style={{ flex: '1 1 280px', minWidth: 'min(100%, 280px)' }}
+          >
+            <span>sourceRef</span>
+            <input
+              type="text"
+              style={{ width: '100%' }}
+              value={sourceRef}
+              onChange={(e) => setSourceRef(e.target.value)}
+            />
+          </label>
+          <label
+            className="field field-wide"
+            style={{ flex: '1 1 280px', minWidth: 'min(100%, 280px)' }}
+          >
+            <span>Title (EN / 中文)</span>
+            <input
+              ref={titleInputRef}
+              type="text"
+              style={{ width: '100%' }}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="RISC-V Compiler / 新闻去重策略"
             />
           </label>
-          <label className="field" style={{ flex: 1, minWidth: '280px' }}>
+          <label className="field" style={{ flex: '2 1 320px', minWidth: 'min(100%, 280px)' }}>
             <span>Content (EN / 中文)</span>
             <input
               type="text"
@@ -313,7 +380,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
             style={{ borderTop: 'none', paddingTop: 0, marginBottom: '12px' }}
             onSubmit={(e) => void handleRagSubmit(e)}
           >
-            <label className="field" style={{ flex: 1, minWidth: '220px' }}>
+            <label className="field" style={{ flex: '1 1 280px', minWidth: 'min(100%, 220px)' }}>
               <span>Query (EN / 中文)</span>
               <input
                 type="text"
@@ -323,19 +390,21 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder="RISC-V vector compiler / 新闻去重"
               />
             </label>
-            <label className="field">
+            <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
               <span>Scope (Opt)</span>
               <input
                 type="text"
+                style={{ width: '100%' }}
                 value={ragScope}
                 onChange={(e) => setRagScope(e.target.value)}
                 placeholder="any"
               />
             </label>
-            <label className="field">
+            <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
               <span>Purpose (Opt)</span>
               <input
                 type="text"
+                style={{ width: '100%' }}
                 value={ragPurpose}
                 onChange={(e) => setRagPurpose(e.target.value)}
                 placeholder="any"
@@ -412,7 +481,15 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         <section className="panel">
           <div className="section-header">
             <h2 className="section-title">Two-Phase Source / Memory Revocation</h2>
-            <span className="pill pill-crimson">Tombstone + Reverse Lineage</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span className="pill pill-crimson">Tombstone + Reverse Lineage</span>
+              <span
+                data-testid="memory-tombstone-hint"
+                style={{ fontSize: '12px', color: 'var(--ds-text-secondary, #475569)' }}
+              >
+                软删除并追溯引用链
+              </span>
+            </div>
           </div>
 
           <form
@@ -420,9 +497,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
             style={{ borderTop: 'none', paddingTop: 0 }}
             onSubmit={(e) => void handleRevokeSubmit(e)}
           >
-            <label className="field">
+            <label className="field" style={{ flex: '0 1 180px', minWidth: 'min(100%, 160px)' }}>
               <span>Target Type</span>
               <select
+                style={{ width: '100%' }}
                 value={revokeMode}
                 onChange={(e) => setRevokeMode(e.target.value as 'source' | 'memory')}
               >
@@ -430,7 +508,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 <option value="memory">memoryId</option>
               </select>
             </label>
-            <label className="field field-wide" style={{ flex: 1 }}>
+            <label
+              className="field field-wide"
+              style={{ flex: '1 1 240px', minWidth: 'min(100%, 220px)' }}
+            >
               <span>{revokeMode === 'source' ? 'sourceRef' : 'memoryId (UUID)'}</span>
               <input
                 type="text"
@@ -440,7 +521,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder={revokeMode === 'source' ? 'source://eng/bench' : 'UUID...'}
               />
             </label>
-            <label className="field field-wide" style={{ flex: 1 }}>
+            <label
+              className="field field-wide"
+              style={{ flex: '1 1 240px', minWidth: 'min(100%, 220px)' }}
+            >
               <span>Revocation Reason</span>
               <input
                 type="text"
@@ -537,7 +621,29 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         </div>
 
         {memories.length === 0 ? (
-          <div className="empty-state">No authorized memories recorded yet.</div>
+          <div
+            className="empty-state"
+            data-testid="memory-catalog-empty-state"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+            }}
+          >
+            <span>暂无已授权记忆条目，可先在上方表单录入第一条结构化记忆。</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                titleInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                titleInputRef.current?.focus();
+              }}
+            >
+              去录入第一条记忆
+            </button>
+          </div>
         ) : (
           <div className="scroll-x">
             <table>

@@ -88,6 +88,7 @@ import {
   buildApprovalBusinessPreview,
   buildApprovalBusinessSummary,
   buildLiveT0ToolValidatorRegistry,
+  classifyApprovalCapabilityKind,
   computeApprovalReviewRef,
   extractEffectiveToolArgsFromStepInput,
   getBaselineT0ToolDescriptor,
@@ -114,6 +115,16 @@ import { registerSelfRdRoutes } from './self-rd-routes.js';
 
 export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
 
+export interface RecentTaskSummaryView {
+  readonly taskId: TaskId;
+  readonly title: string;
+  readonly status: TaskStatus;
+  readonly priority: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly completedAt: string | null;
+}
+
 export interface OverviewResponse {
   readonly company: {
     readonly companyId: CompanyId;
@@ -136,6 +147,7 @@ export interface OverviewResponse {
     readonly envelopes: readonly EnvelopeView[];
   };
   readonly tasks: readonly TaskDetailView[];
+  readonly recentTasks: readonly RecentTaskSummaryView[];
   readonly pendingApprovalsCount: number;
 }
 
@@ -405,6 +417,103 @@ function extractActionTargetRef(params: unknown, businessKey: string): string {
     }
   }
   return businessKey;
+}
+
+const HISTORY_CREDENTIAL_KEY_GROUP =
+  '(?:access[-_]?token|auth[-_]?token|authorization|auth|access[-_]?key|api[-_]?key|apikey|private[-_]?key|client[-_]?secret|session[-_]?token|refresh[-_]?token|token|password|passwd|pwd|secret|credential|cookie)';
+
+const HISTORY_CREDENTIAL_ASSIGNMENT_RE = new RegExp(
+  String.raw`((?:^|[?&\s;,/(\[{:："'\x60=])${HISTORY_CREDENTIAL_KEY_GROUP}\s*=\s*)(?!(?:${HISTORY_CREDENTIAL_KEY_GROUP})\s*=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|["'][^\s&;,]+|[^\s&;,"']+)`,
+  'gi',
+);
+
+const HISTORY_INLINE_SECRET_PATTERN = new RegExp(
+  String.raw`(\bBearer\s+\S+|\b(?:sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,})\b|(?:^|[?&\s;,/(\[{:："'\x60=])${HISTORY_CREDENTIAL_KEY_GROUP}\s*=\s*(?!(?:${HISTORY_CREDENTIAL_KEY_GROUP})\s*=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&;#]+)|[^@\s/:]+:[^@\s]+@)`,
+  'i',
+);
+
+const HISTORY_LONG_HEX_SECRET_PATTERN = /[0-9a-f]{32,}/i;
+
+function containsSensitiveHistorySecret(value: string): boolean {
+  return HISTORY_INLINE_SECRET_PATTERN.test(value) || HISTORY_LONG_HEX_SECRET_PATTERN.test(value);
+}
+
+function redactApprovalSubjectForHistory(raw: string): string {
+  let out = raw.trim();
+  if (out.length === 0) {
+    return '';
+  }
+  out = out.replace(/https?:\/\/[^\s"'<>]+/gi, (matchedUrl) => {
+    try {
+      const parsed = new URL(matchedUrl);
+      if (
+        containsSensitiveHistorySecret(parsed.hostname) ||
+        containsSensitiveHistorySecret(parsed.host)
+      ) {
+        return '[redacted-url]';
+      }
+      const hasSecretParts =
+        parsed.username.length > 0 ||
+        parsed.password.length > 0 ||
+        parsed.search.length > 0 ||
+        parsed.hash.length > 0 ||
+        HISTORY_INLINE_SECRET_PATTERN.test(matchedUrl) ||
+        HISTORY_LONG_HEX_SECRET_PATTERN.test(parsed.pathname);
+      if (hasSecretParts) {
+        return parsed.hostname.length > 0
+          ? `${parsed.protocol}//${parsed.host}`
+          : '[redacted-url]';
+      }
+      const pathname = parsed.pathname === '/' && !matchedUrl.endsWith('/') ? '' : parsed.pathname;
+      return `${parsed.protocol}//${parsed.host}${pathname}`;
+    } catch {
+      return '[redacted-url]';
+    }
+  });
+  out = out.replace(HISTORY_CREDENTIAL_ASSIGNMENT_RE, '$1[REDACTED]');
+  out = out.replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\b(sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,})\b/gi, '[REDACTED]');
+  out = out.replace(/[^@\s/:]+:[^@\s]+@/g, '[REDACTED]@');
+  out = out.replace(/\b[0-9a-f]{32,}\b/gi, '[REDACTED]');
+  out = out.replace(/\s+/g, ' ').trim();
+  return out.length > 120 ? `${out.slice(0, 117)}...` : out;
+}
+
+function extractSanitizedEmailSubjectForHistory(
+  capabilityRef: string,
+  params: unknown,
+): string | null {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+    return null;
+  }
+  const rec = params as Record<string, unknown>;
+  if (classifyApprovalCapabilityKind(capabilityRef, rec) !== 'email') {
+    return null;
+  }
+  for (const key of ['subject', 'title'] as const) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      const safe = redactApprovalSubjectForHistory(val);
+      if (safe.length > 0) {
+        return safe;
+      }
+    }
+  }
+  return null;
+}
+
+function attachEmailSubjectToBusinessSummary(
+  baseSummary: string,
+  safeSubject: string | null,
+): string {
+  if (safeSubject === null) {
+    return baseSummary;
+  }
+  const openIdx = baseSummary.indexOf('（');
+  if (openIdx !== -1 && baseSummary.endsWith('）')) {
+    return `${baseSummary.slice(0, openIdx + 1)}主题：${safeSubject}，${baseSummary.slice(openIdx + 1)}`;
+  }
+  return `${baseSummary}（主题：${safeSubject}）`;
 }
 
 const SET_QUOTA_BODY_SCHEMA = z.object({
@@ -907,6 +1016,39 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           steps: stepsByTask.get(row.id) ?? [],
         }));
 
+        const recentTaskRows = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly title: string;
+            readonly status: TaskStatus;
+            readonly priority: number;
+            readonly created_at: Date | string;
+            readonly updated_at: Date | string;
+            readonly completed_at: Date | string | null;
+          }>(
+            `SELECT
+               id, title, status, priority, created_at, updated_at, completed_at
+             FROM opc.task
+             WHERE company_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT 12`,
+            [tx.companyId],
+          )
+        ).rows;
+
+        const recentTasks: RecentTaskSummaryView[] = recentTaskRows.map((row) => ({
+          taskId: taskId(row.id),
+          title: row.title,
+          status: row.status,
+          priority: row.priority,
+          createdAt: parseTimestampColumn(row.created_at, 'task.created_at').iso,
+          updatedAt: parseTimestampColumn(row.updated_at, 'task.updated_at').iso,
+          completedAt:
+            row.completed_at !== null
+              ? parseTimestampColumn(row.completed_at, 'task.completed_at').iso
+              : null,
+        }));
+
         const pendingRes = await tx.client.query<{ readonly cnt: string | number }>(
           `SELECT COUNT(*) AS cnt
            FROM opc.approval
@@ -942,6 +1084,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             envelopes,
           },
           tasks,
+          recentTasks,
           pendingApprovalsCount,
         };
 
@@ -1653,11 +1796,19 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
               row.estimated_cost,
               'action_intent.estimated_cost',
             ).toString();
-            const businessSummary = buildApprovalBusinessSummary({
+            const baseBusinessSummary = buildApprovalBusinessSummary({
               capabilityRef: row.capability_ref,
               targetRef: safeTargetRef,
               estimatedCostMicroUsd,
             });
+            const safeEmailSubject = extractSanitizedEmailSubjectForHistory(
+              row.capability_ref,
+              row.params_json,
+            );
+            const businessSummary = attachEmailSubjectToBusinessSummary(
+              baseBusinessSummary,
+              safeEmailSubject,
+            );
 
             let effectiveLifecycleStatus: ApprovalHistoryEffectiveLifecycleStatus =
               (row.status === 'PENDING' || row.status === 'ACTIVE') && row.is_expired

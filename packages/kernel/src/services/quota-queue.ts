@@ -179,6 +179,7 @@ export interface ReleaseOrObserveTicketTxInput {
   readonly evidenceRef?: string | null;
   readonly companyStopped: boolean;
   readonly nowMs: number;
+  readonly nowIso?: string;
   readonly agingHalfLifeMs?: number;
 }
 
@@ -523,6 +524,7 @@ async function lockProviderAccountsAndRules(
 async function computeProviderRuleUsage(
   client: PoolClient,
   targetCompanyId: CompanyId,
+  asOfIso?: string,
 ): Promise<Map<string, bigint>> {
   const usageRes = await client.query<RawRuleUsageRow>(
     `SELECT
@@ -541,11 +543,11 @@ async function computeProviderRuleUsage(
          OR (
            r.dimension IN ('RPM', 'TPM')
            AND t.state = 'RELEASED'
-           AND t.ended_at > clock_timestamp() - (r.window_ms * interval '1 millisecond')
+           AND t.ended_at > COALESCE($2::timestamptz, clock_timestamp()) - (r.window_ms * interval '1 millisecond')
          )
        )
      GROUP BY b.rule_id`,
-    [targetCompanyId],
+    [targetCompanyId, asOfIso ?? null],
   );
   const usageByRuleId = new Map<string, bigint>();
   for (const row of usageRes.rows) {
@@ -557,9 +559,10 @@ async function computeProviderRuleUsage(
 async function lockProviderStateForCompany(
   client: PoolClient,
   targetCompanyId: CompanyId,
+  asOfIso?: string,
 ): Promise<LockedProviderState> {
   const { accountsById, rulesByAccount } = await lockProviderAccountsAndRules(client, targetCompanyId);
-  const usageByRuleId = await computeProviderRuleUsage(client, targetCompanyId);
+  const usageByRuleId = await computeProviderRuleUsage(client, targetCompanyId, asOfIso);
   return { accountsById, rulesByAccount, usageByRuleId };
 }
 
@@ -650,6 +653,8 @@ function evaluateProviderEligibility(
     matchingActiveRules.push(rule);
   }
 
+  // First check single-request impossible limits across ALL matching active rules so a
+  // temporarily saturated rule (e.g. RPM=1) never masks a hard QUOTA_EXCEEDED failure (e.g. TPM).
   for (const rule of matchingActiveRules) {
     const limitVal = parseBigIntColumn(rule.limit_value, 'provider_limit_rule.limit_value');
     const reqUnits = getRequestedUnitsForRule(rule.dimension, requestedTokens);
@@ -662,6 +667,11 @@ function evaluateProviderEligibility(
         matchingActiveRules,
       };
     }
+  }
+
+  for (const rule of matchingActiveRules) {
+    const limitVal = parseBigIntColumn(rule.limit_value, 'provider_limit_rule.limit_value');
+    const reqUnits = getRequestedUnitsForRule(rule.dimension, requestedTokens);
     const used = state.usageByRuleId.get(rule.id) ?? 0n;
     if (used + reqUnits > limitVal) {
       return {
@@ -721,6 +731,7 @@ async function insertBindingsForTicket(
 async function expireStaleTicketsInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
+  asOfIso?: string,
 ): Promise<CommandOutboxEventInput[]> {
   const events: CommandOutboxEventInput[] = [];
 
@@ -731,13 +742,13 @@ async function expireStaleTicketsInTx(
   }>(
     `UPDATE opc.agent_request_ticket
      SET state = 'EXPIRED',
-         ended_at = clock_timestamp(),
+         ended_at = COALESCE($2::timestamptz, clock_timestamp()),
          version = version + 1
      WHERE company_id = $1
        AND state = 'QUEUED'
-       AND expires_at <= clock_timestamp()
+       AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())
      RETURNING id, principal_id, queue_seq`,
-    [targetCompanyId],
+    [targetCompanyId, asOfIso ?? null],
   );
   for (const row of expiredQueued.rows) {
     events.push({
@@ -762,14 +773,14 @@ async function expireStaleTicketsInTx(
   }>(
     `UPDATE opc.agent_request_ticket
      SET state = 'EXPIRED',
-         ended_at = clock_timestamp(),
+         ended_at = COALESCE($2::timestamptz, clock_timestamp()),
          version = version + 1
      WHERE company_id = $1
        AND state = 'RESERVED'
        AND dispatch_expires_at IS NOT NULL
-       AND dispatch_expires_at <= clock_timestamp()
+       AND dispatch_expires_at <= COALESCE($2::timestamptz, clock_timestamp())
      RETURNING id, principal_id, queue_seq`,
-    [targetCompanyId],
+    [targetCompanyId, asOfIso ?? null],
   );
   for (const row of expiredReserved.rows) {
     events.push({
@@ -806,8 +817,9 @@ async function loadQueuedMetadataMap(
     `SELECT aggregate_id, payload_json
      FROM opc.outbox_event
      WHERE company_id = $1
-       AND event_type = 'quota.request_queued'
-       AND aggregate_id = ANY($2::text[])`,
+       AND event_type IN ('quota.request_queued', 'quota.request_reserved')
+       AND aggregate_id = ANY($2::text[])
+     ORDER BY stream_sequence ASC`,
     [targetCompanyId, [...ticketIds]],
   );
   for (const row of res.rows) {
@@ -964,11 +976,13 @@ export async function grantEligibleQueuedTicketsInTx(
     readonly policy: QuotaPolicy;
     readonly companyStopped: boolean;
     readonly nowMs: number;
+    readonly nowIso?: string;
     readonly agingHalfLifeMs?: number;
     readonly lockedCatalog?: {
       readonly accountsById: Map<string, RawProviderAccountRow>;
       readonly rulesByAccount: Map<string, RawProviderLimitRuleRow[]>;
     };
+    readonly lockedContinuity?: CompanyContinuityPolicy;
   },
 ): Promise<{
   readonly promoted: readonly PromotedTicketSummary[];
@@ -979,14 +993,15 @@ export async function grantEligibleQueuedTicketsInTx(
 }> {
   const catalog =
     params.lockedCatalog ?? (await lockProviderAccountsAndRules(client, params.companyId));
-  const continuity = await loadCompanyContinuityPolicyInTx(client, params.companyId);
+  const continuity =
+    params.lockedContinuity ?? (await loadCompanyContinuityPolicyInTx(client, params.companyId));
 
   if (
     params.companyStopped ||
     continuity.strictestTier === 'SAFE_STOP' ||
     continuity.strictestTier === 'READ_ONLY'
   ) {
-    const usageByRuleId = await computeProviderRuleUsage(client, params.companyId);
+    const usageByRuleId = await computeProviderRuleUsage(client, params.companyId, params.nowIso);
     const providerState: LockedProviderState = { ...catalog, usageByRuleId };
     const occRes = await client.query<{ readonly state: RequestTicketState }>(
       `SELECT state
@@ -1004,11 +1019,13 @@ export async function grantEligibleQueuedTicketsInTx(
   }
 
   const events: CommandOutboxEventInput[] = [];
-  const expiredEvents = await expireStaleTicketsInTx(client, params.companyId);
+  const expiredEvents = await expireStaleTicketsInTx(client, params.companyId, params.nowIso);
   events.push(...expiredEvents);
 
-  // Recompute provider rule usage AFTER any ticket expirations or release/cancel mutations.
-  const usageByRuleId = await computeProviderRuleUsage(client, params.companyId);
+  // Recompute provider rule usage AFTER any ticket expirations or release/cancel mutations,
+  // pinned to the authoritative post-lock transaction clock (`params.nowIso`) so rolling windows
+  // do not drift across intra-transaction queries.
+  const usageByRuleId = await computeProviderRuleUsage(client, params.companyId, params.nowIso);
   const providerState: LockedProviderState = { ...catalog, usageByRuleId };
 
   const occupiedRes = await client.query<{ readonly state: RequestTicketState }>(
@@ -1507,6 +1524,63 @@ export async function addProviderLimitRule(
       );
       const view = mapProviderLimitRuleRow(inserted.rows[0]!);
 
+      if (status !== 'RETIRED') {
+        const existingTickets = await tx.client.query<{
+          readonly id: string;
+          readonly state: RequestTicketState;
+          readonly ended_at: Date | string | null;
+        }>(
+          `SELECT id, state, ended_at
+           FROM opc.agent_request_ticket
+           WHERE company_id = $1
+             AND provider_account_id = $2
+             AND (
+               state IN ('HANDOFF_MARKED', 'UNKNOWN')
+               OR (
+                 $3::text IN ('RPM', 'TPM')
+                 AND state = 'RELEASED'
+                 AND ended_at > $4::timestamptz - ($5::bigint * interval '1 millisecond')
+               )
+             )
+           ORDER BY queue_seq ASC`,
+          [tx.companyId, providerAccountId, input.dimension, tx.nowIso, windowMs.toString()],
+        );
+
+        if (existingTickets.rows.length > 0) {
+          const metadataByTicketId = await loadQueuedMetadataMap(
+            tx.client,
+            tx.companyId,
+            existingTickets.rows.map((r) => r.id),
+          );
+          for (const ticketRow of existingTickets.rows) {
+            const meta = metadataByTicketId.get(ticketRow.id) ?? {
+              deploymentRef: null,
+              requestedTokens: 0n,
+              dispatchTtlMs: DEFAULT_DISPATCH_TTL_MS,
+            };
+            if (deploymentRef !== null && meta.deploymentRef !== deploymentRef) {
+              continue;
+            }
+            const units = getRequestedUnitsForRule(input.dimension, meta.requestedTokens);
+            await tx.client.query(
+              `INSERT INTO opc.provider_ticket_binding (
+                 company_id, id, ticket_id, provider_account_id, rule_id, rule_version, reserved_units
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT (company_id, ticket_id, rule_id) DO NOTHING`,
+              [
+                tx.companyId,
+                randomUUID(),
+                ticketRow.id,
+                providerAccountId,
+                ruleId,
+                view.version,
+                units.toString(),
+              ],
+            );
+          }
+        }
+      }
+
       return {
         result: view,
         targetType: 'provider_limit_rule',
@@ -1699,15 +1773,13 @@ export async function requestGatewaySlot(
         );
       }
 
-      const initialUsageByRuleId = await computeProviderRuleUsage(tx.client, tx.companyId);
-      const providerState: LockedProviderState = {
-        ...lockedCatalog,
-        usageByRuleId: initialUsageByRuleId,
-      };
-
-      // Check provider account & rule sanity first (reject DISABLED or impossible single-request TPM limits).
+      // Check provider account & rule sanity first (reject DISABLED or impossible single-request TPM limits)
+      // without executing a redundant pre-promotion usage query.
       const preEval = evaluateProviderEligibility(
-        providerState,
+        {
+          ...lockedCatalog,
+          usageByRuleId: new Map(),
+        },
         providerAccountId,
         deploymentRef,
         requestedTokens,
@@ -1727,14 +1799,17 @@ export async function requestGatewaySlot(
         );
       }
 
-      // First expire stale tickets & promote any eligible queued tickets in fair order (no queue jumping).
+      // First expire stale tickets & promote any eligible queued tickets in fair order (no queue jumping),
+      // reusing the already-locked continuity policy and authoritative post-lock transaction clock.
       const promoted = await grantEligibleQueuedTicketsInTx(tx.client, {
         companyId: tx.companyId,
         policy,
         companyStopped: tx.guard.stopped,
         nowMs: tx.nowMs,
+        nowIso: tx.nowIso,
         agingHalfLifeMs,
         lockedCatalog,
+        lockedContinuity: continuity,
       });
       const events: CommandOutboxEventInput[] = [...promoted.events];
 
@@ -2010,7 +2085,7 @@ export async function markTicketHandoff(
       }
 
       await lockQuotaPolicyForUpdate(tx.client, tx.companyId);
-      const providerState = await lockProviderStateForCompany(tx.client, tx.companyId);
+      const providerState = await lockProviderStateForCompany(tx.client, tx.companyId, tx.nowIso);
 
       // Non-locking lookup to check lease binding and enforce canonical lock order: lease -> agent_request_ticket.
       const preLookup = await tx.client.query<{ readonly lease_id: string | null }>(
@@ -2151,7 +2226,8 @@ export async function markTicketHandoff(
         );
       }
 
-      // Re-verify provider account and bound active rules.
+      // Re-verify provider account, existing bound rules, AND any newly added matching active/frozen
+      // rules so post-reservation provider rule additions can never over-issue outbound calls.
       if (ticketRow.provider_account_id !== null) {
         const account = providerState.accountsById.get(ticketRow.provider_account_id);
         if (account === undefined || account.status !== 'ACTIVE') {
@@ -2173,8 +2249,10 @@ export async function markTicketHandoff(
         );
         const activeRules = providerState.rulesByAccount.get(ticketRow.provider_account_id) ?? [];
         const ruleById = new Map(activeRules.map((r) => [r.id, r]));
+        const boundRuleIds = new Set<string>();
 
         for (const binding of bindingsRes.rows) {
+          boundRuleIds.add(binding.rule_id);
           const rule = ruleById.get(binding.rule_id);
           if (rule === undefined || rule.status !== 'ACTIVE') {
             throw new OpcError(
@@ -2192,6 +2270,55 @@ export async function markTicketHandoff(
               { ruleId: rule.id },
             );
           }
+        }
+
+        const ticketMetadataMap = await loadQueuedMetadataMap(tx.client, tx.companyId, [
+          validTicketId,
+        ]);
+        const ticketMeta = ticketMetadataMap.get(validTicketId) ?? {
+          deploymentRef: null,
+          requestedTokens: 0n,
+          dispatchTtlMs: DEFAULT_DISPATCH_TTL_MS,
+        };
+        const matchingRules = getMatchingProviderRules(
+          providerState,
+          ticketRow.provider_account_id,
+          ticketMeta.deploymentRef,
+        );
+        const unboundRulesToBind: RawProviderLimitRuleRow[] = [];
+        for (const rule of matchingRules) {
+          if (boundRuleIds.has(rule.id)) {
+            continue;
+          }
+          if (rule.status !== 'ACTIVE') {
+            throw new OpcError(
+              'RESOURCE_BUSY',
+              `Provider limit rule ${rule.id} is ${rule.status}, cannot mark handoff`,
+              { ruleId: rule.id },
+            );
+          }
+          const limitVal = parseBigIntColumn(rule.limit_value, 'provider_limit_rule.limit_value');
+          const reqUnits = getRequestedUnitsForRule(rule.dimension, ticketMeta.requestedTokens);
+          const used = providerState.usageByRuleId.get(rule.id) ?? 0n;
+          if (reqUnits > limitVal || used + reqUnits > limitVal) {
+            throw new OpcError(
+              'RESOURCE_BUSY',
+              `Provider ${rule.dimension} limit (${limitVal.toString()}) reached for handoff`,
+              { ruleId: rule.id },
+            );
+          }
+          unboundRulesToBind.push(rule);
+        }
+
+        if (unboundRulesToBind.length > 0) {
+          await insertBindingsForTicket(tx.client, {
+            companyId: tx.companyId,
+            ticketId: validTicketId,
+            providerAccountId: ticketRow.provider_account_id,
+            rules: unboundRulesToBind,
+            requestedTokens: ticketMeta.requestedTokens,
+            usageByRuleId: providerState.usageByRuleId,
+          });
         }
       }
 
@@ -2337,12 +2464,12 @@ export async function releaseOrObserveTicketInTx(
   const updatedRes = await client.query<RawTicketRow>(
     `UPDATE opc.agent_request_ticket
      SET state = 'RELEASED',
-         ended_at = clock_timestamp(),
+         ended_at = COALESCE($4::timestamptz, clock_timestamp()),
          evidence_ref = $3,
          version = version + 1
      WHERE company_id = $1 AND id = $2
      RETURNING ${TICKET_COLUMNS}`,
-    [validCompanyId, validTicketId, normalizedEvidenceRef],
+    [validCompanyId, validTicketId, normalizedEvidenceRef, input.nowIso ?? null],
   );
   const updated = updatedRes.rows[0]!;
   const view = mapTicketRow(updated);
@@ -2362,11 +2489,13 @@ export async function releaseOrObserveTicketInTx(
     },
   });
 
+  const promotionNowIso = input.nowIso ?? view.endedAtIso;
   const promotion = await grantEligibleQueuedTicketsInTx(client, {
     companyId: validCompanyId,
     policy,
     companyStopped: input.companyStopped,
     nowMs: input.nowMs,
+    ...(promotionNowIso !== null ? { nowIso: promotionNowIso } : {}),
     ...(input.agingHalfLifeMs !== undefined ? { agingHalfLifeMs: input.agingHalfLifeMs } : {}),
     lockedCatalog,
   });
@@ -2455,6 +2584,7 @@ export async function releaseOrObserveTicket(
         evidenceRef: normalizedEvidenceRef,
         companyStopped: tx.guard.stopped,
         nowMs: tx.nowMs,
+        nowIso: tx.nowIso,
         ...(agingHalfLifeMs !== undefined ? { agingHalfLifeMs } : {}),
       });
       return {
@@ -2532,12 +2662,12 @@ export async function cancelQueuedTicket(
       const updatedRes = await tx.client.query<RawTicketRow>(
         `UPDATE opc.agent_request_ticket
          SET state = 'CANCELLED',
-             ended_at = clock_timestamp(),
+             ended_at = COALESCE($4::timestamptz, clock_timestamp()),
              evidence_ref = COALESCE(evidence_ref, $3),
              version = version + 1
          WHERE company_id = $1 AND id = $2
          RETURNING ${TICKET_COLUMNS}`,
-        [tx.companyId, validTicketId, reason],
+        [tx.companyId, validTicketId, reason, tx.nowIso],
       );
       const view = mapTicketRow(updatedRes.rows[0]!);
 
@@ -2562,6 +2692,7 @@ export async function cancelQueuedTicket(
           policy,
           companyStopped: tx.guard.stopped,
           nowMs: tx.nowMs,
+          nowIso: tx.nowIso,
           ...(agingHalfLifeMs !== undefined ? { agingHalfLifeMs } : {}),
           lockedCatalog,
         });
@@ -2619,6 +2750,7 @@ export async function promoteQueuedTickets(
       policy,
       companyStopped: guard.stopped,
       nowMs: guard.nowMs,
+      nowIso: guard.nowIso,
       ...(agingHalfLifeMs !== undefined ? { agingHalfLifeMs } : {}),
       lockedCatalog,
     });

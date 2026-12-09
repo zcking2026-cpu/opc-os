@@ -134,3 +134,21 @@
 - `live-campaign-after` 归纳的 12 组 `NOT_STARTED` 遗留观察项均已诚实登记于 [ai-browser-qa-issues.md](./ai-browser-qa-issues.md)，其中包含：
   - **1 组已归档的 `P1–P2` 离线夹具示例产物观察（Goal A `F-01` `[P1]` / `F-02` `[P2]`）**：`#/deliverables` 预览正文呈现匿名「竞品 A/B/C」示例文本而非真实生产模型研究输出，系离线确定性 QA 夹具生成所致，已原样归档留痕；
   - **11 组次级 `P2–P3` 体验/运维深层打磨项**：如 `#/ops/capabilities` 工具描述浅色字对比度（`F-01`/`F-03`）、`#/ops/evolution` 流量/成本换算（`F-05`/`F-06`）、`#/ops/system` 无备份容灾引导（`E-03`/`E-04`）、对话右栏与详情页验收/结案措辞同步（`UX-01`–`03`）、以及受 M1–M7 契约保留的运维技术子表。
+
+---
+
+## 7. Batch 5.3.1 深化：深层业务自主探索（Goals H–K）、独立 Finding 复核门禁与 8 项 UX 修复复测
+
+在 Batch 5.3 基线 `2e3a8c222ccaf8aebdefa0119453d79d0cccad87` 之上，Batch 5.3.1 首先彻底根治了远端 CI Run `48208520032` 的 PG16 Provider RPM/TPM 滚动窗口竞态与预留泄漏问题（详见 `EV-15`），并在严格零重复建设前提下深化了自主 AI UX 探索与证据审查闭环：
+
+1. **独立 Finding 确定性复核门禁（`reviewQaFindingsIndependently`）**：
+   - 在 PNG 落盘阶段即计算 `SHA-256` 摘要并贯穿 `SavedQaScreenshot`、`BoundQaScreenshot`、`ObservedVisitedPage` 与模型观测台账；要求每条活体 Finding 绑定完整 9 项字段（`page`、`viewport`、`userAction`、`evidenceCallIds`、`snapshotCallId`、`screenshotCallId`、`screenshotSha256`、`expectedBehavior`、`actualBehavior`）。
+   - 新增独立审计阶段 `deterministic-evidence-auditor`：按条独立解析（单条畸形候选不阻断同次运行与报告落盘），重读磁盘 PNG 魔数头与 `SHA-256`，强制完整规范 `pageKey` 与单导航回合时间顺序校验、结构化动作描述符与所声称交互全量对齐、剥离文本框回显并要求可验证的确定性缺陷事实及独立规范预期（无边界框测量的视觉/裁切/对齐主张自动降级）；未获确定性证据支撑的候选自动分流至 `Needs Human Review` 或 `Rejected`，仅通过全量校验的 `verifiedFindings` 获准进入权威套件摘要与正式台账（`ai-ux-reviewed-findings.json` / `.md`），且套件汇总边界绝不回退读取未经复核的原始 `findings`。
+2. **深层业务探索目标扩展（Goals `H`、`I`、`J`、`K`）与 `core`/`deep`/`all` 分层**：
+   - 保持 `CORE_AI_QA_GOAL_IDS`（`A`–`G`）的 16 路由完整覆盖门禁，新增 `DEEP_AI_QA_GOAL_IDS`（`H`–`K`）并同步更新 [.github/workflows/ai-ux-live.yml](../../.github/workflows/ai-ux-live.yml)（仍为 `workflow_dispatch`-only 顾问型，CI 默认 `$0` 费用）：
+     - **Goal `H`**（`#/ops/agents?subTab=hr`）：M2 职责分离 HR 蓝图起草/批准/编译清单（真实表 `opc.agent_blueprint_version`/`opc.agent_manifest_version`）+ 目标智能体 `ACTIVE → SUSPENDED` 暂停门控；
+     - **Goal `I`**（`#/ops/capabilities`）：同一隔离回环服务双路由（`/fail` 确定性 `503` 失败反馈 + `/mcp` 恢复接入与 2 工具可读性核验，时间戳有序 `firstFailAtMs < firstHealthyInitializeAtMs` 且 `redirect: 'error'`，并扫描全部捕获杜绝任何误报「已连接」）；
+     - **Goal `J`**（`#/ops/models` + `#/ops/memory`）：模型目录单位与 `#/ops/models?subTab=routing` 预置路由策略行核验 + 作用域限定双语混合 RAG 检索结果核验 + `opc.memory_conflict` 冲突裁决落库（`RESOLVED`）；
+     - **Goal `K`**（`#/ops/evolution` + `#/tasks/:id` + `#/conversations/:threadId` + `#/ops/governance?subTab=budgets`）：经真实 `@opc/evolution` 服务流水线（`proposeChange → runSandboxedRdTask → verifyChangeCandidate`，零直接 SQL 改写）预置的 `opc.change_proposal` 3 域 SoD 决策（`CANARY`/`ACTIVE`，行作用域状态徽标核验）+ `opc.experiment` 全成本 A/B/C 报告行核验 + 长任务原位修订（`plan_version` 升级且 0 重复任务）+ 预算账本专项预算包核查。
+3. **12 组观察项逐项分级与 8 项 UX 修复双通道复测（`UX-531-01`–`UX-531-08`）**：
+   - 完整分级与修复前后对比见 [ai-browser-qa-issues.md](./ai-browser-qa-issues.md)；所有 8 项修复均通过确定性测试（`pnpm verify:console` **35/35 PASS**、`pnpm test:unit` **35 文件 / 474/474 PASS**（含 `ai-browser-qa-controls.test.ts` **43/43 PASS**）、`approval-history-api.test.ts` **5/5 PASS**、`pnpm test:browser` **20/20 PASS**）与真实多模态复测战役（[batch5.3.1-deep-ux/live-campaign-after/ai-ux-suite-summary.md](../evidence/batch5.3.1-deep-ux/live-campaign-after/ai-ux-suite-summary.md)：**8/8 目标 `A,C,E,F,H,I,J,K` 全通**、`162` 次 MCP 调用、`47` 张括弧绑定 PNG、0 令牌泄露、总实结 `9,994,174 / 16,000,000 micro-USD`（其中 `H–K` 深层小计 `6,234,076 micro-USD`），收紧版独立审查全战役 `23` 候选（含 `H–K` 小计 `13` 候选）→ `0` 自动入账 / `23` 人工复核 / `0` 拒收）。

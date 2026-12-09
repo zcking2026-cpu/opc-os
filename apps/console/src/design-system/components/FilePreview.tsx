@@ -27,6 +27,7 @@ export interface FilePreviewProps {
   readonly mimeType?: string | null | undefined;
   readonly fileSizeBytes?: number | null | undefined;
   readonly onDownload?: (() => void) | undefined;
+  readonly hideDownload?: boolean | undefined;
   readonly onOpenExternal?: (() => void) | undefined;
   readonly loading?: boolean | undefined;
   readonly error?: string | null | undefined;
@@ -317,6 +318,7 @@ export function FilePreview({
   mimeType,
   fileSizeBytes,
   onDownload,
+  hideDownload = false,
   onOpenExternal,
   loading = false,
   error,
@@ -338,7 +340,7 @@ export function FilePreview({
   const hasRawMediaUrl = typeof mediaUrl === 'string' && mediaUrl.trim().length > 0;
   const safeMediaUrl = useMemo(() => resolveSafeAuthenticatedMediaUrl(mediaUrl), [mediaUrl]);
   const isBlockedUntrustedMedia = hasRawMediaUrl && safeMediaUrl === null;
-  const canDownload = onDownload !== undefined || hasText;
+  const canDownload = !hideDownload && (onDownload !== undefined || hasText);
   const formattedSize = formatFileSize(fileSizeBytes);
 
   const parsedTable = useMemo(() => {

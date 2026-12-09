@@ -115,6 +115,16 @@ export interface TaskDetailDto extends TaskDto {
   readonly acceptanceCriteria: readonly string[];
 }
 
+export interface RecentTaskDto {
+  readonly taskId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly priority: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly completedAt: string | null;
+}
+
 export interface OverviewDto {
   readonly company: {
     readonly companyId: string;
@@ -137,6 +147,7 @@ export interface OverviewDto {
     readonly envelopes: readonly EnvelopeDto[];
   };
   readonly tasks: readonly TaskDto[];
+  readonly recentTasks?: readonly RecentTaskDto[];
   readonly pendingApprovalsCount: number;
 }
 

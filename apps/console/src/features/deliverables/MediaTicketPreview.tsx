@@ -21,6 +21,7 @@ export interface MediaTicketPreviewProps {
   readonly kind?: DeliverableFileKind | undefined;
   readonly title?: string | undefined;
   readonly eager?: boolean | undefined;
+  readonly hideDownload?: boolean | undefined;
   readonly className?: string | undefined;
 }
 
@@ -64,6 +65,7 @@ export function MediaTicketPreview({
   kind,
   title,
   eager = false,
+  hideDownload = false,
   className,
 }: MediaTicketPreviewProps): React.JSX.Element {
   const { token, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
@@ -324,6 +326,7 @@ export function MediaTicketPreview({
         error={error}
         onRetry={handleRetry}
         onDownload={handleDownload}
+        hideDownload={hideDownload}
         {...(effectivePreviewKind === 'pdf' ? { onOpenExternal: handleOpenExternal } : {})}
         {...(className !== undefined ? { className } : {})}
       />
