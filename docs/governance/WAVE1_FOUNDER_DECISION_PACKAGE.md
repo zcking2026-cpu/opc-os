@@ -2,11 +2,11 @@
 
 > ### Governance & Baseline Consistency Header (Wave 1 Founder Decision Interface)
 > - **Repository / Branch:** `https://github.com/zcking2026-cpu/opc-os` (`feat/v4-realignment-stage0-m0`)
-> - **Repository HEAD / Audit Baseline SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (`ed51f73`, `feat/v4-realignment-stage0-m0`; Wave 1 Founder Decision Preparation commit)
-> - **Latest Verified Remote CI SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (GitHub Actions Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), `app_id: 15368`, `2026-12-10T04:38:27Z–04:46:26Z` = `7m 59s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; historical prior CI on identical code/test/migration tree: `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079), `2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**, and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151), `2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**)
-> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching `API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`
+> - **Repository HEAD / Audit Baseline SHA:** `d029372f9ed57425c5edf93f66e7b96f554adaa0` (`d029372`, `feat/v4-realignment-stage0-m0`; Wave 1 Final Decision Readiness commit, mirrored after explicit Founder sign-off on `2026-12-10T08:31Z`)
+> - **Latest Verified Remote CI SHA:** `d029372f9ed57425c5edf93f66e7b96f554adaa0` (GitHub Actions Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984), `app_id: 15368`, `2026-12-10T08:05:22Z–08:13:26Z` = `8m 04s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; historical prior CI on identical code/test/migration tree: `ed51f734e3deffa9101227b8c3d947eb3632d67a` Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), `2026-12-10T04:38:27Z–04:46:26Z`, **9/9 PASS**, `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079), `2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**, and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151), `2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**)
+> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching `API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd` (`493` entries; `23/23` cited archive sources verified `MANIFEST_MATCH`)
 > - **Evidence Type:** `V0/V1_DESIGN_ONLY` (`OPC-OS-v4.0.0-draft`) + `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `GITHUB_ACTIONS_PG16_CI` (disposable PG16 container != `opc_dev` / prod DB; **`REAL_PRODUCTION_BUSINESS = 0`**)
-> - **Governance Boundaries Preserved:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | **Founder sign-off `0% (0/51)`** (ZERO pre-checked boxes) | **ADR statuses untouched (`0/43` signed: `36` literal `Proposed` incl. all 7 Core ADRs + `7` Chinese `候选/待批准` in `0022.md`–`0028.md`)** | `opc_dev` untouched (`0/129` RLS as of `2026-12-09T16:13Z`) | `migrations/0000..0010` untouched & `0011` staged candidate only | Outbound `actionAdapter` disabled (`blockUnconfiguredOutboundDispatch: true`) | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed `4/4` branches `protected: false` with `feat/v4-realignment-stage0-m0` at `ed51f73`)
+> - **Governance Boundaries Preserved:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | **Founder sign-off `21.6% (11/51)` — Wave 1 COMPLETE (`17/17` cards / `11/11` Wave 1 ledger items signed by Founder `zcking2026-cpu` on `2026-12-10T08:31Z`; Wave 2 `0/12` NOW OPEN; Wave 3 `0/7` & M1+ `0/21` OPEN; `M1-G01` still `BLOCKED` pending Wave 2 `SEM-DEP-09` after `Q-07`)** | **Core ADR Status (`7/43` signed via `WAVE1 §3.1 Consolidated Assent`: `ADR-0011/0035/0043` `Approved-as-Amended`, `ADR-0012` `Approved-with-Conditions`, `ADR-0016/0031/0032` `Approved`; remaining `36/43` unsigned: `29` literal `Proposed` + `7` Chinese `候选/待批准` in external archive)** | `opc_dev` untouched (`0/129` RLS as of `2026-12-09T16:13Z`) | `migrations/0000..0010` untouched & `0011` staged candidate only | Outbound `actionAdapter` disabled (`blockUnconfiguredOutboundDispatch: true`) | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed `4/4` branches `protected: false`)
 
 ---
 
@@ -17,7 +17,7 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 
 | Companion Deliverable | Purpose | Wave 1 Scope Covered |
 |---|---|---|
-| **[WAVE1_FOUNDER_DECISION_PACKAGE.md](./WAVE1_FOUNDER_DECISION_PACKAGE.md)** *(this document)* | Executive Founder Decision Interface (all 8 mandatory fields + explicit unchecked approval blocks) | All **17** granular Wave 1 decisions (= **11** ledger checkboxes in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3) |
+| **[WAVE1_FOUNDER_DECISION_PACKAGE.md](./WAVE1_FOUNDER_DECISION_PACKAGE.md)** *(this document)* | Executive Founder Decision Interface (all 8 mandatory fields + explicit approval blocks; Wave 1 executed `2026-12-10`, individual `§2.3` ADR boxes kept `[ ]` per single-surface rule) | All **17** granular Wave 1 decisions (= **11** ledger checkboxes in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3) |
 | **[Q13_EVIDENCE_BRIEF.md](./Q13_EVIDENCE_BRIEF.md)** | PostgreSQL vs Temporal state-authority dossier (schema, `CommandBus`, leases, waits/outbox/DR, multi-instance CI) | `Q-13` |
 | **[Q03_CONTRACT_FREEZE_BRIEF.md](./Q03_CONTRACT_FREEZE_BRIEF.md)** | Forensic audit of 11 task message types, 16 Harness operations, historical 12/17 trail & missing provenance | `Q-03` (`CONF-V4-06`) |
 | **[CORE_ADR_DECISION_MATRIX.md](./CORE_ADR_DECISION_MATRIX.md)** | Original vs live code, test evidence, deviations, risks & approve/amend guidance (zero auto-status change) | `ADR-0011`, `0012`, `0016`, `0031`, `0032`, `0035`, `0043` (`ADR-CORE`) |
@@ -36,13 +36,13 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
   - Never allow the single `ADR-CORE` rollup checkbox in `FOUNDER_DECISIONS.md` §3-1 to replace 7 independent Core ADR dispositions. **[`CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7](./CORE_ADR_DECISION_MATRIX.md#L45)** defines the **single controlling full terms** (`Exact Proposed Disposition`, `Original Design`, `Actual Implementation`, `Accepted Deviations`, and `Conditions`) for all 7 Core ADRs (`ADR-0011`, `0012`, `0016`, `0031`, `0032`, `0035`, `0043`); every individual approval checkbox and both consolidated assent forms explicitly incorporate that controlling set in full, and all visible summaries in this package agree with it.
   - **Unified Authoritative Core ADR Signing Surfaces (identical in both documents):**
     1. *Individual 7-ADR Signing (Default — choose any one surface):* the 7 individual cards in `WAVE1_FOUNDER_DECISION_PACKAGE.md` §2.3, OR the 7 individual briefs in `CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7, OR the 7 individual approval rows + Individual-Row Matrix Sign-Off in `CORE_ADR_DECISION_MATRIX.md` §4 (each incorporating the controlling terms of `CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7 in full).
-    2. *Optional Consolidated 7-ADR Assent (All-or-Nothing — strictly separate from the general mixed-outcome Master Wave 1 Receipt in `§3.2`):* the dedicated unchecked **Optional Consolidated 7-ADR Assent** checkbox (with its own Founder signature and UTC date) in `WAVE1_FOUNDER_DECISION_PACKAGE.md` §3.1 OR its identical mirror in `CORE_ADR_DECISION_MATRIX.md` §4 — valid **ONLY** when Founder explicitly accepts all 7 controlling canonical dispositions, accepted deviations, and binding conditions in full (zero modifications, holds, or rejections) AND executes valid direct Founder **APPROVAL (Option A)** for both `Q-13` and `Q-03` (a signed Option B Hold or missing valid root approval leaves consolidated assent ineffective and keeps `ADR-CORE` unchecked/`OPEN`).
+    2. *Optional Consolidated 7-ADR Assent (All-or-Nothing — strictly separate from the general mixed-outcome Master Wave 1 Receipt in `§3.2`):* the dedicated **Optional Consolidated 7-ADR Assent** checkbox (with its own Founder signature and UTC date; **executed on this revision in `WAVE1_FOUNDER_DECISION_PACKAGE.md` §3.1**, leaving the `CORE_ADR_DECISION_MATRIX.md` §4 mirror intentionally unchecked) — valid **ONLY** when Founder explicitly accepts all 7 controlling canonical dispositions, accepted deviations, and binding conditions in full (zero modifications, holds, or rejections) AND executes valid direct Founder **APPROVAL (Option A)** for both `Q-13` and `Q-03` (a signed Option B Hold or missing valid root approval leaves consolidated assent ineffective and keeps `ADR-CORE` unchecked/`OPEN`).
   - Whenever Founder signs Core ADRs in `CORE_ADR_DECISION_MATRIX.md`, Founder cites that signed file's date/revision and all 7 recorded ADR outcomes in the separate Master Wave 1 Receipt (`§3.2`). Conflicting marks across surfaces keep the affected ADR `OPEN` and `ADR-CORE` unchecked until Founder clarifies.
 - **Important Gate Notice:** Completing **Wave 1** opens **Wave 2** sign-off (`§6 RLS Plan A/B`, `ADR-0044`, `Q-07 → SEM-DEP-09`, `Q-06`, §5 4 finite quotas, `MVP-05/06`); **Wave 3** sign-off (`Q-04`, `Q-10`, `Q-15`, `MVP-01..04`) opens only after **Wave 2** completes (explicitly preserving Wave 2 `Q-07` and `Q-06` as mandatory prerequisites for `Q-04` per [FOUNDER_DECISION_WAVE_PLAN.md](./FOUNDER_DECISION_WAVE_PLAN.md) `:47,100`). **`M0` stays `NOT_CLOSED` and `M1` stays `DO NOT ENTER`** until ALL Waves 1–3, Repo Admin Branch Protection (`M1-G08`), and post-sign engineering proofs (`BLK-E02..E04`) are closed.
 
 ---
 
-## 2. Founder Decision Cards (All 17 Wave 1 Decisions — Strictly Unchecked)
+## 2. Founder Decision Cards (All 17 Wave 1 Decisions — Executed by Founder `zcking2026-cpu` on `2026-12-10`)
 
 ### 2.1 Root Architecture Decision — `Q-13` (Priority 1, In-Degree `0`)
 
@@ -57,11 +57,11 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:**
   - *Option A:* Zero engineering rework, fastest safe path to Wave 2 and M1, lowest operational/infrastructure cost for a small team.
   - *Option B:* Severe schedule delay (months), doubled infrastructure/maintenance overhead, and higher operational risk with zero proven PG contention bottleneck yet (`REAL_PRODUCTION_BUSINESS = 0`).
-- **Evidence:** [Q13_EVIDENCE_BRIEF.md](./Q13_EVIDENCE_BRIEF.md); `migrations/0000_phase0_meta.sql`..`0010_orchestration_clarification_replan.sql` (129 tables / 499 tenant FKs); `packages/kernel/src/{bus.ts,repositories/guard.ts,services/tasks.ts,services/waits.ts,services/events.ts}`; `apps/server/src/background-runtime.ts`; `batch5-multi-instance-fairness.test.ts` (**34/34**), `ft-01-to-09-fault-matrix.test.ts` (**9/9**), `m1-budget-and-quota.test.ts` (**9/9**), `orchestration-e2e.test.ts` (**26/26**); remote CI Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (`ed51f73`, **9/9 PASS**; historical [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)).
+- **Evidence:** [Q13_EVIDENCE_BRIEF.md](./Q13_EVIDENCE_BRIEF.md); `migrations/0000_phase0_meta.sql`..`0010_orchestration_clarification_replan.sql` (129 tables / 499 tenant FKs); `packages/kernel/src/{bus.ts,repositories/guard.ts,services/tasks.ts,services/waits.ts,services/events.ts}`; `apps/server/src/background-runtime.ts`; `batch5-multi-instance-fairness.test.ts` (**34/34**), `ft-01-to-09-fault-matrix.test.ts` (**9/9**), `m1-budget-and-quota.test.ts` (**9/9**), `orchestration-e2e.test.ts` (**26/26**); remote CI Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) (`d029372`, **9/9 PASS**; historical [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: PostgreSQL Sole Workflow State Authority for M1–M4)**
+  - `[x]` **APPROVE Option A (Recommended: PostgreSQL Sole Workflow State Authority for M1–M4)**
   - `[ ]` **SELECT Option B (Alternative: Hold M1 for Temporal Dual-Engine Evaluation)**
-  - Founder Signature: `________________` | Date (UTC): `____-__-__` | Notes: `____________________`
+  - Founder Signature: `zcking2026-cpu` | Date (UTC): `2026-12-10` | Notes: `Approved via explicit Founder Method A chat instruction ("没问题" -> "按A来", 2026-12-10T08:31Z)`
 
 ---
 
@@ -80,15 +80,15 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
   - *Option B:* Delays M0 closure while adding unvalidated protocol surface before M1 even launches.
 - **Evidence:** [Q03_CONTRACT_FREEZE_BRIEF.md](./Q03_CONTRACT_FREEZE_BRIEF.md); `OPC-OS-v4.0.0-draft/modules/{04_TASK_PROTOCOL,05_AGENT_RUNTIME}.md`; `agent-specification/schemas/AgentManifest.json:146-170`; `HARNESS_OPERATION_MAP.yaml`; `sources/prior-design/MASTER-DESIGN.md:295` (already 16); `SOURCE_LEDGER.md:22-32,40` (trailing-5-turn capture limit); `REQUIREMENT_CHANGE_LOG.json:4-33`; live `packages/domain/src/org-lifecycle.ts:9-23` + `org-lifecycle.test.ts:71-89` + `m2-schema.test.ts:700-792` (`11/11` PASS); live `ModelDecisionSchema` (`packages/runtime/src/harness.ts:501-541`, 4 model decision types: `call_tool`, `prepare_action` `:2693`, `ask_user` `:2833`, `complete` `:2938`; runtime-internal `COMMIT` `:2482`, generic `WAIT`/`CHECKPOINT`, passive skill loading `background-runtime.ts:9261`; `0` 16-op TS/SQL enum, unexposed v4.0.0 design ops tracked under `GAP-CODE-14`; `33` unit tests PASS).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Freeze Design Authority at `11` Task Message Types / `16` Harness Operations)**
+  - `[x]` **APPROVE Option A (Recommended: Freeze Design Authority at `11` Task Message Types / `16` Harness Operations)**
   - `[ ]` **SELECT Option B (Alternative: Hold Freeze Pending Founder Proposal for New Entries)**
-  - Founder Signature: `________________` | Date (UTC): `____-__-__` | Notes: `____________________`
+  - Founder Signature: `zcking2026-cpu` | Date (UTC): `2026-12-10` | Notes: `Approved via explicit Founder Method A chat instruction ("没问题" -> "按A来", 2026-12-10T08:31Z)`
 
 ---
 
 ### 2.3 Core M0/M1 ADRs (`ADR-CORE` — 7 Individual Cards Mapping to `FOUNDER_DECISIONS.md` §3-1)
 
-> **Zero Auto-Status Mutation:** All 7 ADRs below remain **`Proposed` (`0/43` signed)** until Founder executes approval.
+> **Single-Surface Ratification Record (`2026-12-10`, `zcking2026-cpu`):** All 7 Core ADRs below were approved all-or-nothing via Founder's single chosen authoritative signing surface **`WAVE1 §3.1 Optional Consolidated 7-ADR Assent`** (incorporating the controlling briefs in [`CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7](./CORE_ADR_DECISION_MATRIX.md#L45) verbatim, with `Q-13` and `Q-03` Option A directly approved). Individual `§2.3` checkboxes below remain intentionally unchecked `[ ]` per the single-surface anti-conflict rule; the remaining `36/43` v4.0.0 ADRs remain unsigned.
 
 #### Decision Card `ADR-0011` (`FOUNDER_DECISIONS.md` §3-1 `ADR-CORE` · Prereq: `Q-13`)
 - **Decision ID:** `ADR-0011` (Candidate Stack & Temporal Deferred — `OPC-OS-v4.0.0-draft/architecture/adr/0011.md`)
@@ -106,7 +106,7 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:**
   - *Option A:* Zero sunk-cost write-off; unlocks M0/M1 architecture freeze cleanly.
   - *Option B:* Multi-month delay and complete rewrite cost with zero customer benefit.
-- **Evidence:** [CORE_ADR_DECISION_MATRIX.md](./CORE_ADR_DECISION_MATRIX.md) §3.1; `OPC-OS-v4.0.0-draft/architecture/adr/0011.md`; `package.json`; `scripts/verify-migrations.mjs` (11/11); `EV-09` 13-SQL probe (13/13; 69/28/60 diff); CI Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (`ed51f73`, **9/9 PASS**; historical [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)).
+- **Evidence:** [CORE_ADR_DECISION_MATRIX.md](./CORE_ADR_DECISION_MATRIX.md) §3.1; `OPC-OS-v4.0.0-draft/architecture/adr/0011.md`; `package.json`; `scripts/verify-migrations.mjs` (11/11); `EV-09` 13-SQL probe (13/13; 69/28/60 diff); CI Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) (`d029372`, **9/9 PASS**; historical [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)).
 - **Explicit approval field:**
   - `[ ]` **APPROVE Option A (Recommended: Approve `ADR-0011` with TS/Fastify/React-Vite + 129-Table Amendment — explicitly incorporating in full the controlling deviations & binding conditions of [`CORE_ADR_DECISION_MATRIX.md` §3.1](./CORE_ADR_DECISION_MATRIX.md#L45))**
   - `[ ]` **SELECT Option B (Alternative: Reject / Hold `ADR-0011`)**
@@ -194,7 +194,7 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:**
   - *Option A:* Protects upstream API accounts from rate-limit bans and runaway bills; unlocks Wave 2 `Q-06` Risk Buffer and §5 quota sizing.
   - *Option B:* Exposes early pilots to provider throttling, unexpected charges, and re-engineering delay.
-- **Evidence:** [CORE_ADR_DECISION_MATRIX.md](./CORE_ADR_DECISION_MATRIX.md) §3.5; `0001:643-746`; `quota-queue.ts:480-2625`; `harness.ts:1528-1550`; `m1-budget-and-quota.test.ts` (**9/9**, Batch 5.3.1 rolling-window fix verified on CI Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (`ed51f73`, **9/9 PASS**; historical [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151))); `harness.test.ts` (**33**); `batch5-multi-instance-fairness.test.ts` (**34**).
+- **Evidence:** [CORE_ADR_DECISION_MATRIX.md](./CORE_ADR_DECISION_MATRIX.md) §3.5; `0001:643-746`; `quota-queue.ts:480-2625`; `harness.ts:1528-1550`; `m1-budget-and-quota.test.ts` (**9/9**, Batch 5.3.1 rolling-window fix verified on CI Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) (`d029372`, **9/9 PASS**; historical [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151))); `harness.test.ts` (**33**); `batch5-multi-instance-fairness.test.ts` (**34**).
 - **Explicit approval field:**
   - `[ ]` **APPROVE Option A (Recommended: Approve `ADR-0032` — explicitly incorporating in full the controlling deviations & binding conditions of [`CORE_ADR_DECISION_MATRIX.md` §3.5](./CORE_ADR_DECISION_MATRIX.md#L134))**
   - `[ ]` **SELECT Option B (Alternative: Reject / Require Amendment to `ADR-0032`)**
@@ -259,9 +259,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Unblocks staged M1 delivery while keeping downstream integration gates intact (`AUD-02` 1/8). *Option B:* Stalls `AUD-02` and `M1-G01` indefinitely with no security gain.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-01`); `waits.ts:303,572`; `events.ts:447,579`; `m1-tasks-leases-waits.test.ts:223,889`; `ft-01-to-09-fault-matrix.test.ts` (`FT-08`/`FT-09`); `batch5-api-auth-matrix.test.ts` (Tests 6, 12); `redaction.test.ts` (5/5).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-01` Slice Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-01` Slice Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-02` (`SCH-004 → TASK-003` · Slice · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-02` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -272,9 +272,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Advances M0 closure cleanly (`AUD-02` 2/8) with zero weakening of stale-worker protection. *Option B:* Unnecessary schedule stall on `M1-G01`.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-02`); `0001:425,449,453`; `tasks.ts:590-639,2058,2861,7029`; `batch5-multi-instance-fairness.test.ts` (**34/34**); `ft-01-to-09-fault-matrix.test.ts:382` (`FT-02`); `harness.test.ts` (`F-002` cleanup).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-02` Slice Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-02` Slice Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-03` (`SCH-005 → TASK-001` · Slice · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-03` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -285,9 +285,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Enables faster, safer single-company M1 delivery (`AUD-02` 3/8) while keeping M2 multi-org billing cleanly scoped. *Option B:* Inflates M1 scope and delays first vertical business loop.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-03`); `0001:239-279,632-779`; `budget.ts:921,1884`; `quota-queue.ts:544-546,1643-2758`; `m1-budget-and-quota.test.ts` (**9/9**); `ft-01-to-09-fault-matrix.test.ts:251` (`FT-01`).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-03` Slice Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-03` Slice Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-04` (`MCP-004 → TASK-003` · Port · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-04` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -298,9 +298,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Advances M0 governance (`AUD-02` 4/8) while keeping unapproved external runtimes strictly gated on `Q-04`/`Q-07`. *Option B:* Unnecessary cross-package deadlock.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-04`); `managed-mcp-gateway.ts:382,449,802`; `external-mcp-manager.ts:75-99,1815,2767`; `evolution-pipeline.ts:3877,4266,4418`; `background-runtime.ts:5280,6496-6512`; `batch2-tenant-mcp-hydration-reconcile.test.ts` (**13/13**); `batch5-embedding-mcp-hardening.test.ts` (**13/13**).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-04` Port Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-04` Port Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-05` (`GOV-004 → TASK-003` · Port · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-05` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -311,9 +311,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Zero risk of unapproved real-world side effects while closing `AUD-02` 5/8. *Option B:* Either blocks M0 forever or pressures premature outbound dispatch activation.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-05`); `actions.ts:1053-3572`; `routes.ts:2357,2527`; `cli.ts:861,1083`; `m1-actions-and-stop.test.ts` (**6**); `ft-01-to-09-fault-matrix.test.ts` (`FT-03`..`FT-07`); `batch2-tenant-mcp-hydration-reconcile.test.ts:1330`.
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-05` Port Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-05` Port Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-06` (`REV-004 → GOV-004` · Prototype · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-06` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -324,9 +324,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Clarifies M0 vs M1 accountability (`AUD-02` 6/8) with full honesty about disposable vs live DB proof. *Option B:* Blocks M0 closure without adding any engineering verification.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-06`); `scripts/verify-migrations.mjs` (11/11); `EV-09` v4.0 13-SQL probe (13/13); `ft-01-to-09-fault-matrix.test.ts` (**9/9**); `batch5-rls-migration-readiness.test.ts` (**11/11**) + `m0-rls-isolation-prototype.test.ts` (**1/1**) = **12/12 PASS**.
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-06` Prototype Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-06` Prototype Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-07` (`REV-004 → REV-001` · Prototype · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-07` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -334,12 +334,12 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Recommended option:** **Option A — Approve Prototype Split** (explicitly preserving non-claims: CI tests use deterministic offline mocks with `0` default-CI live-model tests, and live `ModelDecisionSchema` accepts 4 model decision types while `COMMIT`/generic `WAIT`/`CHECKPOINT`/skill loading stay runtime-internal and unexposed v4.0.0 ops stay tracked under `GAP-CODE-14`).
 - **Alternative:** **Option B — Reject Split** and block `PK01` fixture sign-off on live-model `PK08`/`PK09` end-to-end runs.
 - **Technical consequences:** *Option A:* Locks deterministic state-machine/fixture contracts in `PK01` while keeping live-model regression (`E12`) and 16-operation expansion (`GAP-CODE-14`) honestly tracked for M1/M2. *Option B:* Couples zero-cost deterministic CI foundations to paid live-model runs before `Q-04`/`Q-06` budgets are approved.
-- **Business consequences:** *Option A:* Preserves \$0 deterministic CI gate (Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) `ed51f73`, **9/9 PASS**; historical [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)) and advances `AUD-02` (7/8). *Option B:* Blocks M0 closure and forces premature live-model spend.
+- **Business consequences:** *Option A:* Preserves \$0 deterministic CI gate (Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) `d029372`, **9/9 PASS**; historical [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)) and advances `AUD-02` (7/8). *Option B:* Blocks M0 closure and forces premature live-model spend.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-07`); `state-machines.ts:1-223`; `harness.ts:465-585`; `mock-model-provider.ts:47`; `state-machines.test.ts` (**18**); `harness.test.ts` (**33**); `orchestration-e2e.test.ts` (**26/26**); `phase-1-acceptance.test.ts` (**3**).
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-07` Prototype Split)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-07` Prototype Split)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 #### Decision Card `SEM-DEP-08` (`REV-005 → GOV-002` · Prototype · Prereq: `Q-13`)
 - **Decision ID:** `SEM-DEP-08` (`FOUNDER_DECISIONS.md` §2 · `M1-G01` · `BLK-F03`)
@@ -350,9 +350,9 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 - **Business consequences:** *Option A:* Completes all 8/8 Wave 1 `SEM-DEP` items with zero dilution of real security milestones (Wave 2 **§6 Plan A/B** selection clears **`M1-G04` M0→M1 admission** and **`ADR-0044`** unlocks **`M1-G02` Stage 1** pre-M1 proof `BLK-E02`, while live `0011` RLS cutover `BLK-E05` and live-RLS `API-01..04` revalidation execute strictly at Founder's selected §6 milestone: Plan A during M1 hardening before M1 exit / M2 entry, or Plan B before M2 / multi-tenant / production entry). *Option B:* Deadlocks the Founder decision sequence.
 - **Evidence:** [SEM_DEP_01_08_DECISION_MATRIX.md](./SEM_DEP_01_08_DECISION_MATRIX.md) §2 (`SEM-DEP-08`); `bus.ts:278-1609`; `batch5-deny-audit-security.test.ts` (**8/8**) + `bus-denied-audit.test.ts` (**8/8**); `batch5-api-auth-matrix.test.ts` (**12/12**, Test 7 `13/28/0/3` lockstep); `m0-rls-isolation-prototype.test.ts` (**1/1**) + `batch5-rls-migration-readiness.test.ts` (**11/11**) = **12/12 PASS**.
 - **Explicit approval field:**
-  - `[ ]` **APPROVE Option A (Recommended: Approve `SEM-DEP-08` Prototype Split — Zero Claim of Real Auth/Live RLS)**
+  - `[x]` **APPROVE Option A (Recommended: Approve `SEM-DEP-08` Prototype Split — Zero Claim of Real Auth/Live RLS)**
   - `[ ]` **SELECT Option B (Alternative: Reject Split / Require Re-Scoping)**
-  - Signer (Founder default, or written-delegated M0 Lead per §2): `________________` | Date (UTC): `____-__-__`
+  - Signer (Founder default, or written-delegated M0 Lead per §2): `zcking2026-cpu (Founder direct)` | Date (UTC): `2026-12-10`
 
 ---
 
@@ -363,7 +363,7 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 > 2. **Unified Authoritative Core ADR Signing Surfaces & Single Controlling Terms (Identical Across Package & Matrix):**
 >    - **Single Controlling Terms:** [`CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7](./CORE_ADR_DECISION_MATRIX.md#L45) defines the single controlling `Exact Proposed Disposition`, `Original Design`, `Actual Implementation`, `Accepted Deviations`, and `Conditions` for each of the 7 Core ADRs; every individual approval checkbox and both Optional Consolidated 7-ADR Assent forms below explicitly incorporate those controlling briefs in full.
 >    - **Individual 7-ADR Signing (Default — choose any ONE surface):** (a) `WAVE1_FOUNDER_DECISION_PACKAGE.md` §2.3 (7 individual cards), OR (b) [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md) §3.1–§3.7 (7 individual detailed briefs), OR (c) [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md) §4 (7 individual approval rows + Individual-Row Matrix Sign-Off).
->    - **Optional Consolidated 7-ADR Assent (All-or-Nothing — separate from the general mixed-outcome receipt in `§3.2`):** (d) the dedicated unchecked **Optional Consolidated 7-ADR Assent** checkbox (plus its dedicated Founder signature and UTC date) in `§3.1` below OR its exact mirror in [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md) §4. One ambiguous `ADR-CORE` checkbox never substitutes for 7 independent dispositions; consolidated assent is valid **ONLY** when Founder affirmatively checks, signs, and UTC-dates that dedicated consolidated assent block accepting all 7 controlling canonical dispositions, accepted deviations, and binding conditions in full (with zero modifications, holds, or rejections) **AND** executes valid direct Founder **APPROVAL (`Option A`)** on both `Q-13` and `Q-03` — a signed `Option B` (Reject / Hold) or missing valid root approval leaves consolidated assent ineffective and keeps `ADR-CORE` unchecked (`OPEN`).
+>    - **Optional Consolidated 7-ADR Assent (All-or-Nothing — separate from the general mixed-outcome receipt in `§3.2`):** (d) the dedicated **Optional Consolidated 7-ADR Assent** checkbox (plus its dedicated Founder signature and UTC date; **executed on this revision in `§3.1` below**, leaving the [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md) §4 mirror intentionally unchecked). One ambiguous `ADR-CORE` checkbox never substitutes for 7 independent dispositions; consolidated assent is valid **ONLY** when Founder affirmatively checks, signs, and UTC-dates that dedicated consolidated assent block accepting all 7 controlling canonical dispositions, accepted deviations, and binding conditions in full (with zero modifications, holds, or rejections) **AND** executes valid direct Founder **APPROVAL (`Option A`)** on both `Q-13` and `Q-03` — a signed `Option B` (Reject / Hold) or missing valid root approval leaves consolidated assent ineffective and keeps `ADR-CORE` unchecked (`OPEN`).
 >    - **Cross-Document Handoff & Conflict Rule:** Whenever Founder signs Core ADRs on any surface inside [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md) (surfaces b, c, or d-mirror), Founder records that signed document's revision/date and all 7 recorded ADR outcomes on the Master Wave 1 Receipt (`§3.2`). If conflicting marks exist across surfaces for any ADR, engineering MUST treat that ADR as unresolved (`OPEN`), leave `ADR-CORE` unchecked, and request Founder clarification.
 > 3. **Strict Mixed-Outcome, Group-Checkbox & Post-Wave 1 Gate Rules:**
 >    - `ADR-CORE` (`FOUNDER_DECISIONS.md` §3-1) is a single group checkbox covering all **7** Core ADRs (`ADR-0011`, `0012`, `0016`, `0031`, `0032`, `0035`, `0043`) with prerequisites `Q-13` and `Q-03` (`FOUNDER_DECISION_WAVE_PLAN.md:77`). Engineering may mark `ADR-CORE` checked/closed **once `Q-13` (`Option A`), `Q-03` (`Option A`), and all 7/7 Core ADRs** have valid direct Founder approvals under Founder's recorded terms via any ONE unified signing surface above (a, b, c, or d) — even if an unrelated `SEM-DEP-01..08` item is held or left pending. Conversely, if `Q-13` or `Q-03` is marked `Option B` (Reject / Hold) or left unsigned, OR if **any** of the 7 Core ADRs is modified, marked **Reject / Hold**, conflicted across surfaces, or left unsigned, engineering records the partial per-item dispositions faithfully in the audit notes and leaves `ADR-CORE` **unchecked (`OPEN`)**.
@@ -385,8 +385,8 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 | **`ADR-0043`** | **Approve with Amendment (`Approve-as-Amended`)** — ratify immutable `ArtifactVersion` content binding, independent `VerifyStep` SoD, and Task-Completion vs Business-Settlement separation for M1, while amending `ADR-0043` to defer required-effect completion reconciliation (`Q-05`, mandatory before activating any affected §7 outbound capability), M2 runtime cross-org handoffs, Wave 3 `Q-10` non-T0 rubrics, and M4 commercial channels to their gated waves. | `transitionTask` `VERIFYING -> COMPLETED` (`tasks.ts:1932-1974`) checks active-plan steps `SUCCEEDED` + independent `PASS` `step_result` and lacks required-external-effect predicate (`0043.md:2`); `@opc/org` `routeOrgRequest` (HTTP + `opc org route` CLI `cli.ts:3761`) & `releaseCrossOrgResult`/handoffs/11-message surfaces (HTTP-only) have `0` autonomous callers (`GAP-CODE-06`, `HND-008`) and `cancelTaskSafe` skips `consumer_subscription`; T0-only verifier (`Q-10`) & no root-level synthesis gate/sampling (`WGT-R-008`/`EVA-EXT-003`); single-node `LocalArtifactStore`; manual HTTP settlement (`REAL_PRODUCTION_BUSINESS = 0`); `0/129` `opc_dev` RLS. | `Q-13` & `Q-03` approved (`Option A`); required-effect reconciliation deferred to M1/M2 w/ `Q-05` & **mandatory implementation + test proof before activating any affected §7 outbound capability**; M2 runtime cross-org handoffs (`GAP-CODE-06`); Wave 3 `Q-10`/`MVP-04` non-T0 rubrics/sampling; M4 `Q-12` commercial channels; Wave 2 §6 `0011` RLS. | §2.3 Card `ADR-0043` · [Matrix §3.7](./CORE_ADR_DECISION_MATRIX.md#L185) |
 
 - **Dedicated Optional Consolidated 7-ADR Assent (Leave UNCHECKED if signing individual ADR cards/rows or if modifying, holding, or rejecting ANY ADR):**
-  - `[ ]` **OPTIONAL CONSOLIDATED 7-ADR ASSENT (All-or-Nothing):** I explicitly accept and approve **ALL SEVEN Core ADRs (`ADR-0011`, `ADR-0012`, `ADR-0016`, `ADR-0031`, `ADR-0032`, `ADR-0035`, `ADR-0043`)** under the exact canonical dispositions, complete accepted deviations, and complete binding conditions itemized verbatim in the §3.1 table above and incorporated in full from the controlling briefs in [`CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7](./CORE_ADR_DECISION_MATRIX.md#L45), with **zero modifications, holds, or rejections**. I understand this consolidated assent is effective and closes `ADR-CORE` (`FOUNDER_DECISIONS.md` §3-1) **ONLY** when prerequisites `Q-13` and `Q-03` both receive valid direct Founder **APPROVAL (`Option A`)** — a signed `Option B` (Reject / Hold) or missing valid approval on either root leaves this consolidated assent **ineffective** and keeps `ADR-CORE` unchecked (`OPEN`).
-  - **Founder Consolidated 7-ADR Signature:** `____________________` | **Date (UTC):** `____-__-__` | **Consolidated Notes (must be empty of modifications/holds):** `____________________`
+  - `[x]` **OPTIONAL CONSOLIDATED 7-ADR ASSENT (All-or-Nothing):** I explicitly accept and approve **ALL SEVEN Core ADRs (`ADR-0011`, `ADR-0012`, `ADR-0016`, `ADR-0031`, `ADR-0032`, `ADR-0035`, `ADR-0043`)** under the exact canonical dispositions, complete accepted deviations, and complete binding conditions itemized verbatim in the §3.1 table above and incorporated in full from the controlling briefs in [`CORE_ADR_DECISION_MATRIX.md` §3.1–§3.7](./CORE_ADR_DECISION_MATRIX.md#L45), with **zero modifications, holds, or rejections**. I understand this consolidated assent is effective and closes `ADR-CORE` (`FOUNDER_DECISIONS.md` §3-1) **ONLY** when prerequisites `Q-13` and `Q-03` both receive valid direct Founder **APPROVAL (`Option A`)** — a signed `Option B` (Reject / Hold) or missing valid approval on either root leaves this consolidated assent **ineffective** and keeps `ADR-CORE` unchecked (`OPEN`).
+  - **Founder Consolidated 7-ADR Signature:** `zcking2026-cpu` | **Date (UTC):** `2026-12-10` | **Consolidated Notes (must be empty of modifications/holds):** `None (verbatim Method A acceptance via explicit Founder chat instruction "没问题" -> "按A来", 2026-12-10T08:31Z)`
 
 ---
 
@@ -394,23 +394,25 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 
 > **Separation Notice:** This Master Wave 1 Receipt does **NOT** itself grant consolidated 7-ADR approval. It records and transmits the authoritative signed outcome set (including mixed outcomes, pending/held cards, and any Core ADR outcomes signed in [`CORE_ADR_DECISION_MATRIX.md`](./CORE_ADR_DECISION_MATRIX.md)) to engineering for ledger mirroring.
 
-- **Wave 1 Granular Decision Tally:** `0 / 17` approved (`0 / 11` corresponding Wave 1 checkboxes in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3; overall ledger **`0 / 51` = `0.0%`**)
+- **Wave 1 Granular Decision Tally:** **`17 / 17` approved (`11 / 11` corresponding Wave 1 checkboxes mirrored in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3; overall ledger `11 / 51` = `21.6%`; Wave 1 COMPLETE, Wave 2 NOW OPEN)**
 - **What Remains Hard-Blocked Even After Wave 1 Sign-Off:**
   1. **Wave 2 Decisions (`12` ledger items / `11` actual sign-offs):** §6 RLS Plan A vs B (`M1-G04`, [RLS_FOUNDER_DECISION_PACKAGE.md](./RLS_FOUNDER_DECISION_PACKAGE.md)), `ADR-0044` (`M1-G02`, [API_AUTHORIZATION_GAP_PLAN.md](./API_AUTHORIZATION_GAP_PLAN.md)), `Q-07` (`M1-G05`) → `SEM-DEP-09` (**`M1-G01` / `M1-G05`** — keeps `M1-G01` `BLOCKED` until validly signed after `Q-07`), `Q-06`, §5 4 finite quota integers (`M1-G03`), `MVP-05/06`.
   2. **Wave 3 Decisions (`7` ledger items):** `Q-04` (`M1-G06`), `Q-10 → MVP-04` & `Q-15 → MVP-01..04` (`M1-G07`).
   3. **Repo Admin Activation (`M1-G08`):** `zcking2026-cpu` activating Branch Protection Mode 1 per [BRANCH_PROTECTION.md](../../.github/BRANCH_PROTECTION.md) (`EXIT 0`).
   4. **Post-Sign Pre-M1 Engineering Proofs:** `BLK-E02` (`ADR-0044` + `OPENAPI.yaml` + `#1 CreateTask` HTTP ID strip), `BLK-E03` (signed `THREAT_MODEL.md`), `BLK-E04` (budget-capped live Codex probe).
 - **Authoritative Core ADR Signing Surface(s) Cited by Founder (record exactly one active surface; leave blank if pending):**
-  - Surface Used (`WAVE1 §2.3` / `WAVE1 §3.1 Consolidated Assent` / `CORE_ADR §3.1–§3.7` / `CORE_ADR §4 Matrix` / `CORE_ADR §4 Consolidated Assent` / `Pending`): `____________________`
-  - If signed in `CORE_ADR_DECISION_MATRIX.md`, specify signed revision/date & all 7 recorded ADR outcomes (`ADR-0011 / 0012 / 0016 / 0031 / 0032 / 0035 / 0043`): `________________________________________________________________`
+  - Surface Used (`WAVE1 §2.3` / `WAVE1 §3.1 Consolidated Assent` / `CORE_ADR §3.1–§3.7` / `CORE_ADR §4 Matrix` / `CORE_ADR §4 Consolidated Assent` / `Pending`): `WAVE1 §3.1 Consolidated Assent`
+  - If signed in `CORE_ADR_DECISION_MATRIX.md`, specify signed revision/date & all 7 recorded ADR outcomes (`ADR-0011 / 0012 / 0016 / 0031 / 0032 / 0035 / 0043`): `N/A — ratified via WAVE1 §3.1 Consolidated Assent on 2026-12-10 by zcking2026-cpu`
 - **Master Wave 1 Mixed-Outcome Recording Receipt:**
-  - `[ ]` I confirm the Wave 1 dispositions recorded across the cited authoritative signing surfaces above — including my direct signatures on `Q-13`, `Q-03`, and the 7 Core ADRs (whether signed individually in `WAVE1 §2.3` / `CORE_ADR §3.1–§3.7` / `CORE_ADR §4`, OR accepted all-or-nothing via the separate dedicated Optional Consolidated 7-ADR Assent block in `WAVE1 §3.1` / `CORE_ADR §4`), any valid in-scope `SEM-DEP-01..08` signatures by a Founder-delegated M0 Lead recorded in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §2, and any cards intentionally left pending or marked Reject/Hold. I authorize engineering ONLY to mirror each valid, explicitly signed disposition into [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3, update status headers ONLY for explicitly approved/amended Core ADRs, mark `ADR-CORE` checked/closed once prerequisites (`Q-13` Option A, `Q-03` Option A) and all 7/7 Core ADRs have valid unconflicted direct Founder approvals under my terms (leaving `ADR-CORE` unchecked/`OPEN` if either root is Option B Hold/unsigned or any ADR is held/rejected/conflicted/unsigned), keep every pending/held/rejected/conflicted ledger item unchecked and `OPEN`, open **Wave 2** sign-off only when all 11 Wave 1 ledger items are validly approved, keep **`M1-G01` `BLOCKED` even after Wave 1 completes until `SEM-DEP-09` is validly signed after `Q-07`**, and keep `M0 NOT_CLOSED / DO NOT ENTER M1` until Waves 2–3, Branch Protection, and pre-M1 proofs complete.
-  - **Founder Signature:** `____________________` | **Date (UTC):** `____-__-__`
-  - **Optional Written `SEM-DEP-01..08` Delegation (Must Also Be Recorded in `FOUNDER_DECISIONS.md` §2):** Delegated M0 Lead Name: `____` | Scope: `____` | Date: `____-__-__` | Founder Signature: `____`
+  - `[x]` I confirm the Wave 1 dispositions recorded across the cited authoritative signing surfaces above — including my direct signatures on `Q-13`, `Q-03`, and the 7 Core ADRs (whether signed individually in `WAVE1 §2.3` / `CORE_ADR §3.1–§3.7` / `CORE_ADR §4`, OR accepted all-or-nothing via the separate dedicated Optional Consolidated 7-ADR Assent block in `WAVE1 §3.1` / `CORE_ADR §4`), any valid in-scope `SEM-DEP-01..08` signatures by a Founder-delegated M0 Lead recorded in [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §2, and any cards intentionally left pending or marked Reject/Hold. I authorize engineering ONLY to mirror each valid, explicitly signed disposition into [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §§1–3, update status headers ONLY for explicitly approved/amended Core ADRs, mark `ADR-CORE` checked/closed once prerequisites (`Q-13` Option A, `Q-03` Option A) and all 7/7 Core ADRs have valid unconflicted direct Founder approvals under my terms (leaving `ADR-CORE` unchecked/`OPEN` if either root is Option B Hold/unsigned or any ADR is held/rejected/conflicted/unsigned), keep every pending/held/rejected/conflicted ledger item unchecked and `OPEN`, open **Wave 2** sign-off only when all 11 Wave 1 ledger items are validly approved, keep **`M1-G01` `BLOCKED` even after Wave 1 completes until `SEM-DEP-09` is validly signed after `Q-07`**, and keep `M0 NOT_CLOSED / DO NOT ENTER M1` until Waves 2–3, Branch Protection, and pre-M1 proofs complete.
+  - **Founder Signature:** `zcking2026-cpu` | **Date (UTC):** `2026-12-10`
+  - **Optional Written `SEM-DEP-01..08` Delegation (Must Also Be Recorded in `FOUNDER_DECISIONS.md` §2):** Delegated M0 Lead Name: `N/A (Founder direct)` | Scope: `N/A` | Date: `N/A` | Founder Signature: `N/A`
 
 ---
 
 ## 4. Exact Founder Action List (Step-by-Step Wave 1 Execution Sequence)
+
+> **Wave 1 Execution Status (`2026-12-10`, `zcking2026-cpu`):** Steps 1–4 below are **COMPLETED** via Founder's explicit Method A sign-off (`17/17` cards / `11/11` Wave 1 ledger items; all 7 Core ADRs ratified via `WAVE1 §3.1 Consolidated Assent`). **Steps 5–6 remain ACTIVE** (`Wave 2` NOW OPEN; `M1-G01` still `BLOCKED` pending `SEM-DEP-09`; `M0 NOT_CLOSED / DO NOT ENTER M1`).
 
 1. **Execute Root Architecture & Contract Freeze (`Q-13` and `Q-03`, in parallel):** Review, check, sign, and UTC-date Decision Card `Q-13` (§2.1, confirming PostgreSQL sole workflow state authority for M1–M4) and Decision Card `Q-03` (§2.2, freezing `11` Task Message Types and `16` Harness Operations without inventing unverified entries).
 2. **Record Dispositions for All 7 Core ADRs via ONE Unified Authoritative Signing Surface (`ADR-0011`, `0012`, `0016`, `0031`, `0032`, `0035`, `0043`):**
@@ -425,7 +427,7 @@ This package is the concise **Founder-facing decision interface** for **Wave 1**
 
 ## 5. Outstanding Risks Register (Active Even After Wave 1 Sign-Off)
 
-| Risk ID / Gate | Severity | Current Verified Reality (`ed51f73` / Run `#48473467905`) | Required Mitigation & Target Milestone |
+| Risk ID / Gate | Severity | Current Verified Reality (`d029372` / Run `#48501338984`) | Required Mitigation & Target Milestone |
 |---|---|---|---|
 | **`RISK-01` / `M1-G04`** | **CRITICAL** | `opc_dev` remains superuser `opc` with `0/129` RLS (`0011` staged candidate only; `105` `*.query` + `35` `withTransaction` + `1` `pool.connect()` + `GAP-RLS-03`). | Wave 2 §6 Plan A/B written selection + cutover at chosen milestone (**Plan A:** full `0011` RLS cutover during M1 hardening before M1 exit / M2 entry; **Plan B:** written acceptance of the single-tenant M1 dev boundary + **immediate M1** removal of application `SUPERUSER`/`BYPASSRLS` privileges via non-superuser `opc_app_svc`/`opc_runtime_svc` and `SET LOCAL app.company_id` tenant-context enforcement per [RLS_FOUNDER_DECISION_PACKAGE.md](./RLS_FOUNDER_DECISION_PACKAGE.md) §4 Phases B0–B2 & [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §6, with mandatory full `0011` RLS cutover before M2 / multi-tenant / Prod). |
 | **`Q-07` / `M1-G05`** | **HIGH** | No signed `THREAT_MODEL.md`; hardened Docker (`--network=none --read-only --cap-drop=ALL`) shares host Linux kernel. | Wave 2 `Q-07` + `BLK-E03` signed `THREAT_MODEL.md` + prod microVM gate. |

@@ -1,13 +1,13 @@
 # OPC OS — Q-03 Contract Freeze Brief: 11 Task Message Types & 16 Harness Operations
 
-> ### Governance & Baseline Consistency Header (Wave 1 Founder Decision Preparation)
-> - **Repository HEAD / Audit Baseline SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (`ed51f73`, `feat/v4-realignment-stage0-m0`; Wave 1 Founder Decision Preparation commit)
-> - **Latest Verified Remote CI SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (GitHub Actions Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), `app_id: 15368`, `2026-12-10T04:38:27Z–04:46:26Z` = `7m 59s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
-> - **Historical Prior CI (Preserved):** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (`2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**) and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**; identical code/test/migration tree to `e5c6d27` & `ed51f73`)
-> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231)), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`
+> ### Governance & Baseline Consistency Header (Wave 1 Founder Sign-Off Mirror)
+> - **Repository HEAD / Audit Baseline SHA:** `d029372f9ed57425c5edf93f66e7b96f554adaa0` (`d029372`, `feat/v4-realignment-stage0-m0`; Wave 1 Final Decision Readiness commit, mirrored after explicit Founder sign-off on `2026-12-10T08:31Z`)
+> - **Latest Verified Remote CI SHA:** `d029372f9ed57425c5edf93f66e7b96f554adaa0` (GitHub Actions Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984), `app_id: 15368`, `2026-12-10T08:05:22Z–08:13:26Z` = `8m 04s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
+> - **Historical Prior CI (Preserved):** `ed51f734e3deffa9101227b8c3d947eb3632d67a` Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (`2026-12-10T04:38:27Z–04:46:26Z`, **9/9 PASS**), `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (`2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**), and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**; identical code/test/migration tree)
+> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231)), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd` (`493` entries; `23/23` cited archive sources `MANIFEST_MATCH`)
 > - **Evidence Type:** `V0/V1_DESIGN_ONLY` (primary `OPC-OS-v4.0.0-draft` source inspection) + `STATIC` + `UNIT_MOCK` + `GITHUB_ACTIONS_PG16_CI` (**`REAL_PRODUCTION_BUSINESS = 0`**)
-> - **Decision-Preparation Boundary:** Pure decision-preparation brief — **zero** fabricated message/operation entries; **zero** code, test, migration, or `FOUNDER_DECISIONS.md` modifications; **zero** pre-checked approval boxes.
-> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`0% (0/51)`** | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed 4/4 branches `protected: false` with `feat/v4-realignment-stage0-m0` at `ed51f73`)
+> - **Founder Sign-Off Mirror (`2026-12-10T08:31Z`):** Founder **`zcking2026-cpu`** explicitly approved **`Q-03` Option A** (freeze at `11` Task Message Types and `16` Harness Operations; close `CONF-V4-06`; zero fabricated entries; mirrored from [WAVE1_FOUNDER_DECISION_PACKAGE.md](./WAVE1_FOUNDER_DECISION_PACKAGE.md) §2.2 & [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §1.1); **zero** code, test, or migration modifications.
+> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`21.6% (11/51)`** (Wave 1 `11/11` COMPLETE; Wave 2 `0/12` OPEN; `M1-G01` still `BLOCKED` pending Wave 2 `SEM-DEP-09`) | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed `4/4` branches `protected: false`)
 
 ---
 
@@ -30,7 +30,7 @@
   - `OPC-OS-v4.0.0-draft/agent-specification/09_ENGINEERING_CONTRACT.md:24` ("不新增与 11 消息 / 16 操作冲突的枚举")
   - `OPC-OS-v4.0.0-draft/engineering/tests/test_audit_contracts.py:18` (programmatic v4.0.0 contract check asserting `11种` in `TASK-002`)
 
-| # | Task Message Type | Original v4.0.0 Semantics (`04_TASK_PROTOCOL.md:17,40-52`) | Live Code Status (`ed51f73`; identical code/test/migration tree to `0c34c9f`) |
+| # | Task Message Type | Original v4.0.0 Semantics (`04_TASK_PROTOCOL.md:17,40-52`) | Live Code Status (`d029372`; identical code/test/migration tree to `ed51f73`, `e5c6d27` & `0c34c9f`) |
 |---:|---|---|---|
 | 1 | **`DELEGATE`** | Create scoped child task while parent retains accountability; insufficient authority/budget blocks creation. | Present in `TASK_PROTOCOL_MESSAGE_TYPES` & PG `CHECK` (`0002:347-367`); tested in `m2-mailbox-and-handoff.test.ts` |
 | 2 | **`TRANSFER`** | Two-way confirmed ownership transfer via CAS; rejection/timeout keeps original owner responsible (no ownerless window). | Present in enum & PG `CHECK`; per-type CAS handler not yet wired to runtime |
@@ -124,7 +124,7 @@ Verified directly from `OPC-OS-v4.0.0-draft/SOURCE_LEDGER.md:20-32, 38-42`:
 
 ---
 
-## 4. Live Codebase Alignment & Honest Implementation Delta (`ed51f73`; identical code/test/migration tree to `0c34c9f`)
+## 4. Live Codebase Alignment & Honest Implementation Delta (`d029372`; identical code/test/migration tree to `ed51f73`, `e5c6d27` & `0c34c9f`)
 
 To prevent any conflation between **freezing the v4.0.0 design contract (`11 / 16`)** and **claiming full live implementation**, here is the exact live codebase ground truth:
 
@@ -145,7 +145,7 @@ To prevent any conflation between **freezing the v4.0.0 design contract (`11 / 1
 
 | Selection | Option | Formal Effect |
 |---|---|---|
-| `[ ]` | **Option A (Recommended): Formally freeze at `11` Task Message Types and `16` Harness Operations (close `CONF-V4-06`; prohibit inventing unverified 12th/17th entries)** | Closes `Q-03 / GAP-03` and `CONF-V4-06`; unblocks `ADR-CORE`; future additions require an explicit new ADR/proposal. |
+| `[x]` | **Option A (Recommended): Formally freeze at `11` Task Message Types and `16` Harness Operations (close `CONF-V4-06`; prohibit inventing unverified 12th/17th entries)** | Closes `Q-03 / GAP-03` and `CONF-V4-06`; unblocks `ADR-CORE`; future additions require an explicit new ADR/proposal. |
 | `[ ]` | **Option B (Alternative): Hold freeze and submit a Founder-authored formal proposal defining a new 12th Task Message Type and/or 17th Harness Operation** | Keeps `Q-03` and `M1-G01` `BLOCKED` until Founder supplies the exact new type name(s), state/authz/failure semantics, and schema updates. |
 
-- **Founder Signature:** `____________________` | **Date (UTC):** `____-__-__` | **Decision Notes:** `____________________`
+- **Founder Signature:** `zcking2026-cpu` *(mirrored from [WAVE1_FOUNDER_DECISION_PACKAGE.md](./WAVE1_FOUNDER_DECISION_PACKAGE.md) §2.2 & [FOUNDER_DECISIONS.md](./FOUNDER_DECISIONS.md) §1.1)* | **Date (UTC):** `2026-12-10` | **Decision Notes:** `Approved Option A via explicit Founder Method A chat instruction ("没问题" -> "按A来", 2026-12-10T08:31Z)`
