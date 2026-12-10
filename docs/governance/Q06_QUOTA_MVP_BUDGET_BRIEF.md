@@ -1,13 +1,13 @@
 # OPC OS — `Q-06`, §5 Tenant Quotas (`QUOTA-01..04`) & `MVP-05`/`MVP-06` Decision Brief
 
-> ### Governance & Baseline Consistency Header (Wave 2 Founder Decision Preparation)
-> - **Repository HEAD / Audit Baseline SHA:** `4fa896c6334419d9aa270d3cc261d170b4818e51` (`4fa896c`, `feat/v4-realignment-stage0-m0`; Wave 1 Founder sign-off commit — zero code/test/migration edits)
-> - **Latest Verified Remote CI SHA:** `4fa896c6334419d9aa270d3cc261d170b4818e51` (GitHub Actions Run [`#48509443383`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48509443383), `app_id: 15368`, `2026-12-10T08:56:26Z–09:25:34Z`, **9/9 Checks `completed/success`** incl. `m1-budget-and-quota.test.ts` `9/9` & `batch5-multi-instance-fairness.test.ts` `34/34` PASS, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
-> - **Historical Prior CI (Preserved):** `d029372` Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) (9/9 PASS), `ed51f73` Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (9/9 PASS), `e5c6d27` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (9/9 PASS), and Batch 5.4.1 `0c34c9f` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (9/9 PASS; identical code/test/migration tree)
+> ### Governance & Baseline Consistency Header (Wave 2 Founder Sign-Off Mirror — SIGNED `2026-12-10`)
+> - **Repository HEAD / Audit Baseline SHA:** `cdd1efb3729854deb7e6cefa00de1de36c1aef05` (`cdd1efb`, `feat/v4-realignment-stage0-m0`; Wave 2 Founder Decision Preparation commit — zero code/test/migration edits; identical code/test/migration tree to Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`)
+> - **Latest Verified Remote CI SHA:** `cdd1efb3729854deb7e6cefa00de1de36c1aef05` (GitHub Actions Run [`#48537133309`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48537133309), `app_id: 15368`, `2026-12-10T11:36:44Z–11:44:33Z`, **9/9 Checks `completed/success`** incl. `m1-budget-and-quota.test.ts` `9/9` & `batch5-multi-instance-fairness.test.ts` `34/34` PASS, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
+> - **Historical Prior CI (Preserved):** `4fa896c` Run [`#48509443383`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48509443383) (9/9 PASS), `d029372` Run [`#48501338984`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48501338984) (9/9 PASS), `ed51f73` Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) (9/9 PASS), `e5c6d27` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (9/9 PASS), Batch 5.4.1 `0c34c9f` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (9/9 PASS), Batch 5.4 `d0cd59c` Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) (9/9 PASS), and Batch 5.3.1 `ce8aee2` Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) (9/9 PASS; identical code/test/migration tree since `0c34c9f`)
 > - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231)), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd` (`493` entries; all cited archive sources verified `MANIFEST_MATCH`, `0` diffs)
 > - **Evidence Type:** `V0/V1_DESIGN_ONLY` (`OPC-OS-v4.0.0-draft`) + `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE` (`EV-03`/`EV-06` Magpie `5427` inputTokens baseline; **`REAL_PRODUCTION_BUSINESS = 0`**)
-> - **Decision-Preparation Boundary:** Pure Wave 2 decision-preparation brief — **zero** production code, test, migration, or `opc_dev` modifications; **zero** pre-checked approval boxes; **zero** hardcoded default quota values (`5 / 3 / 10` is strictly illustrative only — missing policy MUST fail closed).
-> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`21.6% (11/51)`** (Wave 1 `11/11` SIGNED `2026-12-10`, `zcking2026-cpu`; **Wave 2 `0/12` OPEN**; `M1-G03` `BLOCKED`) | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-10T07:25Z` authenticated `list_branches` confirmed `4/4` branches `protected: false`)
+> - **Decision-Recording Boundary:** Pure Wave 2 Founder sign-off mirror — **zero** production code, test, migration, or `opc_dev` modifications; **zero** hardcoded default quota values in code (`5 / 3 / 10 / 60000 ms` are Founder's explicit Wave 2 signed tenant integers — missing policy MUST still fail closed and `0` = forbid).
+> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`22/51` (`43.1%` raw / `22/50` = `44.0%` actionable; Waves 1–2 COMPLETE)** | **`Q-06` / `QUOTA-01..04` / `MVP-05` / `MVP-06` Option A SIGNED `2026-12-10T12:28Z` (`zcking2026-cpu`, zero financial conflict)** | **`M1-G03` VERIFIED / CLOSED (`2026-12-10`)** | Wave 3 (`0/7`) NOW OPEN | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-10T07:25Z` authenticated `list_branches` confirmed `4/4` branches `protected: false`)
 
 ---
 
@@ -34,7 +34,7 @@ This brief prepares all **7 financial, quota, and circuit-breaker ledger decisio
 
 ---
 
-## 2. Verified Live Implementation & Empirical Telemetry (`4fa896c` / Run `#48509443383`)
+## 2. Verified Live Implementation & Empirical Telemetry (`cdd1efb` / Run `#48537133309`)
 
 ### 2.1 Fail-Closed Quota & Concurrency Engine
 - **Zero Default Schema (`migrations/0001_m1_kernel.sql:632-641`):** `opc.agent_quota_policy` requires `max_agents integer NOT NULL CHECK (max_agents >= 0)`, `max_requests integer NOT NULL CHECK (max_requests >= 0)`, `max_queued integer NOT NULL CHECK (max_queued >= 0)`, `max_wait_ms bigint NOT NULL CHECK (max_wait_ms >= 0)` with **zero SQL defaults**.
@@ -79,35 +79,35 @@ This brief prepares all **7 financial, quota, and circuit-breaker ledger decisio
 
 ---
 
-## 4. Exact Unchecked Founder Approval Blocks (Mirrored in `WAVE2_FOUNDER_DECISION_PACKAGE.md` §2.4 & `FOUNDER_DECISIONS.md` §§1, 4, 5)
+## 4. Recorded Founder Approval Blocks (Signed All Option A, `2026-12-10T12:28Z` — Mirrored in `WAVE2_FOUNDER_DECISION_PACKAGE.md` §2.4 & `FOUNDER_DECISIONS.md` §§1, 4, 5)
 
 ### 4.1 `Q-06` (`FOUNDER_DECISIONS.md` §1.1 · `M1-G03` · `BLK-F09`)
-- `[ ]` **APPROVE Option A (Recommended Starter Pack):** Daily (`24h`) billing reconciliation + **`20%` Risk Buffer** + hard automatic `StopCompany` on daily/pilot USD ceiling (aligned with `MVP-05`).
+- `[x]` **APPROVE Option A (Recommended Starter Pack):** Daily (`24h`) billing reconciliation + **`20%` Risk Buffer** + hard automatic `StopCompany` on daily/pilot USD ceiling (aligned with `MVP-05`: `\$15.00` daily / `\$100.00` pilot).
 - `[ ]` **APPROVE Option B (Custom Founder Parameters):** Reconciliation cadence: `________` | Risk Buffer: `____%` | Hard USD stop-loss ceiling: must match `MVP-05` daily/pilot caps (`\$________`)
 - `[ ]` **HOLD / DEFER `Q-06`** *(keeps `M1-G03`, `QUOTA-01..04`, `MVP-05/06`, and Wave 3 `Q-04` `BLOCKED`)*
-- **Founder Signature:** `____________________` | **Date (UTC):** `____-__-__`
+- **Founder Signature:** `zcking2026-cpu (Explicit Written Interactive Sign-Off)` | **Date (UTC):** `2026-12-10`
 
 ### 4.2 §5 Four Finite Tenant Quota Integers (`QUOTA-01..04` · `M1-G03` · `BLK-F07` · Prereq: `Q-06`)
-*(Check each row below and write the 4 explicit finite non-negative integers — e.g., `5`, `3`, `10`, `60000` if choosing the Recommended Starter values — inside their policy validation bounds, OR use the single consolidated Option A Starter Pack checkbox in [WAVE2_FOUNDER_DECISION_PACKAGE.md §2.4](./WAVE2_FOUNDER_DECISION_PACKAGE.md#L192):)*
+*(Signed Option A explicit finite non-negative integers recorded below — zero hardcoded defaults in code; `0` = forbid; mirrored in [WAVE2_FOUNDER_DECISION_PACKAGE.md §2.4](./WAVE2_FOUNDER_DECISION_PACKAGE.md#L193):)*
 
-| Selection | ID | Parameter | Policy Validation Bounds (`validateFiniteIntegerQuotaPolicy`) | Recommended Starter *(Option A)* | Founder Approved Finite Non-Negative Integer *(Required)* |
+| Selection | ID | Parameter | Policy Validation Bounds (`validateFiniteIntegerQuotaPolicy`) | Recommended Starter *(Option A)* | Founder Approved Finite Non-Negative Integer *(Signed `2026-12-10`)* |
 |---|---|---|---|---|---|
-| `[ ]` | **`QUOTA-01`** | `max_agents` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `5` | `________` |
-| `[ ]` | **`QUOTA-02`** | `max_requests` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `3` | `________` |
-| `[ ]` | **`QUOTA-03`** | `max_queued` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `10` | `________` |
-| `[ ]` | **`QUOTA-04`** | `max_wait_ms` | `0 .. 9,007,199,254,740,991` (`Number.MAX_SAFE_INTEGER`, PG `bigint`; usable pilot range `30,000–120,000` ms so `now + maxWaitMs` stays inside JS `Date` per `quota-queue.ts:1855` / `guard.ts:181`) | `60000` ms | `________` ms |
+| `[x]` | **`QUOTA-01`** | `max_agents` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `5` | **`5`** |
+| `[x]` | **`QUOTA-02`** | `max_requests` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `3` | **`3`** |
+| `[x]` | **`QUOTA-03`** | `max_queued` | `0 .. 2,147,483,647` (`PG int32`, `assertNonNegativePgInt32`) | `10` | **`10`** |
+| `[x]` | **`QUOTA-04`** | `max_wait_ms` | `0 .. 9,007,199,254,740,991` (`Number.MAX_SAFE_INTEGER`, PG `bigint`; usable pilot range `30,000–120,000` ms so `now + maxWaitMs` stays inside JS `Date` per `quota-queue.ts:1855` / `guard.ts:181`) | `60000` ms | **`60000` ms** |
 
-- **Strict §5 Quota Recording Rule (`governance.ts:78-88` & `guard.ts:12,93-122`):** Any signed §5 quota value that is blank, negative, non-integer, or **outside its exact kernel runtime bound (`0..2147483647` for `max_agents`/`max_requests`/`max_queued`; `0..9007199254740991` for `max_wait_ms`)** is invalid — the affected §5 checkbox(es) **MUST remain unchecked (`OPEN`)** and **`M1-G03` MUST remain `BLOCKED`** until valid in-bounds integers are signed.
-- **Founder Signature:** `____________________` | **Date (UTC):** `____-__-__`
+- **Strict §5 Quota Recording Rule (`governance.ts:78-88` & `guard.ts:12,93-122`):** Any signed §5 quota value that is blank, negative, non-integer, or **outside its exact kernel runtime bound (`0..2147483647` for `max_agents`/`max_requests`/`max_queued`; `0..9007199254740991` for `max_wait_ms`)** is invalid — the affected §5 checkbox(es) **MUST remain unchecked (`OPEN`)** and **`M1-G03` MUST remain `BLOCKED`** until valid in-bounds integers are signed. *(All 4 signed values `5`, `3`, `10`, `60000` ms verified strictly within runtime bounds.)*
+- **Founder Signature:** `zcking2026-cpu (Explicit Written Interactive Sign-Off — Option A Explicit Finite Non-Negative Integers; Zero Hardcoded Defaults in Code)` | **Date (UTC):** `2026-12-10`
 
 ### 4.3 `MVP-05` & `MVP-06` (`FOUNDER_DECISIONS.md` §4-5 & §4-6 · `M1-G03` · `BLK-F09` · Prereq: `Q-06`)
 - **`MVP-05` (Currency & Hard Budget Caps):**
-  - `[ ]` **APPROVE Option A (Recommended Starter Pack):** `USD` (`MicroUsd` BigInt) — Per-Task `\$2.00` | Daily `\$15.00` | Total Pilot `\$100.00` | Overrun Buffer `20%`.
+  - `[x]` **APPROVE Option A (Recommended Starter Pack):** `USD` (`MicroUsd` BigInt) — Per-Task `\$2.00` | Daily `\$15.00` | Total Pilot `\$100.00` | Overrun Buffer `20%`.
   - `[ ]` **APPROVE Option B (Custom Founder Parameters):** Currency: `____` | Per-Task: `________` | Daily: `________` | Total Pilot: `________` | Buffer: must match `Q-06` Risk Buffer (`____%`)
   - `[ ]` **HOLD / DEFER `MVP-05`**
 - **`MVP-06` (Circuit-Breaker & Stop Thresholds):**
-  - `[ ]` **APPROVE Option A (Recommended Starter Pack):** `3` consecutive core failures → pause; `>= 2.0x` envelope spend or `net_overspend > 0` / daily cap hit → `SAFE_STOP` / `StopCompany`; rolling `< 80%` pass rate (`>= 5` tasks) or `DeniedAuditPersistenceError` / security anomaly → immediate `StopCompany`.
+  - `[x]` **APPROVE Option A (Recommended Starter Pack):** `3` consecutive core failures → pause; `>= 2.0x` envelope spend or `net_overspend > 0` / daily cap hit → `SAFE_STOP` / `StopCompany`; rolling `< 80%` pass rate (`>= 5` tasks) or `DeniedAuditPersistenceError` / security anomaly → immediate `StopCompany`.
   - `[ ]` **APPROVE Option B (Custom Founder Thresholds):** Consecutive failures: `____` | Cost anomaly multiplier: `____x` | Quality floor: `____%` | Security stop rule: `____________________`
   - `[ ]` **HOLD / DEFER `MVP-06`**
-- **Strict Financial Conflict-Reconciliation Recording Rule (`Q-06`, `MVP-05`, `MVP-06`):** Under the single authoritative field ownership rule in §3 above, whenever mixed Option A / Option B approvals across `Q-06`, `MVP-05`, and `MVP-06` specify conflicting Risk Buffer %, currencies, or hard stop-loss USD ceilings, engineering **MUST NOT** silently resolve or pick a winner: **ALL conflicting or dependent financial decisions (`Q-06`, `MVP-05`, `MVP-06`) MUST remain `OPEN` (unchecked in `FOUNDER_DECISIONS.md`) and `M1-G03` MUST remain `BLOCKED`** until Founder explicitly reconciles the signed terms into one consistent numeric set.
-- **Founder Signature:** `____________________` | **Date (UTC):** `____-__-__`
+- **Strict Financial Conflict-Reconciliation Recording Rule (`Q-06`, `MVP-05`, `MVP-06`):** Under the single authoritative field ownership rule in §3 above, whenever mixed Option A / Option B approvals across `Q-06`, `MVP-05`, and `MVP-06` specify conflicting Risk Buffer %, currencies, or hard stop-loss USD ceilings, engineering **MUST NOT** silently resolve or pick a winner: **ALL conflicting or dependent financial decisions (`Q-06`, `MVP-05`, `MVP-06`) MUST remain `OPEN` (unchecked in `FOUNDER_DECISIONS.md`) and `M1-G03` MUST remain `BLOCKED`** until Founder explicitly reconciles the signed terms into one consistent numeric set. *(Zero financial conflict verified across signed Option A `Q-06` / `MVP-05` / `MVP-06`; together with `QUOTA-01..04`, **CLOSES `M1-G03`**.)*
+- **Founder Signature:** `zcking2026-cpu (Explicit Written Interactive Sign-Off — Zero Financial Conflict; CLOSES M1-G03)` | **Date (UTC):** `2026-12-10`
