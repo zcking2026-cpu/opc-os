@@ -1,11 +1,13 @@
 # OPC OS — Q-13 Evidence Brief: PostgreSQL as the Sole Workflow State Authority
 
 > ### Governance & Baseline Consistency Header (Wave 1 Founder Decision Preparation)
-> - **Current Repository Baseline SHA:** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` (`feat/v4-realignment-stage0-m0`; Batch 5.4.2 docs-only governance baseline sync)
-> - **Last Verified Remote CI SHA:** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` (GitHub Actions Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079), `app_id: 15368`, `2026-12-10T02:16:54Z–02:27:04Z`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; identical code/test/migration tree to Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`, Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151), `2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**)
+> - **Repository HEAD / Audit Baseline SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (`ed51f73`, `feat/v4-realignment-stage0-m0`; Wave 1 Founder Decision Preparation commit)
+> - **Latest Verified Remote CI SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (GitHub Actions Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), `app_id: 15368`, `2026-12-10T04:38:27Z–04:46:26Z` = `7m 59s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
+> - **Historical Prior CI (Preserved):** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (`2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**) and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**; identical code/test/migration tree to `e5c6d27` & `ed51f73`)
+> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231)), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`
 > - **Evidence Type:** `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `GITHUB_ACTIONS_PG16_CI` (disposable PG16 container != `opc_dev` / prod DB; **`REAL_PRODUCTION_BUSINESS = 0`**)
 > - **Decision-Preparation Boundary:** Pure decision-preparation brief — **zero** production code, test, migration (`migrations/0000..0010`), or `opc_dev` modifications; **zero** pre-checked approval boxes; **zero** unauthorized promotion of staged `0011` RLS.
-> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`0% (0/51)`** | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture)
+> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`0% (0/51)`** | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed 4/4 branches `protected: false` with `feat/v4-realignment-stage0-m0` at `ed51f73`)
 
 ---
 
@@ -19,6 +21,18 @@
   - `ADR-0016` proposes **PostgreSQL as M1's sole business state authority** with per-company `company_guard` row serialization for correctness, debuggability, and atomic budget conservation; Temporal is **not** a business state authority.
   - `TRANSACTIONS.md:3` states: *"采用 PostgreSQL 作为唯一权威业务状态的候选决定（ADR-0016），先模块化单体。Temporal 后续可编排，不能成为第二任务/预算/授权权威。"*
 
+### 1.1 Verified v4.0.0 Archive Source Provenance
+- **External Design Archive:** `OPC-OS-v4.0.0-draft-完整设计书.zip` (`sha256: a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347`, matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231))
+- **Archive Manifest:** `OPC-OS-v4.0.0-draft/FILE_MANIFEST.json` (`sha256: 924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`)
+
+| Archive Source File & Verified Lines | Verified File SHA-256 (Extracted from Archive) | Verified Content Anchor |
+|---|---|---|
+| `OPC-OS-v4.0.0-draft/architecture/OPEN_QUESTIONS.md:23` | `e7f6e8e19acb89948b521f93b0cb15f895a2c3565fed71fb92331b53e2af8960` | `Q-13 / GAP-13` M0 gate |
+| `OPC-OS-v4.0.0-draft/architecture/ARCHITECTURE_GAPS.md:30` | `0f340232cc7af120d862f3820998d502b40116055f126384f4486bd14f827c87` | `GAP-13` (`P0/软件`) |
+| `OPC-OS-v4.0.0-draft/engineering/TRANSACTIONS.md:3,6` | `9746750c8c5cbdf6e0772aec578d87aa93f6f027a7e35b07817abd86c400d38b` | PG sole business state authority, `company_guard FOR UPDATE`, Temporal cannot be second authority |
+| `OPC-OS-v4.0.0-draft/architecture/adr/0011.md:7,11,15,19,27` | `e892ec9d02195d7123dba518a29809bcb8b1f7079e9bbe420ac62320351fa494` | Status `Proposed`; candidate stack & Temporal evaluation |
+| `OPC-OS-v4.0.0-draft/architecture/adr/0016.md:1-2` | `9fe19130c0ddfbee0018401459e01ff9e57f5bd5b4780d80a8c619cac2f27b4a` | Status `Proposed`; PostgreSQL as M1 sole state authority |
+
 ---
 
 ## 2. Current PostgreSQL Workflow State Architecture
@@ -26,7 +40,7 @@
 The entire live OPC OS kernel, runtime, quota/budget engine, approval/action pipeline, and disaster-recovery ledger already run on **PostgreSQL 16** (`pgvector` + `pgcrypto`) as the **sole authoritative workflow state store**, with **zero Temporal SDK, zero secondary workflow engine, and zero external Redis/semaphore authority** anywhere in the repository.
 
 ### 2.1 Active Schema & Structural Invariants (`migrations/0000_phase0_meta.sql` .. `migrations/0010_orchestration_clarification_replan.sql`)
-Verified programmatically by [`scripts/verify-migrations.mjs`](../../scripts/verify-migrations.mjs) (`11/11` migrations, SHA-256 checksum & idempotency verified in remote CI Run `#48455195079` `migrations` job `30s`):
+Verified programmatically by [`scripts/verify-migrations.mjs`](../../scripts/verify-migrations.mjs) (`11/11` migrations, SHA-256 checksum & idempotency verified in remote CI Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) `migrations` job `28s`, `04:38:30Z–04:38:58Z`; historical `#48455195079` `30s`, `#48348169151` `27s`):
 - **129 base tables** in schema `opc` (`128/129` carry `company_id uuid NOT NULL`; only `opc.company` is root) + `public.opc_schema_migrations`.
 - **499 foreign keys** in `opc.*`, **100% tenant-anchored** by `company_id`.
 - **Immutable business-fact protection:** trigger function `opc.protect_immutable_fact()` enforces append-only immutability on `opc.command_receipt` (`0001:135-138`), `opc.audit_log` (`0001:164-167`), `opc.outbox_event` (`0001:190-193`), `opc.usage_entry` (`0001:809-812`), `opc.external_effect` (`0001:963-966`), and `opc.reconciliation` (`0001:995-998`), while `opc.protect_artifact_version()` (`0001:538-572`) permits only one-way `NULL -> non-NULL` `verification_ref` binding.
@@ -91,7 +105,7 @@ Implemented in [`migrations/0001_m1_kernel.sql`](../../migrations/0001_m1_kernel
   - **Housekeeping lane (`#executeHousekeepingTick` `:3437-3560+`):** cleans orphan `HELD` reservations (`:3459`), runs `#recoverExpiredSetupClaims` (`:3322-3435,3463` → `parkExpiredSetupClaim`) strictly before `wakeDueWaits` (`:3468-3489`), promotes fair queued gateway tickets (`promoteQueuedTickets` `:3492-3527`), dispatches outbox webhooks (`:3530-3560+`), and runs `@opc/org` mailbox/handoff TTL sweeps (`:3178,3229`).
   - **Step execution lane & multi-tenant fairness:** keyset-paginated read-only fair CTE (`:4414-4594`) ranks by `fair_rank_num = active_running + ROW_NUMBER() OVER (PARTITION BY company_id ...)` ASC + `tenant_last_serviced_us` ASC with uncapped `bigint` anti-starvation aging (`:2156-2171,4431-4433`), dispatched to bounded concurrent workers (`runWorker` `:4607-4660`).
   - **No `SKIP LOCKED` shortcut (`0` occurrences):** candidate discovery is strictly read-only; multi-instance mutual exclusion is enforced authoritatively inside PostgreSQL by `CommandBus` (`company_guard FOR UPDATE` + `task -> step -> lease FOR UPDATE` + `uq_lease_active_step`), cleanly resolving races via `RESOURCE_BUSY` / `CONFLICT_CAS`.
-- **Verified Automated PG16 Evidence (100% Green in Remote CI Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)):**
+- **Verified Automated PG16 Evidence (100% Green in Latest Verified Remote CI Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905) [`ed51f73`, 9/9 PASS]; Historical [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) [`e5c6d27`] & [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) [`0c34c9f`]):**
 
 | Test Suite | Scope Verified Against Real PG16 | Passing Tests |
 |---|---|---:|
@@ -102,7 +116,7 @@ Implemented in [`migrations/0001_m1_kernel.sql`](../../migrations/0001_m1_kernel
 | [`tests/integration/m1-tasks-leases-waits.test.ts`](../../tests/integration/m1-tasks-leases-waits.test.ts) + [`m1-actions-and-stop.test.ts`](../../tests/integration/m1-actions-and-stop.test.ts) + [`m1-governance-and-bootstrap.test.ts`](../../tests/integration/m1-governance-and-bootstrap.test.ts) | Core M1 kernel state transitions, wake-before-wait (`SM-02`), lease epochs (`SM-03`), `StopCompany` vs `CommitAction` races, bootstrap fail-closed | **17 / 17 PASS** (`6+6+5`) |
 | [`tests/integration/m4-replay-and-recovery.test.ts`](../../tests/integration/m4-replay-and-recovery.test.ts) + [`batch5-rls-migration-readiness.test.ts`](../../tests/integration/batch5-rls-migration-readiness.test.ts) + [`m0-rls-isolation-prototype.test.ts`](../../tests/integration/m0-rls-isolation-prototype.test.ts) | Cryptographic backup/restore, `FileExternalEpochAnchor` DR drills, staged 129-table non-superuser `0011` RLS + `opc_recovery` DR & rollback parity (disposable PG16 != `opc_dev`) | **17 / 17 PASS** (`5+11+1`) |
 | [`tests/integration/batch5-deny-audit-security.test.ts`](../../tests/integration/batch5-deny-audit-security.test.ts) + [`packages/kernel/test/bus-denied-audit.test.ts`](../../packages/kernel/test/bus-denied-audit.test.ts) | Post-rollback `DENY` audit concurrency, nested ALS isolation, fail-closed `DeniedAuditPersistenceError` HTTP `500` (Tests A–H) | **16 / 16 PASS** (`8+8`) |
-| Full CI Regression (`Run #48455195079` & `#48348169151`) | All **61/61** PG16 integration suites + `unit` (`37/487`) + `migrations` (`11/11`) + `docker-sandbox` + `e2e` + `ui-e2e` (`20/20`) | **9 / 9 Jobs PASS** |
+| Full CI Regression (`Run #48473467905` [`ed51f73`]; historical `#48455195079` [`e5c6d27`] & `#48348169151` [`0c34c9f`]) | All **61/61** PG16 integration suites + `unit` (`37/487`) + `migrations` (`11/11`) + `docker-sandbox` + `e2e` + `ui-e2e` (`20/20`) | **9 / 9 Jobs PASS** |
 
 ---
 

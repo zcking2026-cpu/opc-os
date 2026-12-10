@@ -1,11 +1,13 @@
 # OPC OS — Q-03 Contract Freeze Brief: 11 Task Message Types & 16 Harness Operations
 
 > ### Governance & Baseline Consistency Header (Wave 1 Founder Decision Preparation)
-> - **Current Repository Baseline SHA:** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` (`feat/v4-realignment-stage0-m0`; Batch 5.4.2 docs-only governance baseline sync)
-> - **Last Verified Remote CI SHA:** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` (GitHub Actions Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079), `app_id: 15368`, `2026-12-10T02:16:54Z–02:27:04Z`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; identical code/test/migration tree to Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`, Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151), `2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**)
+> - **Repository HEAD / Audit Baseline SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (`ed51f73`, `feat/v4-realignment-stage0-m0`; Wave 1 Founder Decision Preparation commit)
+> - **Latest Verified Remote CI SHA:** `ed51f734e3deffa9101227b8c3d947eb3632d67a` (GitHub Actions Run [`#48473467905`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48473467905), `app_id: 15368`, `2026-12-10T04:38:27Z–04:46:26Z` = `7m 59s`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger)
+> - **Historical Prior CI (Preserved):** `e5c6d27741abe00f91cdba443f6d63aa5614a3f4` Run [`#48455195079`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48455195079) (`2026-12-10T02:16:54Z–02:27:04Z`, **9/9 PASS**) and Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`2026-12-09T16:22:22Z–16:30:19Z`, **9/9 PASS**; identical code/test/migration tree to `e5c6d27` & `ed51f73`)
+> - **External v4.0.0 Archive Anchor (Verified):** ZIP SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` (matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231)), `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`
 > - **Evidence Type:** `V0/V1_DESIGN_ONLY` (primary `OPC-OS-v4.0.0-draft` source inspection) + `STATIC` + `UNIT_MOCK` + `GITHUB_ACTIONS_PG16_CI` (**`REAL_PRODUCTION_BUSINESS = 0`**)
 > - **Decision-Preparation Boundary:** Pure decision-preparation brief — **zero** fabricated message/operation entries; **zero** code, test, migration, or `FOUNDER_DECISIONS.md` modifications; **zero** pre-checked approval boxes.
-> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`0% (0/51)`** | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture)
+> - **Current Governance Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | `NOT PRODUCTION-READY` | Founder sign-off **`0% (0/51)`** | Remote Branch Protection **`NOT_ACTIVE`** (`2026-12-09T17:31:23Z` 6-endpoint / 4-branch rulesets capture, corroborated `17:54:01Z`; `16:51:51Z` initial 3-branch capture; `2026-12-10T07:25Z` authenticated `list_branches` confirmed 4/4 branches `protected: false` with `feat/v4-realignment-stage0-m0` at `ed51f73`)
 
 ---
 
@@ -28,7 +30,7 @@
   - `OPC-OS-v4.0.0-draft/agent-specification/09_ENGINEERING_CONTRACT.md:24` ("不新增与 11 消息 / 16 操作冲突的枚举")
   - `OPC-OS-v4.0.0-draft/engineering/tests/test_audit_contracts.py:18` (programmatic v4.0.0 contract check asserting `11种` in `TASK-002`)
 
-| # | Task Message Type | Original v4.0.0 Semantics (`04_TASK_PROTOCOL.md:17,40-52`) | Live Code Status (`e5c6d27` / `0c34c9f`) |
+| # | Task Message Type | Original v4.0.0 Semantics (`04_TASK_PROTOCOL.md:17,40-52`) | Live Code Status (`ed51f73`; identical code/test/migration tree to `0c34c9f`) |
 |---:|---|---|---|
 | 1 | **`DELEGATE`** | Create scoped child task while parent retains accountability; insufficient authority/budget blocks creation. | Present in `TASK_PROTOCOL_MESSAGE_TYPES` & PG `CHECK` (`0002:347-367`); tested in `m2-mailbox-and-handoff.test.ts` |
 | 2 | **`TRANSFER`** | Two-way confirmed ownership transfer via CAS; rejection/timeout keeps original owner responsible (no ownerless window). | Present in enum & PG `CHECK`; per-type CAS handler not yet wired to runtime |
@@ -80,14 +82,14 @@
 ## 3. Forensic Audit of Historical `12 / 17` Discrepancy & Missing Source Provenance
 
 ### 3.1 Where the `12 / 17` Numbers Came From
-Direct forensic inspection of the archived `OPC-OS-v4.0.0-draft` sources establishes the exact origin and cleanup trail of the historical `12 / 17` discrepancy:
+Direct inspection of the archived `OPC-OS-v4.0.0-draft` sources traces the earliest surviving documented references and v1.6 cleanup trail of the historical `12 / 17` discrepancy; the pre-archive original source of the `12` and `17` counts remains unknown because early conversation turns are missing (§3.2):
 
-1. **Origin of `"12"` (Task Message Types):**
+1. **Earliest Documented References to `"12"` (Task Message Types):**
    - `OPC-OS-v4.0.0-draft/sources/prior-context/02_REQUIREMENTS_REGISTRY.md:25` (secondary handoff `P2`):
      `TASK-002 | D | S1 | MVP | 行为指令集：保留十二种指令，精确定义状态/权限/失败契约`
    - `OPC-OS-v4.0.0-draft/architecture/REQUIREMENT_CHANGE_LOG.json:4-24`: pre-v1.6 CSV rows for `TASK-002` ("保留十二种指令") and `HND-008` ("12 types") repeated the count `"12"` from `P2` without ever naming a 12th distinct message type.
    - `OPC-OS-v4.0.0-draft/SOURCE_LEDGER.md:30` notes that `P2`'s `TASK-002` ("十二种指令") also conflated task message types with Harness instructions before `04_TASK_PROTOCOL.md` separated the 11 task message types from the 16 Harness operations.
-2. **Origin of `"17"` (Harness Operations):**
+2. **Earliest Documented References to `"17"` (Harness Operations):**
    - `OPC-OS-v4.0.0-draft/architecture/DESIGN_AUDIT.md:24` (`C01`) and `architecture/REQUIREMENT_CHANGE_LOG.json:26-33`: pre-v1.6 CSV `AC-HND-012` (`HND-012`) still stated `"17指令"` (with historical provenance missing; `DESIGN_AUDIT.md:24` notes *"历史描述注明来源缺失"*), even though **`sources/prior-design/MASTER-DESIGN.md:295`** (the earliest preserved `P1` design text) ALREADY enumerated **only 16** operations (`RETRIEVE` .. `COMPLETE`).
 3. **v1.6 Consolidation Inside `OPC-OS-v4.0.0-draft`:**
    - In v1.6 (`DESIGN_AUDIT.md:24`, `REQUIREMENT_CHANGE_LOG.json:4-33`, `ARCHITECTURE_GAPS.md:20,42,64,103`), the design package unified `TASK-002`, `HND-008`, `HND-012`, `04_TASK_PROTOCOL.md`, `05_AGENT_RUNTIME.md`, `AgentManifest.json`, and `HARNESS_OPERATION_MAP.yaml` on **`11 / 16`**, enforced by `engineering/tests/test_audit_contracts.py:18`, while preserving `Q-03 / GAP-03` (`CONF-V4-06`) open for formal Founder M0 freeze.
@@ -99,9 +101,30 @@ Verified directly from `OPC-OS-v4.0.0-draft/SOURCE_LEDGER.md:20-32, 38-42`:
 - Neither secondary archive `P1` (`sources/prior-design/MASTER-DESIGN.md`, `SOURCE-AND-DECISIONS.md`) nor `P2` (`sources/prior-context/02_REQUIREMENTS_REGISTRY.md`) lists a 12th task message name or a 17th Harness operation name.
 - Under OPC OS's constitutional anti-fabrication rule (`HND-042` / `DOC-001`: *"不编造原文"*), engineering **must not** guess or fabricate a 12th message type or 17th Harness operation.
 
+### 3.3 Verified v4.0.0 Archive Source Provenance
+- **External Design Archive:** `OPC-OS-v4.0.0-draft-完整设计书.zip` (`sha256: a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347`, matching [`API_AUTHORIZATION_MATRIX_AUDIT.md:230-231`](./API_AUTHORIZATION_MATRIX_AUDIT.md#L230-L231))
+- **Archive Manifest:** `OPC-OS-v4.0.0-draft/FILE_MANIFEST.json` (`sha256: 924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd`)
+
+| Archive Source File & Verified Lines | Verified File SHA-256 (Extracted from Archive) |
+|---|---|
+| `OPC-OS-v4.0.0-draft/architecture/OPEN_QUESTIONS.md:13` | `e7f6e8e19acb89948b521f93b0cb15f895a2c3565fed71fb92331b53e2af8960` |
+| `OPC-OS-v4.0.0-draft/architecture/ARCHITECTURE_GAPS.md:20,42,64,103` | `0f340232cc7af120d862f3820998d502b40116055f126384f4486bd14f827c87` |
+| `OPC-OS-v4.0.0-draft/MASTER_DESIGN.md:38` | `f77a5850f1e05d8eb7407c8d3a5e6f02fce229bce4ab54cb050dea676f247118` |
+| `OPC-OS-v4.0.0-draft/modules/04_TASK_PROTOCOL.md:15-17,36-52` | `9ca3d70bd66dafebdb9246806f7047e75e240c8dd6a2a7ad6e06078a560970d1` |
+| `OPC-OS-v4.0.0-draft/modules/05_AGENT_RUNTIME.md:19,34-55` | `e758a84dbccd5676984179708403706ed71464f4183d1d2e5e27606d9971d5f8` |
+| `OPC-OS-v4.0.0-draft/agent-specification/09_ENGINEERING_CONTRACT.md:24` | `b0dc56d0351a40f8a817eaab6f2c972a8596ec4feaa5541ab88ea1dc0f8bea95` |
+| `OPC-OS-v4.0.0-draft/agent-specification/schemas/AgentManifest.json:146-170` | `51adc01ea16e0a425eee132f75b519e857f69e583f24ad767100e8503abdb121` |
+| `OPC-OS-v4.0.0-draft/agent-specification/HARNESS_OPERATION_MAP.yaml:1-195` | `9f86e45ad3946af531d03fb3bd8400357cebf65bbcfee529c4fe99912eb58133` |
+| `OPC-OS-v4.0.0-draft/engineering/tests/test_audit_contracts.py:18-19` | `4a2b439c91b56e96b6381c6a233dd952adbb5cb1f1a547bc16c3341de10873a3` |
+| `OPC-OS-v4.0.0-draft/architecture/DESIGN_AUDIT.md:24` | `6c754d2ffcb9807b37a4c61680c1f827a7bd2f458552ae86e486e19df7037d6c` |
+| `OPC-OS-v4.0.0-draft/architecture/REQUIREMENT_CHANGE_LOG.json:4-33` | `2d79cd157003f0001084469a59f53b5d9ebd401efd4c51d5bb7f6cc7e870004b` |
+| `OPC-OS-v4.0.0-draft/SOURCE_LEDGER.md:22,30,40` | `2c3e5ac933b214f7238f7baff963ea1f60e94e231c290141627e7e648cd1c2eb` |
+| `OPC-OS-v4.0.0-draft/sources/prior-context/02_REQUIREMENTS_REGISTRY.md:25` | `066b318ec99b3ba31a75ac0af6ffec23c755581fc517eba8dc886953d2d29f68` |
+| `OPC-OS-v4.0.0-draft/sources/prior-design/MASTER-DESIGN.md:295` | `853f560d4193ea99fee3e629eb05076a546bf923584053b4290d99b13258025e` |
+
 ---
 
-## 4. Live Codebase Alignment & Honest Implementation Delta (`e5c6d27` / `0c34c9f`)
+## 4. Live Codebase Alignment & Honest Implementation Delta (`ed51f73`; identical code/test/migration tree to `0c34c9f`)
 
 To prevent any conflation between **freezing the v4.0.0 design contract (`11 / 16`)** and **claiming full live implementation**, here is the exact live codebase ground truth:
 
