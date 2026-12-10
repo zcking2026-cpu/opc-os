@@ -207,7 +207,6 @@ export interface RegisterOpcRoutesOptions {
 
 const CREATE_TASK_STEP_SCHEMA = z
   .object({
-    stepId: z.string().uuid().optional(),
     stepKey: z.string().trim().min(1),
     title: z.string().optional(),
     executionTier: z.enum(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']).optional(),
@@ -226,7 +225,6 @@ const CREATE_TASK_STEP_SCHEMA = z
 
 const CREATE_TASK_BODY_SCHEMA = z
   .object({
-    taskId: z.string().uuid().optional(),
     orgId: z.string().uuid().nullable().optional(),
     businessScope: z.string().trim().min(1).nullable().optional(),
     title: z.string().trim().min(1),
@@ -1332,7 +1330,6 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
-      ...(body.taskId !== undefined ? { taskId: taskId(body.taskId) } : {}),
       ...(body.orgId !== undefined
         ? { orgId: body.orgId !== null ? orgId(body.orgId) : null }
         : {}),
@@ -1354,7 +1351,6 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         : {}),
       steps: body.steps.map((s) => ({
         stepKey: s.stepKey,
-        ...(s.stepId !== undefined ? { stepId: stepId(s.stepId) } : {}),
         ...(s.title !== undefined ? { title: s.title } : {}),
         ...(s.executionTier !== undefined ? { executionTier: s.executionTier } : {}),
         ...(s.capabilityRef !== undefined ? { capabilityRef: s.capabilityRef } : {}),

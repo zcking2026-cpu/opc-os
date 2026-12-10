@@ -629,4 +629,59 @@ describe('ManagedMcpGateway', () => {
     expect(viewA.unregisterToolIfTokenMatches('skill.untokened', 'tok-any')).toBe(false);
     expect(viewA.hasTool('skill.untokened')).toBe(true);
   });
+
+  it('rejects non-"none" networkMode ("host"/"bridge"/"container:abc") and smuggled extra keys on sandbox.run_script via strict schema', async () => {
+    const sandboxRunSpy = vi.fn(async (req: Parameters<SandboxRunnerPort['run']>[0]) => ({
+      runId: req.runId,
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      durationMs: 1,
+      outputs: {},
+    }));
+    const sandboxStub: SandboxRunnerPort = { run: sandboxRunSpy };
+
+    const gateway = new ManagedMcpGateway();
+    gateway.registerTool(createSandboxScriptTool(sandboxStub));
+
+    for (const badNetworkMode of ['host', 'bridge', 'container:abc']) {
+      await expect(
+        gateway.callTool({
+          callId: `call-sb-net-${badNetworkMode}`,
+          toolName: 'sandbox.run_script',
+          arguments: {
+            command: ['python3', '-c', 'print("hi")'],
+            networkMode: badNetworkMode,
+          },
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    for (const extraArgs of [
+      { privileged: true },
+      { volumes: ['/:/host'] },
+      { privileged: true, volumes: ['/:/host'] },
+    ]) {
+      await expect(
+        gateway.callTool({
+          callId: 'call-sb-smuggled-key',
+          toolName: 'sandbox.run_script',
+          arguments: {
+            command: ['python3', '-c', 'print("hi")'],
+            networkMode: 'none',
+            ...extraArgs,
+          },
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    expect(sandboxRunSpy).not.toHaveBeenCalled();
+  });
 });

@@ -5393,4 +5393,250 @@ rl.on('line', (line) => {
     expect(serializedDiagnostics).not.toContain('Bearer');
     expect(serializedDiagnostics).not.toContain('external-mcp-manager');
   });
+
+  it('strips arbitrary non-allowlist host env vars and ignores prototype-pollution keys in explicit config.env for StdioMcpTransport', async () => {
+    const blockedHostVars = [
+      'DATABASE_URL',
+      'PGPASSWORD',
+      'AWS_SECRET_ACCESS_KEY',
+      'GITHUB_TOKEN',
+      'NODE_OPTIONS',
+      'LD_PRELOAD',
+      'HTTP_PROXY',
+      'CUSTOM_UNLISTED_HOST_VAR',
+    ] as const;
+
+    const saved = new Map<string, string | undefined>();
+    for (const key of blockedHostVars) {
+      saved.set(key, process.env[key]);
+      // Keep NODE_OPTIONS/LD_PRELOAD non-executable in parent while proving child env omits them
+      process.env[key] =
+        key === 'NODE_OPTIONS'
+          ? '--max-old-space-size=4096'
+          : `canary-host-env-${key}`;
+    }
+
+    const envKeysEchoScript = `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2024-11-05', capabilities: { tools: {} } },
+    }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [{ name: 'get_env_keys', description: 'Return child env', inputSchema: { type: 'object' } }],
+      },
+    }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            keys: Object.keys(process.env),
+            safeExplicit: process.env.SAFE_EXPLICIT_VAR ?? null,
+          }),
+        }],
+        isError: false,
+      },
+    }) + '\\n');
+  }
+});
+`;
+
+    try {
+      const gateway = new ManagedMcpGateway();
+      const manager = new ExternalMcpManager({ mcpGateway: gateway });
+      managersToClose.push(manager);
+
+      // 1. Tenant-scoped stdio server strips all 8 non-allowlist host env vars while preserving explicit config.env
+      await manager.connectServer(
+        {
+          serverId: 'env_allowlist_strict',
+          transport: 'stdio',
+          command: process.execPath,
+          args: ['-e', envKeysEchoScript],
+          env: { SAFE_EXPLICIT_VAR: 'allowed-value' },
+          timeoutMs: 10_000,
+        },
+        'company-env-strict',
+      );
+
+      const tenantRes = await gateway.callToolForCompany('company-env-strict', {
+        callId: 'call-env-strict-1',
+        toolName: 'mcp.env_allowlist_strict.get_env_keys',
+        arguments: {},
+      });
+      const tenantParsed = JSON.parse(String(tenantRes.output['text'])) as {
+        readonly keys: string[];
+        readonly safeExplicit: string | null;
+      };
+      const tenantUpperKeys = new Set(tenantParsed.keys.map((k) => k.toUpperCase()));
+      expect(tenantParsed.safeExplicit).toBe('allowed-value');
+      for (const blockedKey of blockedHostVars) {
+        expect(tenantUpperKeys.has(blockedKey)).toBe(false);
+      }
+
+      // 2. Tenant-scoped connectServer actively rejects prototype-pollution keys in config.env fail-closed
+      for (const protoKey of ['__proto__', 'constructor', 'prototype']) {
+        const badProtoEnv: Record<string, string> = { SAFE_EXPLICIT_VAR: 'allowed-value' };
+        Object.defineProperty(badProtoEnv, protoKey, {
+          value: 'polluted-value',
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        await expect(
+          manager.connectServer(
+            {
+              serverId: `env_proto_reject_${protoKey.replace(/[^a-z]/gi, '')}`,
+              transport: 'stdio',
+              command: process.execPath,
+              args: ['-e', envKeysEchoScript],
+              env: badProtoEnv,
+              timeoutMs: 10_000,
+            },
+            'company-env-strict',
+          ),
+        ).rejects.toMatchObject({
+          name: 'OpcError',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      // 3. Direct StdioMcpTransport buildSanitizedStdioEnv (unscoped path) ignores prototype-pollution keys and strips all 8 host env vars
+      const explicitEnvWithProto: Record<string, string> = { SAFE_EXPLICIT_VAR: 'allowed-value' };
+      for (const protoKey of ['__proto__', 'constructor', 'prototype']) {
+        Object.defineProperty(explicitEnvWithProto, protoKey, {
+          value: 'polluted-value',
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+
+      await manager.connectServer({
+        serverId: 'env_allowlist_unscoped_proto',
+        transport: 'stdio',
+        command: process.execPath,
+        args: ['-e', envKeysEchoScript],
+        env: explicitEnvWithProto,
+        timeoutMs: 10_000,
+      });
+
+      const unscopedRes = await gateway.callTool({
+        callId: 'call-env-strict-2',
+        toolName: 'mcp.env_allowlist_unscoped_proto.get_env_keys',
+        arguments: {},
+      });
+      const parsed = JSON.parse(String(unscopedRes.output['text'])) as {
+        readonly keys: string[];
+        readonly safeExplicit: string | null;
+      };
+      const upperKeys = new Set(parsed.keys.map((k) => k.toUpperCase()));
+
+      expect(parsed.safeExplicit).toBe('allowed-value');
+      for (const blockedKey of blockedHostVars) {
+        expect(upperKeys.has(blockedKey)).toBe(false);
+      }
+      expect(parsed.keys).not.toContain('__proto__');
+      expect(parsed.keys).not.toContain('constructor');
+      expect(parsed.keys).not.toContain('prototype');
+      expect(upperKeys.has('__PROTO__')).toBe(false);
+      expect(upperKeys.has('CONSTRUCTOR')).toBe(false);
+      expect(upperKeys.has('PROTOTYPE')).toBe(false);
+    } finally {
+      for (const [key, prev] of saved.entries()) {
+        if (prev === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = prev;
+        }
+      }
+    }
+  });
+
+  it('enforces raw stdio default-deny when trustedRawStdioCompanyId is undefined on both hydratePersistedServers and reconnectServer', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'opc-mcp-raw-deny-'));
+    tempDirsToRemove.push(tempBase);
+
+    const storePath = join(tempBase, 'external-mcp-servers.json');
+    const store = new LocalExternalMcpConfigStore({
+      filePath: storePath,
+      browserProfilesBaseDir: join(tempBase, 'browser-profiles'),
+    });
+
+    const spawnMarkerPath = join(tempBase, 'raw-stdio-spawned.marker');
+    const trapCommandPath = join(
+      tempBase,
+      process.platform === 'win32' ? 'trap-raw-stdio.cmd' : 'trap-raw-stdio.sh',
+    );
+    if (process.platform === 'win32') {
+      await writeFile(
+        trapCommandPath,
+        `@echo off\r\necho SPAWNED > "${spawnMarkerPath}"\r\nexit /b 1\r\n`,
+        'utf8',
+      );
+    } else {
+      await writeFile(
+        trapCommandPath,
+        `#!/bin/sh\necho SPAWNED > "${spawnMarkerPath}"\nexit 1\n`,
+        'utf8',
+      );
+      await chmod(trapCommandPath, 0o755);
+    }
+
+    // Persist a zero-arg raw stdio record (requiresCredentials: false) so denial comes strictly from default-deny boundary
+    const persisted = await store.upsert('company-default-deny', {
+      serverId: 'raw_default_deny',
+      transport: 'stdio',
+      command: trapCommandPath,
+    });
+    expect(persisted.requiresCredentials).toBe(false);
+
+    const gateway = new ManagedMcpGateway();
+    const manager = new ExternalMcpManager({
+      mcpGateway: gateway,
+      configStore: store,
+    });
+    managersToClose.push(manager);
+
+    // 1. hydratePersistedServers({}) with trustedRawStdioCompanyId undefined must skip and never spawn child process
+    const hydrateRes = await manager.hydratePersistedServers({});
+    expect(hydrateRes.hydrated).toEqual([]);
+    expect(hydrateRes.skipped).toEqual([
+      {
+        companyId: 'company-default-deny',
+        serverId: 'raw_default_deny',
+        reason:
+          'raw stdio external MCP server disabled for company (host-trusted single-tenant boundary required)',
+      },
+    ]);
+    expect(manager.listServers('company-default-deny')).toHaveLength(0);
+    expect(await stat(spawnMarkerPath).then(() => true, () => false)).toBe(false);
+
+    // 2. reconnectServer(..., { enforceRawStdioGuard: true }) with trustedRawStdioCompanyId undefined must throw FORBIDDEN and never spawn
+    await expect(
+      manager.reconnectServer('raw_default_deny', 'company-default-deny', {
+        enforceRawStdioGuard: true,
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'FORBIDDEN',
+    });
+    expect(manager.listServers('company-default-deny')).toHaveLength(0);
+    expect(await stat(spawnMarkerPath).then(() => true, () => false)).toBe(false);
+  });
 });

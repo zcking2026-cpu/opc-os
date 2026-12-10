@@ -1702,14 +1702,13 @@ export async function createTask(
         'Principal',
       );
 
-      const targetTaskId = requestedTaskId ?? taskId(randomUUID());
       if (requestedTaskId !== null) {
         const dupTask = await tx.client.query<{ readonly id: string }>(
           'SELECT id FROM opc.task WHERE id = $1',
-          [targetTaskId],
+          [requestedTaskId],
         );
         if (dupTask.rows.length > 0) {
-          throw new OpcError('CONFLICT_CAS', 'Task ID already exists', { taskId: targetTaskId });
+          throw new OpcError('CONFLICT_CAS', 'Task ID already exists', { taskId: requestedTaskId });
         }
       }
 
@@ -1731,94 +1730,154 @@ export async function createTask(
       const resolvedOrgId: OrgId | null =
         requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
 
-      await tx.client.query(
-        `INSERT INTO opc.task (
-           company_id, id, org_id, business_scope, created_by_principal_id, title, goal,
-           acceptance_criteria, status, envelope_id, priority, plan_version, metadata_json, version
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'DRAFT', $9, $10, 1, $11::jsonb, 1)`,
-        [
-          tx.companyId,
-          targetTaskId,
-          resolvedOrgId,
-          businessScope,
-          tx.actor.principalId,
-          title,
-          goal,
-          acceptanceCriteriaJson,
-          requestedEnvelopeId,
-          priority,
-          metadataJson,
-        ],
-      );
+      const allServerMintedIds = requestedTaskId === null && explicitStepIds.length === 0;
+      const MAX_SERVER_ID_MINT_RETRIES = 3;
+      const maxAttempts = allServerMintedIds ? MAX_SERVER_ID_MINT_RETRIES + 1 : 1;
 
-      const stepIdByKey = new Map<string, StepId>();
-      const createdSteps: CreatedStepSummary[] = [];
+      let finalTaskId: TaskId | null = null;
+      let createdSteps: CreatedStepSummary[] = [];
 
-      for (const s of steps) {
-        const assignedStepId = s.stepId ?? stepId(randomUUID());
-        stepIdByKey.set(s.stepKey, assignedStepId);
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const candidateTaskId = requestedTaskId ?? taskId(randomUUID());
+        const stepIdByKey = new Map<string, StepId>();
+        const attemptSteps: CreatedStepSummary[] = [];
 
-        await tx.client.query(
-          `INSERT INTO opc.step (
-             company_id, id, task_id, step_key, title, execution_tier, capability_ref,
-             input_json, status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id,
-             plan_version, in_active_plan, required_capabilities_json, required_role_ref,
-             fallback_policy, acceptance_criteria_json, version
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'READY', 0, $9, 0, $10, $11, 1, true, $12::jsonb, $13, $14, $15::jsonb, 1)`,
-          [
-            tx.companyId,
-            assignedStepId,
-            targetTaskId,
-            s.stepKey,
-            s.title,
-            s.executionTier,
-            s.capabilityRef,
-            s.inputJson,
-            s.maxRetries,
-            s.assignedPrincipalId,
-            s.envelopeId,
-            JSON.stringify(s.requiredCapabilities),
-            s.requiredRoleRef,
-            s.fallbackPolicy,
-            JSON.stringify(s.acceptanceCriteria),
-          ],
-        );
+        if (allServerMintedIds) {
+          await tx.client.query('SAVEPOINT opc_create_task_ids');
+        }
 
-        createdSteps.push({
-          stepId: assignedStepId,
-          stepKey: s.stepKey,
-          title: s.title,
-          executionTier: s.executionTier,
-          capabilityRef: s.capabilityRef,
-          input: s.input,
-          status: 'READY',
-          epoch: 0,
-          maxRetries: s.maxRetries,
-          retryCount: 0,
-          assignedPrincipalId: s.assignedPrincipalId,
-          envelopeId: s.envelopeId,
-          dependsOnStepKeys: s.dependsOnStepKeys,
-          planVersion: 1,
-          inActivePlan: true,
-          requiredCapabilities: s.requiredCapabilities,
-          requiredRoleRef: s.requiredRoleRef,
-          fallbackPolicy: s.fallbackPolicy,
-          acceptanceCriteria: s.acceptanceCriteria,
-        });
-      }
-
-      for (const s of steps) {
-        const dependentId = stepIdByKey.get(s.stepKey)!;
-        for (const depKey of s.dependsOnStepKeys) {
-          const upstreamId = stepIdByKey.get(depKey)!;
+        try {
           await tx.client.query(
-            `INSERT INTO opc.step_dependency (
-               company_id, id, task_id, step_id, depends_on_step_id
-             ) VALUES ($1, $2, $3, $4, $5)`,
-            [tx.companyId, randomUUID(), targetTaskId, dependentId, upstreamId],
+            `INSERT INTO opc.task (
+               company_id, id, org_id, business_scope, created_by_principal_id, title, goal,
+               acceptance_criteria, status, envelope_id, priority, plan_version, metadata_json, version
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'DRAFT', $9, $10, 1, $11::jsonb, 1)`,
+            [
+              tx.companyId,
+              candidateTaskId,
+              resolvedOrgId,
+              businessScope,
+              tx.actor.principalId,
+              title,
+              goal,
+              acceptanceCriteriaJson,
+              requestedEnvelopeId,
+              priority,
+              metadataJson,
+            ],
           );
+
+          for (const s of steps) {
+            const assignedStepId = s.stepId ?? stepId(randomUUID());
+            stepIdByKey.set(s.stepKey, assignedStepId);
+
+            await tx.client.query(
+              `INSERT INTO opc.step (
+                 company_id, id, task_id, step_key, title, execution_tier, capability_ref,
+                 input_json, status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id,
+                 plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+                 fallback_policy, acceptance_criteria_json, version
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'READY', 0, $9, 0, $10, $11, 1, true, $12::jsonb, $13, $14, $15::jsonb, 1)`,
+              [
+                tx.companyId,
+                assignedStepId,
+                candidateTaskId,
+                s.stepKey,
+                s.title,
+                s.executionTier,
+                s.capabilityRef,
+                s.inputJson,
+                s.maxRetries,
+                s.assignedPrincipalId,
+                s.envelopeId,
+                JSON.stringify(s.requiredCapabilities),
+                s.requiredRoleRef,
+                s.fallbackPolicy,
+                JSON.stringify(s.acceptanceCriteria),
+              ],
+            );
+
+            attemptSteps.push({
+              stepId: assignedStepId,
+              stepKey: s.stepKey,
+              title: s.title,
+              executionTier: s.executionTier,
+              capabilityRef: s.capabilityRef,
+              input: s.input,
+              status: 'READY',
+              epoch: 0,
+              maxRetries: s.maxRetries,
+              retryCount: 0,
+              assignedPrincipalId: s.assignedPrincipalId,
+              envelopeId: s.envelopeId,
+              dependsOnStepKeys: s.dependsOnStepKeys,
+              planVersion: 1,
+              inActivePlan: true,
+              requiredCapabilities: s.requiredCapabilities,
+              requiredRoleRef: s.requiredRoleRef,
+              fallbackPolicy: s.fallbackPolicy,
+              acceptanceCriteria: s.acceptanceCriteria,
+            });
+          }
+
+          for (const s of steps) {
+            const dependentId = stepIdByKey.get(s.stepKey)!;
+            for (const depKey of s.dependsOnStepKeys) {
+              const upstreamId = stepIdByKey.get(depKey)!;
+              await tx.client.query(
+                `INSERT INTO opc.step_dependency (
+                   company_id, id, task_id, step_id, depends_on_step_id
+                 ) VALUES ($1, $2, $3, $4, $5)`,
+                [tx.companyId, randomUUID(), candidateTaskId, dependentId, upstreamId],
+              );
+            }
+          }
+
+          if (allServerMintedIds) {
+            await tx.client.query('RELEASE SAVEPOINT opc_create_task_ids');
+          }
+          finalTaskId = candidateTaskId;
+          createdSteps = attemptSteps;
+          break;
+        } catch (error: unknown) {
+          const pgErr =
+            typeof error === 'object' && error !== null
+              ? (error as { readonly code?: unknown; readonly constraint?: unknown })
+              : undefined;
+          if (pgErr?.code === '23505') {
+            if (allServerMintedIds) {
+              await tx.client.query('ROLLBACK TO SAVEPOINT opc_create_task_ids');
+              await tx.client.query('RELEASE SAVEPOINT opc_create_task_ids');
+              if (attempt + 1 < maxAttempts) {
+                continue;
+              }
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Failed to allocate unique task or step identifiers after retries',
+              );
+            }
+            const constraint = typeof pgErr.constraint === 'string' ? pgErr.constraint : '';
+            if (constraint.includes('step')) {
+              throw new OpcError('CONFLICT_CAS', 'Requested step ID already exists');
+            }
+            if (requestedTaskId !== null && constraint.includes('task')) {
+              throw new OpcError('CONFLICT_CAS', 'Task ID already exists', {
+                taskId: requestedTaskId,
+              });
+            }
+            throw new OpcError('CONFLICT_CAS', 'Requested task or step ID already exists');
+          }
+          throw error;
         }
       }
+
+      if (finalTaskId === null) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Failed to allocate unique task or step identifiers after retries',
+        );
+      }
+      const targetTaskId = finalTaskId;
 
       const result: CreateTaskResult = {
         taskId: targetTaskId,

@@ -260,6 +260,76 @@ describe('DockerSandboxRunner live security integration tests', () => {
     expect(await listContainersByRunId(dirSymlinkRunId)).toBe('');
   }, 20_000);
 
+  it('5c. rejects cast networkMode ("host"/"bridge") pre-launch and rejects container-created file/directory symlink escapes on binaryOutputFilePaths', async () => {
+    for (const badNetworkMode of ['host', 'bridge']) {
+      let netCaught: unknown;
+      try {
+        await runner.run({
+          runId: makeRunId(`bad-net-${badNetworkMode}`),
+          networkMode: badNetworkMode as never,
+          timeoutMs: 5_000,
+          command: ['python3', '-c', 'print(1)'],
+        });
+      } catch (error: unknown) {
+        netCaught = error;
+      }
+      expect(netCaught).toBeInstanceOf(OpcError);
+      expect((netCaught as OpcError).code).toBe('VALIDATION_ERROR');
+      expect((netCaught as OpcError).message).toBe(
+        `Unsupported networkMode "${badNetworkMode}": only 'none' is supported until an egress proxy is configured`,
+      );
+    }
+
+    let binaryCallbackInvoked = false;
+    const binFileSymlinkRunId = makeRunId('binsymfile');
+    let binFileSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: binFileSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        binaryOutputFilePaths: ['leak.bin'],
+        onBinaryOutput: async () => {
+          binaryCallbackInvoked = true;
+        },
+        command: ['python3', '-c', "import os; os.symlink('/etc/passwd', '/output/leak.bin')"],
+      });
+    } catch (error: unknown) {
+      binFileSymlinkError = error;
+    }
+    expect(binFileSymlinkError).toBeInstanceOf(OpcError);
+    expect((binFileSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect((binFileSymlinkError as OpcError).message).toMatch(
+      /^(?:Refusing symlink in sandbox output path|Sandbox output path escapes staging directory): leak\.bin$/,
+    );
+    expect(binaryCallbackInvoked).toBe(false);
+    expect(await listContainersByRunId(binFileSymlinkRunId)).toBe('');
+
+    const binDirSymlinkRunId = makeRunId('binsymdir');
+    let binDirSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: binDirSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        binaryOutputFilePaths: ['dirlink/passwd'],
+        onBinaryOutput: async () => {
+          binaryCallbackInvoked = true;
+        },
+        command: ['python3', '-c', "import os; os.symlink('/etc', '/output/dirlink')"],
+      });
+    } catch (error: unknown) {
+      binDirSymlinkError = error;
+    }
+    expect(binDirSymlinkError).toBeInstanceOf(OpcError);
+    expect((binDirSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect((binDirSymlinkError as OpcError).message).toMatch(
+      /^(?:Refusing symlink in sandbox output path|Sandbox output path escapes staging directory): dirlink\/passwd$/,
+    );
+    expect(binaryCallbackInvoked).toBe(false);
+    expect(await listContainersByRunId(binDirSymlinkRunId)).toBe('');
+  }, 20_000);
+
   it('6. kills infinite loop at timeoutMs=1500 within ~3s and leaves zero orphan containers', async () => {
     const runId = makeRunId('timeout');
     const startedAt = Date.now();

@@ -3923,4 +3923,170 @@ describe('Batch 5.4.1 Stage 3: CommandBus DENY Audit Security Hardening (Real PG
       expect(await queryDenyAudits(pool, companyC.companyId)).toHaveLength(0);
     });
   });
+
+  it('Test I (PG16): BLK-E02 POST /api/tasks preserves 403 + durable DENY audit for unauthorized callers and rejects caller-supplied taskId/stepId with byte-identical 400 VALIDATION_ERROR without cross-tenant 409 oracle or DENY audit corruption', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'BLK-E02 Deny Audit Alpha',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'blke02-i-boot-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'BLK-E02 Deny Audit Beta',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'blke02-i-boot-b',
+      });
+
+      const readOnlyUser = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'blke02-i-readonly-a',
+        kind: 'human',
+        name: 'Read-Only Auditor A',
+        orgId: companyA.rootOrgId,
+        permissions: ['view.query'],
+        issueApiToken: true,
+        tokenLabel: 'blke02-i-readonly-tok',
+      });
+
+      const foreignTask = await createTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'blke02-i-foreign-task-b',
+        title: 'Tenant B Private Task',
+        steps: [{ stepKey: 's1', title: 'Private Step', executionTier: 'T1' }],
+      });
+      const foreignTaskId = foreignTask.result.taskId;
+      const foreignStepId = foreignTask.result.steps[0]!.stepId;
+      const absentUuid = randomUUID();
+
+      const app = createOpcServer({ pool, bus });
+      await app.ready();
+      try {
+        // 1. Unauthorized POST /api/tasks (valid body without taskId/stepId) -> 403 FORBIDDEN + exact +1 durable DENY audit
+        const unauthRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${readOnlyUser.result.apiToken!}` },
+          payload: {
+            title: 'Unauthorized Task Creation',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-unauth-create',
+          },
+        });
+        expect(unauthRes.statusCode).toBe(403);
+        expect(unauthRes.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+
+        const deniesAfterUnauth = await queryDenyAudits(pool, companyA.companyId);
+        expect(deniesAfterUnauth).toHaveLength(1);
+        expect(deniesAfterUnauth[0]).toMatchObject({
+          principal_id: readOnlyUser.result.principalId,
+          operation: 'CreateTask',
+          decision: 'DENY',
+        });
+        expect(await queryDenyAudits(pool, companyB.companyId)).toHaveLength(0);
+
+        // 2. Authorized caller supplying foreign vs absent taskId or stepId -> byte-identical 400 VALIDATION_ERROR, zero 409 oracle, zero DENY audit corruption
+        const authForeignTask = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            taskId: foreignTaskId,
+            title: 'Caller Supplied Foreign TaskId',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-auth-task-f',
+          },
+        });
+        const authAbsentTask = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            taskId: absentUuid,
+            title: 'Caller Supplied Absent TaskId',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-auth-task-a',
+          },
+        });
+        expect(authForeignTask.statusCode).toBe(400);
+        expect(authAbsentTask.statusCode).toBe(400);
+        expect(authForeignTask.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        expect(authForeignTask.body).toBe(authAbsentTask.body);
+
+        const authForeignStep = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Caller Supplied Foreign StepId',
+            steps: [{ stepId: foreignStepId, stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-auth-step-f',
+          },
+        });
+        const authAbsentStep = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Caller Supplied Absent StepId',
+            steps: [{ stepId: absentUuid, stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-auth-step-a',
+          },
+        });
+        expect(authForeignStep.statusCode).toBe(400);
+        expect(authAbsentStep.statusCode).toBe(400);
+        expect(authForeignStep.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        expect(authForeignStep.body).toBe(authAbsentStep.body);
+
+        // 3. Unauthorized caller supplying foreign vs absent taskId -> byte-identical 400 VALIDATION_ERROR without leaking 409 or corrupting DENY audit
+        const unauthForeignTask = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${readOnlyUser.result.apiToken!}` },
+          payload: {
+            taskId: foreignTaskId,
+            title: 'Unauthorized Foreign TaskId',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-unauth-task-f',
+          },
+        });
+        const unauthAbsentTask = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${readOnlyUser.result.apiToken!}` },
+          payload: {
+            taskId: absentUuid,
+            title: 'Unauthorized Absent TaskId',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-unauth-task-a',
+          },
+        });
+        expect(unauthForeignTask.statusCode).toBe(400);
+        expect(unauthAbsentTask.statusCode).toBe(400);
+        expect(unauthForeignTask.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        expect(unauthForeignTask.body).toBe(unauthAbsentTask.body);
+
+        // 4. Valid authorized POST /api/tasks succeeds 201 and DENY audit log remains strictly uncorrupted (exact 1 row in A, 0 in B)
+        const okRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Clean Server-Minted Task',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-i-auth-ok',
+          },
+        });
+        expect(okRes.statusCode).toBe(201);
+        expect(await queryDenyAudits(pool, companyA.companyId)).toHaveLength(1);
+        expect(await queryDenyAudits(pool, companyB.companyId)).toHaveLength(0);
+      } finally {
+        await app.close();
+      }
+    });
+  });
 });

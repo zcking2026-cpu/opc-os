@@ -1,0 +1,67 @@
+{
+  "schema_version": "opc.eval.manifest.v1",
+  "manifest_version": "1.0.0",
+  "gate_id": "M1-G07",
+  "blocker_id": "BLK-E04b",
+  "status": "PRE_M1_EVALUATION_AND_RUBRIC_FROZEN",
+  "topic_domain": "oss-ai-infra-brief",
+  "canonicalization_algorithm": "RFC 8785 JCS (packages/shared/src/canonical.ts::canonicalizeJson) + SHA-256 lowercase 64-hex",
+  "dataset_ref": "docs/evaluation/m1-offline-holdout.v1.json",
+  "holdout_hash": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+  "protocol_hash": "f4f303bcb91db9130aef7c38eb8c5a346e9fc5b6fb97f5235adf0249279fd36f",
+  "rubric_hash": "096d672dccb8803799929a47ed64c3ad5f6cf19f16f235265c0c95a49604a9d9",
+  "max_allowed_regression_bps": 200,
+  "pass_floor_bps": 8000,
+  "lcb_95_max_regression_bps": 500,
+  "founder_signoff_ref": {
+    "approved_by": "zcking2026-cpu",
+    "signed_at_utc": "2026-12-10T14:26Z",
+    "commit_sha": "2d48cc80d8872d0f890bd3a076f26f02756b71d1",
+    "decision_package_ref": "docs/governance/WAVE3_FOUNDER_DECISION_PACKAGE.md",
+    "signed_decisions": [
+      "Q-10 (Option A)",
+      "Q-15 (Option A)",
+      "MVP-01 (Option A: oss-ai-infra-brief)",
+      "MVP-02 (Option A + Pre-M1 Hard Gate)",
+      "MVP-03 (Option A)",
+      "MVP-04 (Option A)"
+    ]
+  },
+  "blk_c01_status": "PENDING_PRE_M1_HARD_GATE (verified_whitelist_count = 0)",
+  "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
+  "verified_whitelist_count": 0,
+  "precedence_chain": [
+    {
+      "sequence": 1,
+      "role": "m1_offline_holdout",
+      "path": "docs/evaluation/m1-offline-holdout.v1.json",
+      "schema_version": "opc.eval.holdout.v1",
+      "jcs_sha256": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+      "depends_on": []
+    },
+    {
+      "sequence": 2,
+      "role": "q10_evaluation_protocol",
+      "path": "docs/evaluation/q10-evaluation-protocol.v1.json",
+      "schema_version": "opc.eval.protocol.v1",
+      "jcs_sha256": "f4f303bcb91db9130aef7c38eb8c5a346e9fc5b6fb97f5235adf0249279fd36f",
+      "depends_on": ["holdout_hash"]
+    },
+    {
+      "sequence": 3,
+      "role": "mvp04_rubric",
+      "path": "docs/evaluation/mvp04-rubric.v1.json",
+      "schema_version": "opc.eval.rubric.v1",
+      "jcs_sha256": "096d672dccb8803799929a47ed64c3ad5f6cf19f16f235265c0c95a49604a9d9",
+      "depends_on": ["holdout_hash", "protocol_hash"]
+    }
+  ],
+  "db_compatibility": {
+    "target_table": "opc.experiment",
+    "migration_anchor": "migrations/0003_m3_memory_capability_evolution.sql:948-962",
+    "service_anchor": "packages/evolution/src/execution-rag-and-experiments.ts:72,1943-1959",
+    "hash_regex": "^[0-9a-f]{64}$",
+    "max_allowed_regression_bps_bounds": [0, 10000]
+  },
+  "m1_g07_remaining_gate_notice": "BLK-E04b closes the evaluation protocol, M1 offline holdout, and frozen rubric half of M1-G07. Closing M1-G07 and M0 still remains BLOCKED until human Founder/Legal completes BLK-C01 physical ToS/license snapshot archival under docs/compliance/sources/<source_id>/ for all 5 signed MVP-02 sources under Pre-M1 Hard Gate."
+}

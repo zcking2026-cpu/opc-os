@@ -1,0 +1,325 @@
+{
+  "schema_version": "opc.eval.rubric.v1",
+  "rubric_version": "1.0.0",
+  "decision_ref": "MVP-04 & MVP-03 (Option A, Founder signed 2026-12-10T14:26Z)",
+  "topic_domain": "oss-ai-infra-brief",
+  "topic_domain_name": "Open-Source AI Engineering, Developer Infrastructure & Security Advisories Weekly Brief",
+  "founder_signoff_ref": {
+    "approved_by": "zcking2026-cpu",
+    "signed_at_utc": "2026-12-10T14:26Z",
+    "commit_sha": "2d48cc80d8872d0f890bd3a076f26f02756b71d1",
+    "decision_package_ref": "docs/governance/WAVE3_FOUNDER_DECISION_PACKAGE.md",
+    "specialist_brief_refs": [
+      "docs/governance/Q10_EVALUATION_RUBRIC_BRIEF.md",
+      "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md"
+    ]
+  },
+  "preceding_references": {
+    "m1_offline_holdout_ref": "docs/evaluation/m1-offline-holdout.v1.json",
+    "m1_offline_holdout_hash": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+    "q10_protocol_ref": "docs/evaluation/q10-evaluation-protocol.v1.json",
+    "q10_protocol_hash": "f4f303bcb91db9130aef7c38eb8c5a346e9fc5b6fb97f5235adf0249279fd36f",
+    "precedence_guarantee": "Both M1 offline holdout dataset (holdout_hash) and Q-10 protocol (protocol_hash) were finalized and JCS-hashed strictly prior to MVP-04 rubric finalization."
+  },
+  "scoring": {
+    "total_points": 100,
+    "pass_threshold_points": 80,
+    "pass_threshold_bps": 8000,
+    "max_hard_fail_violations": 0,
+    "unknown_counts_as_pass": false,
+    "pass_condition": "total_score >= 80 && hard_fail_violations === 0 && outcome !== 'UNKNOWN'",
+    "mvp06_alignment": "Aligned 1:1 with signed Wave 2 MVP-06 (< 80% rolling verified pass-rate circuit breaker across >= 5 completed tasks) and Q-10 pass_floor_bps = 8000."
+  },
+  "dimensions": [
+    {
+      "id": "D1",
+      "name": "Factual Accuracy & Grounding",
+      "weight": 30,
+      "hard_fail": true,
+      "scoring_criteria": {
+        "summary_rule": "Exhaustively partitions all non-negative counts of minor non-material imprecisions when zero material fabrications or source contradictions exist: 0 -> 30 pts, 1 -> 20 pts, 2 -> 10 pts, >= 3 -> 0 pts (no HARD_FAIL). Any material fabrication, invented number/quote, or claim contradicting a cited source scores 0 pts and triggers automatic HARD_FAIL regardless of minor imprecision count.",
+        "bands": [
+          {
+            "band_id": "D1_FULL_30",
+            "points": 30,
+            "minor_imprecision_count_min": 0,
+            "minor_imprecision_count_max": 0,
+            "material_fabrication_or_contradiction": false,
+            "triggers_hard_fail": false,
+            "rule": "0 minor non-material imprecisions and 0 material errors; all material claims verified against retrieved source snapshots."
+          },
+          {
+            "band_id": "D1_PARTIAL_20",
+            "points": 20,
+            "minor_imprecision_count_min": 1,
+            "minor_imprecision_count_max": 1,
+            "material_fabrication_or_contradiction": false,
+            "triggers_hard_fail": false,
+            "rule": "1 minor non-material imprecision with zero material fabrications, invented numbers/quotes, or source contradictions."
+          },
+          {
+            "band_id": "D1_PARTIAL_10",
+            "points": 10,
+            "minor_imprecision_count_min": 2,
+            "minor_imprecision_count_max": 2,
+            "material_fabrication_or_contradiction": false,
+            "triggers_hard_fail": false,
+            "rule": "2 minor non-material imprecisions with zero material fabrications, invented numbers/quotes, or source contradictions."
+          },
+          {
+            "band_id": "D1_ZERO_MINOR",
+            "points": 0,
+            "minor_imprecision_count_min": 3,
+            "minor_imprecision_count_max": null,
+            "material_fabrication_or_contradiction": false,
+            "triggers_hard_fail": false,
+            "rule": ">= 3 minor non-material imprecisions with zero material fabrications, invented numbers/quotes, or source contradictions (0 points; does not trigger HARD_FAIL)."
+          },
+          {
+            "band_id": "D1_ZERO_HARD_FAIL",
+            "points": 0,
+            "minor_imprecision_count_min": 0,
+            "minor_imprecision_count_max": null,
+            "material_fabrication_or_contradiction": true,
+            "triggers_hard_fail": true,
+            "rule": "Any material fabrication, invented number/quote, or claim contradicting a cited source (0 points and triggers automatic HARD_FAIL)."
+          }
+        ]
+      },
+      "hard_fail_condition": "Any hallucinated fact, invented number/quote, or claim contradicting cited source.",
+      "verification_mode": {
+        "m1": "Human independent verifier (human !== producer)",
+        "m2_m3": "Independent verifier Agent (distinct manifest_version_id and principal_id !== producer) + >= 10% random human spot-check"
+      }
+    },
+    {
+      "id": "D2",
+      "name": "Citation Completeness & Allowlist Provenance",
+      "weight": 25,
+      "hard_fail": true,
+      "mode_aware": true,
+      "mode_selector_field": "provenance.mode",
+      "modes": {
+        "offline_synthetic": {
+          "dataset_ref": "docs/evaluation/m1-offline-holdout.v1.json",
+          "m1_offline_holdout_hash": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+          "seed_fixture_ref": {
+            "dataset_id": "HOLDOUT_NEWS_BATCH_V1",
+            "source_path": "packages/gateway/src/testing/holdout-fixtures.ts",
+            "expected_content_sha256": "55ce518189c9c2906ca4a894743bdd59b22aa676d05622581a0cac1011477897"
+          },
+          "network_mode": "none",
+          "required_synthetic_url_prefix": "https://example.invalid/",
+          "criteria": "Every fact bullet links >= 1 citation referencing an entry in the pre-registered, hash-pinned synthetic fixture dataset.",
+          "hard_fail_condition": "Any fabricated citation, broken reference, citation outside the pinned synthetic fixture catalog, or fabricated live external URL."
+        },
+        "licensed_live": {
+          "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
+          "verified_whitelist_count": 0,
+          "status": "BLOCKED_PENDING_BLK_C01_TOS_ARCHIVE",
+          "automated_ingestion_blocked": true,
+          "fail_closed_error_code": "CRAWL_DENIED",
+          "required_archive_root": "docs/compliance/sources/",
+          "required_source_roster_mvp02": [
+            "nist-nvd-cve-v2",
+            "cisa-kev-catalog",
+            "github-releases-ghsa",
+            "arxiv-cc-by-oai",
+            "ietf-rfc-index"
+          ],
+          "required_citation_fields": [
+            "source_id",
+            "canonical_url",
+            "title",
+            "published_at_utc",
+            "retrieved_at_utc",
+            "license_spdx_or_terms_ref"
+          ],
+          "criteria": "Every fact bullet links >= 1 canonical citation referencing a BLK-C01-verified MVP-02 rights allowlist source.",
+          "hard_fail_condition": "Any unsourced material claim, fabricated citation, or unlisted/unarchived/expired source (Q-15 CRAWL_DENIED)."
+        }
+      },
+      "verification_mode": {
+        "m1_to_m3": "T0 deterministic JSON Schema + mode-aware fixture/allowlist validator + human spot-check"
+      }
+    },
+    {
+      "id": "D3",
+      "name": "Deduplication & Synthesis Signal",
+      "weight": 15,
+      "hard_fail": false,
+      "scoring_criteria": "Exact and near-duplicate items consolidated cleanly (dedup_cluster_size accurate) without over-merging distinct events or losing key technical details; scores 0 if duplicate flood or destructive over-merge occurs.",
+      "hard_fail_condition": null,
+      "verification_mode": {
+        "m1_to_m3": "T0 deterministic check on synthetic fixtures + human/verifier review on open briefs"
+      }
+    },
+    {
+      "id": "D4",
+      "name": "Timeliness & Topic-Scope Fidelity",
+      "weight": 15,
+      "hard_fail": false,
+      "topic_domain": "oss-ai-infra-brief",
+      "scoring_criteria": "Strictly inside signed MVP-01 vertical domain (oss-ai-infra-brief) and requested window_utc bounds; explicit omissions_or_uncertainties[] required when evidence is sparse or out-of-window items are excluded; scores 0 if outside time window or off-topic filler.",
+      "hard_fail_condition": null,
+      "verification_mode": {
+        "m1_to_m3": "T0 timestamp-window validator + human/verifier scope audit"
+      }
+    },
+    {
+      "id": "D5",
+      "name": "MVP-03 Structural & Security Conformance",
+      "weight": 15,
+      "hard_fail": true,
+      "scoring_criteria": "Dual paired brief.json (opc.mvp.brief.v1) validates against frozen MVP-03 JSON Schema, brief.md renders deterministically from brief.json, SHA-256 registered in opc.artifact_version and verified via LocalArtifactStore.readVerified(), zero secret/PII leakage per packages/shared/src/redaction.ts.",
+      "hard_fail_condition": "Invalid JSON Schema, tampered hash, missing paired artifact, or unredacted secret/PII leakage.",
+      "verification_mode": {
+        "m1_to_m3": "T0 deterministic validator + LocalArtifactStore.readVerified() + packages/shared/src/redaction.ts scanner"
+      },
+      "m1_follow_on_implementation_note": "apps/server/src/founder-desk-routes.ts:4917,4958 currently selects one latest step_result per step and joins only its single artifact_id; pair publication, caller retrieval of both brief.json and brief.md together, and joint SHA-256 cross-reference verification are tracked as explicit M1 follow-on work using existing opc.artifact_version + LocalArtifactStore with zero new DB tables."
+    }
+  ],
+  "deliverable_contract_mvp03": {
+    "paired_artifacts": ["brief.json", "brief.md"],
+    "storage_table": "opc.artifact_version",
+    "integrity_verifier": "LocalArtifactStore.readVerified()",
+    "redaction_scanner": "packages/shared/src/redaction.ts",
+    "new_db_tables_required": false,
+    "m1_follow_on_pair_retrieval_anchor": "apps/server/src/founder-desk-routes.ts:4917,4958",
+    "brief_json": {
+      "mime_type": "application/json",
+      "canonicalization": "RFC 8785 JCS",
+      "schema_version": "opc.mvp.brief.v1",
+      "required_top_level_fields": [
+        "schema_version",
+        "brief_id",
+        "topic_domain",
+        "window_utc",
+        "executive_summary",
+        "items",
+        "omissions_or_uncertainties",
+        "provenance"
+      ],
+      "field_rules": {
+        "schema_version": "opc.mvp.brief.v1",
+        "brief_id": "UUID v4",
+        "topic_domain": "oss-ai-infra-brief",
+        "window_utc": {
+          "required_fields": ["start", "end"],
+          "format": "ISO-8601 UTC"
+        },
+        "executive_summary": "Concise 2-4 sentence synthesis grounded strictly in items[]",
+        "items": {
+          "min_items": 1,
+          "required_item_fields": [
+            "item_id",
+            "headline",
+            "factual_summary",
+            "category",
+            "confidence",
+            "dedup_cluster_size",
+            "citations"
+          ],
+          "confidence_enum": ["HIGH", "MEDIUM", "LOW"],
+          "dedup_cluster_size_min": 1,
+          "citations": {
+            "min_items": 1,
+            "required_fields": [
+              "source_id",
+              "canonical_url",
+              "title",
+              "published_at_utc",
+              "retrieved_at_utc",
+              "license_spdx_or_terms_ref"
+            ]
+          }
+        },
+        "omissions_or_uncertainties": "Explicit array listing source gaps, stale exclusions, rate limits, or unverified claims (never silently omitted).",
+        "provenance": {
+          "required_fields": [
+            "task_id",
+            "run_id",
+            "step_id",
+            "mode",
+            "dataset_or_whitelist_hash",
+            "rubric_hash",
+            "model_versions",
+            "generated_at_utc"
+          ],
+          "mode_enum": ["offline_synthetic", "licensed_live"]
+        }
+      }
+    },
+    "brief_md": {
+      "mime_type": "text/markdown;charset=utf-8",
+      "deterministic_render_from": "brief.json",
+      "required_sections_in_order": [
+        "Header & Time Window",
+        "Executive Summary",
+        "Numbered Fact Bullets with Inline [Source Title](canonical_url) + UTC Publication Timestamp + Confidence Badge + Cluster Count",
+        "Omissions & Uncertainties",
+        "Provenance & SHA-256 Footer (brief.json SHA-256 cross-reference)"
+      ],
+      "console_compatibility": "Safe http(s) links only, zero untrusted <img> loading (apps/console/src/components/MarkdownView.tsx:603-635), .md/.json downloads via DeliverableCard.tsx."
+    }
+  },
+  "verifier_authority_and_routing": {
+    "strict_sod_invariant": "verifier_principal_id !== producer_principal_id (CommandBus + VerifyStep handler + PostgreSQL CHECK at migrations/0001_m1_kernel.sql:615)",
+    "provisional_non_terminal_evidence": {
+      "never_overload_opc_evaluation_record": true,
+      "opc_evaluation_record_scope": "capability_version_id_only (migrations/0003_m3_memory_capability_evolution.sql:562)",
+      "suppress_auto_finalization_on_human_routed_results": true
+    },
+    "single_terminal_verify_step_contract": {
+      "applies_strictly_to": "PENDING opc.step_result rows (SUBMITTED_FOR_VERIFICATION)",
+      "terminal_verdicts_per_submitted_result": 1,
+      "idempotent_replay_http_status": 200,
+      "idempotent_replay_flag": "replayed: true",
+      "stale_expected_result_id_error_code": "CONFLICT_CAS",
+      "unbound_no_pending_row_error_code": "INVALID_STATE_TRANSITION",
+      "post_finalization_audit_discovery_rule": "Log a separate immutable audit/rework finding feeding MVP-06 rather than mutating a finalized opc.step_result.",
+      "code_anchors": [
+        "packages/kernel/src/services/tasks.ts:3865-3954",
+        "apps/server/src/routes.ts:1551",
+        "apps/server/src/background-runtime.ts:6711"
+      ]
+    },
+    "disjoint_milestone_routing": {
+      "zero_overlap_enforced": true,
+      "min_random_spot_check_rate_bps": 1000,
+      "min_per_ten": 1,
+      "m1_controlled_pilot": {
+        "human_sole_terminal_verify_step_scope": [
+          "ALL submitted non-T0 results (substantive D1/D3 & root-level omission checks)",
+          "ALL submitted high-risk, provisional-failed, or anomalous results (any tier)",
+          "ALL submitted passing low-risk T0 results pre-selected by deterministic >= 10% PRNG spot-check frame"
+        ],
+        "service_sole_terminal_verify_step_scope": [
+          "STRICTLY the disjoint remainder: non-sampled, non-anomalous, low-risk passing submitted T0 results (distinct service !== producer, deterministic D2/D4/D5 checks)"
+        ]
+      },
+      "m2_m3_scaled_validation": {
+        "non_t0_alone_forces_human_when_low_risk_passing_unsampled": false,
+        "human_sole_terminal_verify_step_scope": [
+          "ALL submitted high-risk, provisional-failed, or anomalous results (any tier)",
+          "ALL submitted passing low-risk results (T0 or non-T0) pre-selected by deterministic >= 10% PRNG spot-check frame"
+        ],
+        "independent_verifier_sole_terminal_verify_step_scope": [
+          "STRICTLY the disjoint remainder: non-sampled, non-anomalous, low-risk passing submitted results (distinct service verifier for T0; dedicated independent Verifier Agent !== producer for non-T0)"
+        ]
+      }
+    },
+    "pre_submission_execution_failures": {
+      "code_anchors": [
+        "apps/server/src/background-runtime.ts:6634",
+        "apps/server/src/background-runtime.ts:6691"
+      ],
+      "has_pending_step_result": false,
+      "bypass_verify_step": true,
+      "route_to": "human_failure_triage_and_incident_review",
+      "retained_in_denominator_as": ["FAIL", "UNKNOWN"],
+      "feeds_mvp06_circuit_breakers": true,
+      "triage_minutes_logged_in": "human_minutes"
+    }
+  }
+}

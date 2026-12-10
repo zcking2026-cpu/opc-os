@@ -3062,11 +3062,10 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     });
   });
 
-  it('7. Governance Matrix Embedded Snapshot Integrity & Internal Consistency Check (F-006): verifies embedded v4.0.0 YAML digest, pinned external provenance tuple, 44/44 operation parity, 13/28/0/3 status rollups, and 13-for-13 Section 6.1 reconciliation', () => {
-    // Scope boundary: this offline workspace check verifies the integrity of the embedded YAML
-    // snapshot in Section 7 and its internal consistency with Sections 1, 4, 5, and 6.1. It does
-    // NOT authenticate the external out-of-repo Founder design archive (.zip) or FILE_MANIFEST.json
-    // bytes; holders of the external archive can verify those digests independently via Section 7.
+  it('7. Governance Matrix Embedded Snapshot Integrity & Internal Consistency Check (F-006): verifies embedded v4.0.0 YAML digest, pinned external provenance tuple, 44/44 operation parity, 14/27/0/3 status rollups, and 14-for-14 Section 6.1 reconciliation', () => {
+    // Scope boundary: this offline workspace check verifies the integrity of the embedded YAML snapshot
+    // in Section 7 and its internal consistency with Sections 1, 4, 5, and 6.1. It does NOT authenticate
+    // the external out-of-repo Founder design archive (.zip) or FILE_MANIFEST.json bytes (see Section 7).
     const auditDocPath = resolve(process.cwd(), 'docs/governance/API_AUTHORIZATION_MATRIX_AUDIT.md');
     const testFilePath = resolve(process.cwd(), 'tests/integration/batch5-api-auth-matrix.test.ts');
     const doc = readFileSync(auditDocPath, 'utf8');
@@ -3153,6 +3152,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     const expectedVerifiedOps = [
       'ApproveAction',
       'CompileManifest',
+      'CreateTask',
       'ProposeBlueprint',
       'ProposeMemory',
       'ReadEvents',
@@ -3165,9 +3165,9 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
       'TransitionTask',
       'VerifyStep',
     ];
-    expect(byStatus.VERIFIED).toHaveLength(13);
+    expect(byStatus.VERIFIED).toHaveLength(14);
     expect([...byStatus.VERIFIED].sort()).toEqual(expectedVerifiedOps);
-    expect(byStatus.PARTIAL).toHaveLength(28);
+    expect(byStatus.PARTIAL).toHaveLength(27);
     expect(byStatus.BLOCKED).toHaveLength(0);
     expect(byStatus.NOT_STARTED).toHaveLength(3);
     expect([...byStatus.NOT_STARTED].sort()).toEqual([
@@ -3177,8 +3177,8 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     ]);
     expect(byStatus.PARTIAL).toContain('RearmCompany');
     expect(byStatus.VERIFIED).not.toContain('RearmCompany');
-    expect(byStatus.PARTIAL).toContain('CreateTask');
-    expect(byStatus.VERIFIED).not.toContain('CreateTask');
+    expect(byStatus.VERIFIED).toContain('CreateTask');
+    expect(byStatus.PARTIAL).not.toContain('CreateTask');
 
     // 5. Parse Section 1 rollup counts & operation lists and assert exact match with Section 5
     const sec1Start = doc.indexOf('## 1.');
@@ -3217,7 +3217,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
     expect(totalMatch).not.toBeNull();
     expect(Number.parseInt(totalMatch![1]!, 10)).toBe(44);
 
-    // 6. Parse Section 6.1 VERIFIED reconciliation table and assert exact 13-for-13 match & valid test line ranges
+    // 6. Parse Section 6.1 VERIFIED reconciliation table and assert exact 14-for-14 match & valid test line ranges
     const sec61Start = doc.indexOf('### 6.1');
     expect(sec61Start).toBeGreaterThan(sec6Start);
     const sec61 = doc.slice(sec61Start, sec7Start);
@@ -3241,7 +3241,7 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
         );
       }
     }
-    expect(reconciledIndices).toEqual(Array.from({ length: 13 }, (_, idx) => idx + 1));
+    expect(reconciledIndices).toEqual(Array.from({ length: 14 }, (_, idx) => idx + 1));
     expect(reconciledOps).toHaveLength(byStatus.VERIFIED.length);
     expect([...reconciledOps].sort()).toEqual([...byStatus.VERIFIED].sort());
   });
@@ -7840,6 +7840,417 @@ describe('Batch 5D: 44-Entry API Authorization Matrix Real-Code PG16 Verificatio
         } finally {
           await mediaApp.close();
           rmSync(mediaTempDir, { recursive: true, force: true });
+        }
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('13. BLK-E02 CreateTask HTTP 400 Caller-Supplied ID Strip Parity & Server-Minted UUIDs (ADR-0044 Stage 1): rejects foreign and absent taskId/stepId with byte-identical 400 VALIDATION_ERROR (zero 409 CONFLICT_CAS oracle) and succeeds 201 when omitted', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'BLK-E02 CreateTask Tenant Alpha',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'blke02-t13-boot-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'BLK-E02 CreateTask Tenant Beta',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'blke02-t13-boot-b',
+      });
+
+      const foreignTask = await createTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'blke02-t13-foreign-task-b',
+        title: 'Tenant B Existing Task',
+        steps: [{ stepKey: 's1', title: 'Foreign Step', executionTier: 'T1' }],
+      });
+      const foreignTaskId = foreignTask.result.taskId;
+      const foreignStepId = foreignTask.result.steps[0]!.stepId;
+      const absentUuid = randomUUID();
+
+      const app = createOpcServer({ pool, bus });
+      await app.ready();
+      try {
+        // 13a. Foreign existing taskId vs absent random taskId -> byte-identical 400 VALIDATION_ERROR (zero 409 oracle)
+        const foreignTaskIdRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            taskId: foreignTaskId,
+            title: 'Forged Foreign Task ID Probe',
+            steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-t13-forged-task-f',
+          },
+        });
+        const absentTaskIdRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            taskId: absentUuid,
+            title: 'Forged Absent Task ID Probe',
+            steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T1' }],
+            idempotencyKey: 'blke02-t13-forged-task-a',
+          },
+        });
+        expect(foreignTaskIdRes.statusCode).toBe(400);
+        expect(absentTaskIdRes.statusCode).toBe(400);
+        expect(foreignTaskIdRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        expect(foreignTaskIdRes.body).toBe(absentTaskIdRes.body);
+        expect(foreignTaskIdRes.json()).toEqual(absentTaskIdRes.json());
+
+        // 13b. Foreign existing stepId vs absent random stepId in steps[0] -> byte-identical 400 VALIDATION_ERROR (zero 409 oracle)
+        const foreignStepIdRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Forged Foreign Step ID Probe',
+            steps: [
+              {
+                stepId: foreignStepId,
+                stepKey: 's1',
+                title: 'Step 1',
+                executionTier: 'T1',
+              },
+            ],
+            idempotencyKey: 'blke02-t13-forged-step-f',
+          },
+        });
+        const absentStepIdRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Forged Absent Step ID Probe',
+            steps: [
+              {
+                stepId: absentUuid,
+                stepKey: 's1',
+                title: 'Step 1',
+                executionTier: 'T1',
+              },
+            ],
+            idempotencyKey: 'blke02-t13-forged-step-a',
+          },
+        });
+        expect(foreignStepIdRes.statusCode).toBe(400);
+        expect(absentStepIdRes.statusCode).toBe(400);
+        expect(foreignStepIdRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        expect(foreignStepIdRes.body).toBe(absentStepIdRes.body);
+        expect(foreignStepIdRes.json()).toEqual(absentStepIdRes.json());
+
+        // 13c. Omitting both body idempotencyKey and Idempotency-Key header returns 400 VALIDATION_ERROR
+        const missingIdemKeyRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            title: 'Missing Idempotency Key Task',
+            steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T1' }],
+          },
+        });
+        expect(missingIdemKeyRes.statusCode).toBe(400);
+        expect(missingIdemKeyRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        // 13d. Valid POST /api/tasks without taskId/stepId succeeds (201) with server-minted UUIDs,
+        // and idempotent replay returns 200 with the same taskId (body idempotencyKey, header Idempotency-Key, and body-over-header precedence)
+        const validPayloadBase = {
+          title: 'Server-Minted UUID Task',
+          goal: 'Confirm BLK-E02 server-side UUID minting on POST /api/tasks',
+          steps: [
+            { stepKey: 's1', title: 'Step 1', executionTier: 'T1' },
+            { stepKey: 's2', title: 'Step 2', executionTier: 'T1', dependsOnStepKeys: ['s1'] },
+          ],
+        };
+        const validCreateRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            ...validPayloadBase,
+            idempotencyKey: 'blke02-t13-valid-create',
+          },
+        });
+        expect(validCreateRes.statusCode).toBe(201);
+        const created = validCreateRes.json() as {
+          taskId: string;
+          companyId: string;
+          status: string;
+          replayed: boolean;
+          steps: Array<{ stepId: string; stepKey: string }>;
+        };
+        const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        expect(created.companyId).toBe(companyA.companyId);
+        expect(created.status).toBe('DRAFT');
+        expect(created.replayed).toBe(false);
+        expect(created.taskId).toMatch(uuidPattern);
+        expect(created.steps).toHaveLength(2);
+        expect(created.steps[0]!.stepId).toMatch(uuidPattern);
+        expect(created.steps[1]!.stepId).toMatch(uuidPattern);
+        expect(created.steps[0]!.stepId).not.toBe(created.steps[1]!.stepId);
+
+        const replayBodyRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            ...validPayloadBase,
+            idempotencyKey: 'blke02-t13-valid-create',
+          },
+        });
+        expect(replayBodyRes.statusCode).toBe(200);
+        const replayedBody = replayBodyRes.json() as { taskId: string; replayed: boolean };
+        expect(replayedBody.taskId).toBe(created.taskId);
+        expect(replayedBody.replayed).toBe(true);
+
+        const replayHeaderRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: {
+            authorization: `Bearer ${companyA.founderToken!}`,
+            'idempotency-key': 'blke02-t13-valid-create',
+          },
+          payload: validPayloadBase,
+        });
+        expect(replayHeaderRes.statusCode).toBe(200);
+        const replayedHeader = replayHeaderRes.json() as { taskId: string; replayed: boolean };
+        expect(replayedHeader.taskId).toBe(created.taskId);
+        expect(replayedHeader.replayed).toBe(true);
+
+        const replayBodyPrecedenceRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: {
+            authorization: `Bearer ${companyA.founderToken!}`,
+            'idempotency-key': 'blke02-t13-ignored-header-key',
+          },
+          payload: {
+            ...validPayloadBase,
+            idempotencyKey: 'blke02-t13-valid-create',
+          },
+        });
+        expect(replayBodyPrecedenceRes.statusCode).toBe(200);
+        const replayedPrecedence = replayBodyPrecedenceRes.json() as {
+          taskId: string;
+          replayed: boolean;
+        };
+        expect(replayedPrecedence.taskId).toBe(created.taskId);
+        expect(replayedPrecedence.replayed).toBe(true);
+
+        // 13e. Non-HTTP internal kernel callers retaining explicit taskId/stepId still fail cleanly with CONFLICT_CAS (never raw 500)
+        await expectOpcErrorCode(
+          createTask(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            idempotencyKey: 'blke02-t13-internal-dup-task',
+            taskId: foreignTaskId,
+            title: 'Internal Kernel Explicit Dup Task',
+            steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T1' }],
+          }),
+          'CONFLICT_CAS',
+        );
+        await expectOpcErrorCode(
+          createTask(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            idempotencyKey: 'blke02-t13-internal-dup-step',
+            title: 'Internal Kernel Explicit Dup Step',
+            steps: [{ stepId: foreignStepId, stepKey: 's1', title: 'Step 1', executionTier: 'T1' }],
+          }),
+          'CONFLICT_CAS',
+        );
+
+        // 13f. Real PostgreSQL SQLSTATE 23505 inside SAVEPOINT opc_create_task_ids retry loop (on opc.step AFTER opc.task succeeds):
+        // Uses a temporary BEFORE INSERT ON opc.step trigger + non-transactional sequence (so hit counter survives ROLLBACK TO SAVEPOINT)
+        const countCompanyTaskGraph = async (): Promise<{
+          readonly tasks: number;
+          readonly steps: number;
+          readonly deps: number;
+        }> => {
+          const res = await pool.query<{
+            readonly task_cnt: string;
+            readonly step_cnt: string;
+            readonly dep_cnt: string;
+          }>(
+            `SELECT
+               (SELECT COUNT(*)::text FROM opc.task WHERE company_id = $1) AS task_cnt,
+               (SELECT COUNT(*)::text FROM opc.step WHERE company_id = $1) AS step_cnt,
+               (SELECT COUNT(*)::text FROM opc.step_dependency WHERE company_id = $1) AS dep_cnt`,
+            [companyA.companyId],
+          );
+          const row = res.rows[0]!;
+          return {
+            tasks: Number.parseInt(row.task_cnt, 10),
+            steps: Number.parseInt(row.step_cnt, 10),
+            deps: Number.parseInt(row.dep_cnt, 10),
+          };
+        };
+
+        await pool.query(`
+          CREATE TABLE opc._test_blke02_step_collision_cfg (
+            id integer PRIMARY KEY,
+            target_company_id uuid NOT NULL,
+            collision_step_id uuid NOT NULL,
+            fail_count integer NOT NULL
+          )
+        `);
+        await pool.query(`
+          CREATE SEQUENCE opc._test_blke02_step_collision_seq START WITH 1 INCREMENT BY 1
+        `);
+        await pool.query(`
+          CREATE OR REPLACE FUNCTION opc._test_blke02_force_step_collision()
+          RETURNS TRIGGER AS $$
+          DECLARE
+            cfg RECORD;
+            hit_num bigint;
+          BEGIN
+            SELECT target_company_id, collision_step_id, fail_count
+              INTO cfg
+              FROM opc._test_blke02_step_collision_cfg
+             WHERE id = 1;
+            IF FOUND THEN
+              IF NEW.company_id = cfg.target_company_id AND NEW.step_key = 's1' THEN
+                IF NOT EXISTS (
+                  SELECT 1 FROM opc.task WHERE company_id = NEW.company_id AND id = NEW.task_id
+                ) THEN
+                  RAISE EXCEPTION 'Expected parent opc.task row to exist before step collision';
+                END IF;
+                hit_num := nextval('opc._test_blke02_step_collision_seq');
+                IF hit_num <= cfg.fail_count THEN
+                  NEW.id := cfg.collision_step_id;
+                END IF;
+              END IF;
+            END IF;
+            RETURN NEW;
+          END;
+          $$ LANGUAGE plpgsql
+        `);
+        await pool.query(`
+          CREATE TRIGGER trg_test_blke02_force_step_collision
+            BEFORE INSERT ON opc.step
+            FOR EACH ROW
+            EXECUTE FUNCTION opc._test_blke02_force_step_collision()
+        `);
+
+        try {
+          // 13f(i). Single collision on attempt 1 -> SAVEPOINT opc_create_task_ids rolls back attempt 1 opc.task, retries, succeeds on attempt 2 with exact 1 task + complete DAG
+          const countsBeforeRetry = await countCompanyTaskGraph();
+          await pool.query(
+            `INSERT INTO opc._test_blke02_step_collision_cfg (id, target_company_id, collision_step_id, fail_count)
+             VALUES (1, $1, $2, 1)
+             ON CONFLICT (id) DO UPDATE
+               SET target_company_id = EXCLUDED.target_company_id,
+                   collision_step_id = EXCLUDED.collision_step_id,
+                   fail_count = EXCLUDED.fail_count`,
+            [companyA.companyId, foreignStepId],
+          );
+          await pool.query(`SELECT setval('opc._test_blke02_step_collision_seq', 1, false)`);
+
+          const retrySuccess = await createTask(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            idempotencyKey: 'blke02-t13-savepoint-retry-1',
+            title: 'Savepoint Retry Recovered Task',
+            steps: [
+              { stepKey: 's1', title: 'Step 1', executionTier: 'T1' },
+              { stepKey: 's2', title: 'Step 2', executionTier: 'T1', dependsOnStepKeys: ['s1'] },
+            ],
+          });
+          expect(retrySuccess.replayed).toBe(false);
+          expect(retrySuccess.result.taskId).toMatch(uuidPattern);
+          expect(retrySuccess.result.steps).toHaveLength(2);
+          const recoveredStep1 = retrySuccess.result.steps.find((s) => s.stepKey === 's1')!;
+          const recoveredStep2 = retrySuccess.result.steps.find((s) => s.stepKey === 's2')!;
+          expect(recoveredStep1.stepId).not.toBe(foreignStepId);
+          expect(recoveredStep2.stepId).not.toBe(foreignStepId);
+
+          const seqAfterRetry = (
+            await pool.query<{ readonly last_value: string; readonly is_called: boolean }>(
+              `SELECT last_value::text, is_called FROM opc._test_blke02_step_collision_seq`,
+            )
+          ).rows[0]!;
+          expect(seqAfterRetry.is_called).toBe(true);
+          expect(Number.parseInt(seqAfterRetry.last_value, 10)).toBe(2);
+
+          const countsAfterRetry = await countCompanyTaskGraph();
+          expect(countsAfterRetry.tasks).toBe(countsBeforeRetry.tasks + 1);
+          expect(countsAfterRetry.steps).toBe(countsBeforeRetry.steps + 2);
+          expect(countsAfterRetry.deps).toBe(countsBeforeRetry.deps + 1);
+
+          const committedDeps = await pool.query<{
+            readonly step_id: string;
+            readonly depends_on_step_id: string;
+          }>(
+            `SELECT step_id, depends_on_step_id
+             FROM opc.step_dependency
+             WHERE company_id = $1 AND task_id = $2`,
+            [companyA.companyId, retrySuccess.result.taskId],
+          );
+          expect(committedDeps.rows).toEqual([
+            {
+              step_id: recoveredStep2.stepId,
+              depends_on_step_id: recoveredStep1.stepId,
+            },
+          ]);
+
+          // 13f(ii). Collisions across all retry attempts (1 initial + 3 retries = 4 attempts) -> rejects with CONFLICT_CAS and commits zero partial rows
+          const countsBeforeExhaust = await countCompanyTaskGraph();
+          await pool.query(
+            `UPDATE opc._test_blke02_step_collision_cfg SET fail_count = 4 WHERE id = 1`,
+          );
+          await pool.query(`SELECT setval('opc._test_blke02_step_collision_seq', 1, false)`);
+
+          const exhaustErr = await expectOpcErrorCode(
+            createTask(bus, {
+              companyId: companyA.companyId,
+              actorPrincipalId: companyA.founderPrincipalId,
+              idempotencyKey: 'blke02-t13-savepoint-exhaust',
+              title: 'Savepoint Exhausted Task',
+              steps: [
+                { stepKey: 's1', title: 'Step 1', executionTier: 'T1' },
+                { stepKey: 's2', title: 'Step 2', executionTier: 'T1', dependsOnStepKeys: ['s1'] },
+              ],
+            }),
+            'CONFLICT_CAS',
+          );
+          expect(exhaustErr.message).toContain(
+            'Failed to allocate unique task or step identifiers after retries',
+          );
+
+          const seqAfterExhaust = (
+            await pool.query<{ readonly last_value: string; readonly is_called: boolean }>(
+              `SELECT last_value::text, is_called FROM opc._test_blke02_step_collision_seq`,
+            )
+          ).rows[0]!;
+          expect(seqAfterExhaust.is_called).toBe(true);
+          expect(Number.parseInt(seqAfterExhaust.last_value, 10)).toBe(4);
+
+          const countsAfterExhaust = await countCompanyTaskGraph();
+          expect(countsAfterExhaust).toEqual(countsBeforeExhaust);
+          const exhaustedTaskRows = await pool.query<{ readonly cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM opc.task
+             WHERE company_id = $1 AND title = 'Savepoint Exhausted Task'`,
+            [companyA.companyId],
+          );
+          expect(Number.parseInt(exhaustedTaskRows.rows[0]!.cnt, 10)).toBe(0);
+        } finally {
+          await pool.query(
+            `DROP TRIGGER IF EXISTS trg_test_blke02_force_step_collision ON opc.step`,
+          );
+          await pool.query(
+            `DROP FUNCTION IF EXISTS opc._test_blke02_force_step_collision()`,
+          );
+          await pool.query(`DROP SEQUENCE IF EXISTS opc._test_blke02_step_collision_seq`);
+          await pool.query(`DROP TABLE IF EXISTS opc._test_blke02_step_collision_cfg`);
         }
       } finally {
         await app.close();

@@ -715,4 +715,268 @@ describe('DockerSandboxRunner media I/O & positive container-death confirmation'
 
     expect(onBinaryOutput).not.toHaveBeenCalled();
   });
+
+  it('rejects non-"none" networkMode, image flag smuggling, and out-of-range resource bounds pre-launch without invoking spawn', async () => {
+    const runner = new DockerSandboxRunner();
+
+    // Reject every non-'none' networkMode before spawning Docker
+    for (const badNetworkMode of ['restricted', 'host', 'bridge', '--network=host']) {
+      await expect(
+        runner.run({
+          runId: 'bad-net-mode',
+          networkMode: badNetworkMode as never,
+          timeoutMs: 1_000,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+
+    // Reject image flag smuggling (leading '-' or whitespace/option injection)
+    for (const badImage of ['--network=host', '-v', '--privileged', 'python:3.11 --privileged', '']) {
+      await expect(
+        runner.run({
+          runId: 'bad-image-flag',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          image: badImage,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+
+    // Reject out-of-range memoryMb ([16, 16384] integer)
+    for (const badMemoryMb of [0, -1, 15, 16_385, 128.5, Number.NaN]) {
+      await expect(
+        runner.run({
+          runId: 'bad-mem',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          memoryMb: badMemoryMb,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+
+    // Reject out-of-range cpus ((0, 64] finite)
+    for (const badCpus of [0, -0.5, 64.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        runner.run({
+          runId: 'bad-cpus',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          cpus: badCpus,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+
+    // Reject out-of-range pidsLimit ([1, 4096] integer)
+    for (const badPids of [0, -1, 4_097, 32.5, Number.NaN]) {
+      await expect(
+        runner.run({
+          runId: 'bad-pids',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          pidsLimit: badPids,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+
+    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+    expect(childProcessMocks.execFileCustom).not.toHaveBeenCalled();
+  });
+
+  it('strips host secret env vars from Docker CLI subprocess env (spawn and execFile) via buildCleanHostEnv', async () => {
+    const canaryKeys = [
+      'OPENAI_API_KEY',
+      'OPC_MODEL_API_KEY',
+      'DATABASE_URL',
+      'OPC_API_TOKEN',
+      'AWS_SECRET_ACCESS_KEY',
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const key of canaryKeys) {
+      saved.set(key, process.env[key]);
+      process.env[key] = `canary-secret-for-${key}`;
+    }
+
+    const observedSpawnEnvs: Array<Record<string, string | undefined>> = [];
+    const observedExecFileEnvs: Array<Record<string, string | undefined>> = [];
+
+    try {
+      childProcessMocks.spawn.mockImplementation(
+        (_bin: string, _args: string[], options?: { env?: Record<string, string | undefined> }) => {
+          observedSpawnEnvs.push({ ...(options?.env ?? {}) });
+          const child = createFakeChildProcess();
+          queueMicrotask(() => child.emit('close', 0));
+          return child;
+        },
+      );
+      childProcessMocks.execFileCustom.mockImplementation(
+        async (_bin: string, _args: string[], options?: { env?: Record<string, string | undefined> }) => {
+          observedExecFileEnvs.push({ ...(options?.env ?? {}) });
+          return { stdout: '', stderr: '' };
+        },
+      );
+
+      const runner = new DockerSandboxRunner();
+      const result = await runner.run({
+        runId: 'clean-host-env',
+        networkMode: 'none',
+        timeoutMs: 5_000,
+        command: ['echo', 'hi'],
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(observedSpawnEnvs.length).toBeGreaterThanOrEqual(1);
+      expect(observedExecFileEnvs.length).toBeGreaterThanOrEqual(1);
+
+      for (const envObj of [...observedSpawnEnvs, ...observedExecFileEnvs]) {
+        const upperKeys = new Set(Object.keys(envObj).map((k) => k.toUpperCase()));
+        for (const secretKey of canaryKeys) {
+          expect(upperKeys.has(secretKey)).toBe(false);
+        }
+        expect(JSON.stringify(envObj)).not.toContain('canary-secret-for-');
+        expect(upperKeys.has('PATH')).toBe(true);
+      }
+    } finally {
+      for (const [key, prev] of saved.entries()) {
+        if (prev === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = prev;
+        }
+      }
+    }
+  });
+
+  it('rejects path traversal, forbidden segments, null bytes, and /output symlink escapes on both outputFilePaths and binaryOutputFilePaths', async () => {
+    const runner = new DockerSandboxRunner();
+    const invalidPaths = ['../escape', '/etc/passwd', '__proto__', 'constructor', 'a\0b'];
+
+    for (const badPath of invalidPaths) {
+      const badInputFiles: Record<string, string> = {};
+      Object.defineProperty(badInputFiles, badPath, {
+        value: 'payload',
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+
+      await expect(
+        runner.run({
+          runId: 'bad-input-path',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          inputFiles: badInputFiles,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+
+      await expect(
+        runner.run({
+          runId: 'bad-text-output-path',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          outputFilePaths: [badPath],
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+
+      await expect(
+        runner.run({
+          runId: 'bad-binary-output-path',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          binaryOutputFilePaths: [badPath],
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+
+    // Symlink escape rejection on BOTH outputFilePaths and binaryOutputFilePaths
+    const outsideDir = await makeTempDir('opc-sbx-escape-target-');
+    const outsideSecretFile = join(outsideDir, 'secret.bin');
+    await writeFile(outsideSecretFile, Buffer.from('HOST_SECRET_BYTES'));
+
+    childProcessMocks.execFileCustom.mockResolvedValue({ stdout: '', stderr: '' });
+
+    // Directory symlink escape on binaryOutputFilePaths ('junction' works unprivileged on Windows)
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      const outputDir = extractMountHostDir(args, ':/output:rw');
+      symlinkSync(
+        outsideDir,
+        join(outputDir, 'dirlink'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      const child = createFakeChildProcess();
+      queueMicrotask(() => child.emit('close', 0));
+      return child;
+    });
+
+    const onBinaryOutput = vi.fn(async () => undefined);
+    await expect(
+      runner.run({
+        runId: 'binary-dir-symlink-escape',
+        networkMode: 'none',
+        timeoutMs: 5_000,
+        binaryOutputFilePaths: ['dirlink/secret.bin'],
+        onBinaryOutput,
+        command: ['echo', 'hi'],
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+    });
+    expect(onBinaryOutput).not.toHaveBeenCalled();
+
+    // Directory symlink escape on text outputFilePaths
+    await expect(
+      runner.run({
+        runId: 'text-dir-symlink-escape',
+        networkMode: 'none',
+        timeoutMs: 5_000,
+        outputFilePaths: ['dirlink/secret.bin'],
+        command: ['echo', 'hi'],
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+    });
+
+    // File symlink escape on binaryOutputFilePaths when OS allows file symlinks
+    const probeLinkPath = join(outsideDir, 'probe-file-link.bin');
+    let canCreateFileSymlink = false;
+    try {
+      await symlink(outsideSecretFile, probeLinkPath, 'file');
+      canCreateFileSymlink = true;
+    } catch {
+      canCreateFileSymlink = false;
+    }
+    if (canCreateFileSymlink) {
+      childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+        const outputDir = extractMountHostDir(args, ':/output:rw');
+        symlinkSync(outsideSecretFile, join(outputDir, 'filelink.bin'), 'file');
+        const child = createFakeChildProcess();
+        queueMicrotask(() => child.emit('close', 0));
+        return child;
+      });
+      await expect(
+        runner.run({
+          runId: 'binary-file-symlink-escape',
+          networkMode: 'none',
+          timeoutMs: 5_000,
+          binaryOutputFilePaths: ['filelink.bin'],
+          onBinaryOutput,
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+      });
+      expect(onBinaryOutput).not.toHaveBeenCalled();
+    }
+  });
 });

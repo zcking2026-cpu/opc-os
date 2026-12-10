@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RequestTicketState } from '@opc/domain';
 import {
   HttpModelGateway,
@@ -4623,5 +4623,272 @@ describe('AgentHarness', () => {
       expect(cancelAttempted).toBe(1);
       expect(getInvokeCount()).toBe(0);
     }
+  });
+
+  it('blocks unattended prepare_action with VALIDATION_ERROR without calling kernel.prepareAction when blockUnconfiguredOutboundDispatch is true and actionAdapter is undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-block-unattended-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    let prepareActionCalls = 0;
+    const spiedKernel: RuntimeKernelPort = {
+      ...kernel,
+      async prepareAction(input) {
+        prepareActionCalls += 1;
+        return await kernel.prepareAction(input);
+      },
+    };
+
+    const modelGateway = new MockModelProvider({
+      scriptedResponses: [
+        {
+          chunks: [
+            JSON.stringify({
+              type: 'prepare_action',
+              capabilityRef: 'webhook.dispatch',
+              businessKey: 'bk-unattended-blocked',
+              params: { url: 'https://example.test/hook' },
+            }),
+          ],
+        },
+      ],
+    });
+
+    await expect(
+      new AgentHarness({
+        kernel: spiedKernel,
+        modelGateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        unattendedActionCapabilities: ['webhook.dispatch'],
+        blockUnconfiguredOutboundDispatch: true,
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+      message: expect.stringMatching(/External action adapter is not configured/),
+    });
+
+    expect(prepareActionCalls).toBe(0);
+    expect(state.preparedActions).toHaveLength(0);
+    expect(state.submittedResults).toHaveLength(0);
+  });
+
+  it('blocks resuming an already-approved (PREPARED+ACTIVE or AUTHORIZED+ACTIVE) outbound action without actionAdapter when blockUnconfiguredOutboundDispatch is true', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-block-approved-resume-'));
+    tempDirs.push(dir);
+
+    for (const intentStatus of ['PREPARED', 'AUTHORIZED'] as const) {
+      const base = createInMemoryKernel({ executionTier: 'T2' });
+      const aid = actionId(randomUUID());
+      const apid = approvalId(randomUUID());
+
+      base.state.checkpoints.push({
+        checkpointId: randomUUID(),
+        taskId: base.state.taskId,
+        stepId: base.state.stepId,
+        runId: runId(randomUUID()),
+        leaseId: leaseId(randomUUID()),
+        seqNo: '1',
+        payload: {
+          schemaVersion: 1,
+          iteration: 1,
+          workingState: { stepInput: base.state.stepInput },
+          evidenceRefs: [],
+          episodicHistory: [],
+          completedActionKeys: {
+            [`email.send:bk-approved-${intentStatus}`]: {
+              actionIntentId: aid,
+              approvalId: apid,
+              status: intentStatus,
+              requiresApproval: true,
+            },
+          },
+          loopDetectorState: new LoopDetector().exportState(),
+          totalModelCostMicroUsd: '0',
+          totalToolCostMicroUsd: '0',
+          modelCalls: 1,
+          pendingQuotaTicketId: null,
+          submittedArtifact: null,
+          checkpointSeq: 1,
+          slotSeq: 1,
+          heartbeatSeq: 0,
+        },
+        artifactId: null,
+        createdAt: new Date().toISOString(),
+      });
+
+      const commitAction = vi.fn(
+        async (_input: KernelCommitActionInput): Promise<KernelCommitActionResult> => {
+          throw new Error('commitAction must not be called when actionAdapter is undefined');
+        },
+      );
+      const markAttemptHandoff = vi.fn(
+        async (
+          _input: KernelMarkAttemptHandoffInput,
+        ): Promise<KernelMarkAttemptHandoffResult> => {
+          throw new Error('markAttemptHandoff must not be called when actionAdapter is undefined');
+        },
+      );
+      const recordAttemptOutcome = vi.fn(
+        async (
+          _input: KernelRecordAttemptOutcomeInput,
+        ): Promise<KernelRecordAttemptOutcomeResult> => {
+          throw new Error('recordAttemptOutcome must not be called when actionAdapter is undefined');
+        },
+      );
+
+      const kernelWithApprovedIntent: RuntimeKernelPort = {
+        ...base.kernel,
+        async getActionIntent() {
+          return {
+            actionIntentId: aid,
+            capabilityRef: 'email.send',
+            businessKey: `bk-approved-${intentStatus}`,
+            params: { to: 'ops@example.test' },
+            status: intentStatus,
+            requiresApproval: true,
+            latestApprovalId: apid,
+            latestApprovalStatus: 'ACTIVE',
+            attempts: [],
+          };
+        },
+        commitAction,
+        markAttemptHandoff,
+        recordAttemptOutcome,
+      };
+
+      const modelGateway = new MockModelProvider({
+        scriptedResponses: [
+          { chunks: [JSON.stringify({ type: 'complete', outputText: 'must not run', summary: 'No' })] },
+        ],
+      });
+
+      await expect(
+        new AgentHarness({
+          kernel: kernelWithApprovedIntent,
+          modelGateway,
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+          blockUnconfiguredOutboundDispatch: true,
+        }).executeStep({
+          companyId: base.state.companyId,
+          actorPrincipalId: principalId(randomUUID()),
+          stepId: base.state.stepId,
+          constitutionPolicy: 'Policy.',
+          goalAcceptance: 'Goal.',
+          taskContract: 'Contract.',
+          profileCandidates: DEFAULT_PROFILES,
+          allowedDataRegions: ['us-east-1'],
+          dataSensitivity: 'internal',
+          minQualityScore: 80,
+          remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/External action adapter is not configured/),
+      });
+
+      expect(commitAction).not.toHaveBeenCalled();
+      expect(markAttemptHandoff).not.toHaveBeenCalled();
+      expect(recordAttemptOutcome).not.toHaveBeenCalled();
+      expect(modelGateway.getCalls()).toHaveLength(0);
+      expect(base.state.submittedResults).toHaveLength(0);
+    }
+  });
+
+  it('blocks resuming a pending outbound action when getActionIntent is undefined and blockUnconfiguredOutboundDispatch is true', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-block-no-getintent-'));
+    tempDirs.push(dir);
+
+    const base = createInMemoryKernel({ executionTier: 'T2' });
+    const aid = actionId(randomUUID());
+    const apid = approvalId(randomUUID());
+
+    base.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: base.state.taskId,
+      stepId: base.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: base.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'email.send:bk-missing-get-intent': {
+            actionIntentId: aid,
+            approvalId: apid,
+            status: 'PREPARED',
+            requiresApproval: true,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    // Explicitly verify getActionIntent is undefined on base.kernel
+    expect(base.kernel.getActionIntent).toBeUndefined();
+
+    const modelGateway = new MockModelProvider({
+      scriptedResponses: [
+        { chunks: [JSON.stringify({ type: 'complete', outputText: 'must not run', summary: 'No' })] },
+      ],
+    });
+
+    await expect(
+      new AgentHarness({
+        kernel: base.kernel,
+        modelGateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        blockUnconfiguredOutboundDispatch: true,
+      }).executeStep({
+        companyId: base.state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: base.state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+      message: expect.stringMatching(/External action adapter is not configured/),
+    });
+
+    expect(modelGateway.getCalls()).toHaveLength(0);
+    expect(base.state.submittedResults).toHaveLength(0);
   });
 });
