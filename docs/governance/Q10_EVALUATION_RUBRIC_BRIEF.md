@@ -1,13 +1,13 @@
 # OPC OS Wave 3 Specialist Evidence Brief — `Q-10` Pre-Registered Evaluation Baseline & `MVP-04` Independent Acceptance Rubric (`M1-G07` / `BLK-F11` / `FG-27` / `EVA-EXT-003` / `HND-019` / `HND-038`)
 
-> ### Governance & Baseline Consistency Header (Wave 3 Preparation — Zero Code/Migration/DB Edits)
+> ### Governance & Baseline Consistency Header (Wave 3 Founder Sign-Off Mirror — Zero Code/Migration/DB Edits)
 > - **Repository / Branch:** `https://github.com/zcking2026-cpu/opc-os` (`feat/v4-realignment-stage0-m0`)
-> - **Repository HEAD / Audit Baseline SHA:** `28b1a3bea15337c11009d37b3b57d1d838e6085e` (`28b1a3b`, Wave 2 Sign-Off Mirror commit — zero code/test/migration edits; identical code/test/migration tree to Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`)
-> - **Latest Verified Remote CI SHA:** `28b1a3bea15337c11009d37b3b57d1d838e6085e` (GitHub Actions Run [`#48551826666`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48551826666), `app_id: 15368`, `2026-12-10T13:02:02Z–13:09:56Z`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; historical prior CI on identical code/test/migration tree: `cdd1efb` Run `#48537133309`, `4fa896c` Run `#48509443383`, `d029372` Run `#48501338984`, `ed51f73` Run `#48473467905`, `e5c6d27` Run `#48455195079`, `0c34c9f` Run `#48348169151`, `d0cd59c` Run `#48289696645`, `ce8aee2` Run `#48250600611` — all 9/9 PASS)
+> - **Repository HEAD / Audit Baseline SHA:** `cd154d997757253496c13050f0a1c15f19f00215` (`cd154d9`, Wave 3 Preparation commit — zero code/test/migration edits; identical code/test/migration tree to Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`)
+> - **Latest Verified Remote CI SHA:** `cd154d997757253496c13050f0a1c15f19f00215` (GitHub Actions Run [`#48563130306`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48563130306), `app_id: 15368`, `2026-12-10T14:02:53Z–14:10:43Z`, **9/9 Checks `completed/success`**, `.github/workflows/ai-ux-live.yml` zero auto-trigger; historical prior CI on identical code/test/migration tree: `28b1a3b` Run `#48551826666`, `cdd1efb` Run `#48537133309`, `4fa896c` Run `#48509443383`, `d029372` Run `#48501338984`, `ed51f73` Run `#48473467905`, `e5c6d27` Run `#48455195079`, `0c34c9f` Run `#48348169151`, `d0cd59c` Run `#48289696645`, `ce8aee2` Run `#48250600611` — all 9/9 PASS)
 > - **External v4.0.0 Archive Provenance:** Out-of-repo Founder artifact `OPC-OS-v4.0.0-draft-完整设计书.zip` SHA-256 `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347` · `FILE_MANIFEST.json` SHA-256 `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd` (`493` entries; all cited files verified `MANIFEST_MATCH`)
 > - **Evidence Type:** `V0/V1_DESIGN_ONLY` (`OPC-OS-v4.0.0-draft`) + `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` (`REAL_PRODUCTION_BUSINESS = 0`)
-> - **Verification Time:** `2026-12-10T13:20Z` (`2026-12-10 21:20+08:00`, Wave 3 preparation audit; Remote CI Run `#48551826666` `2026-12-10T13:02:02Z–13:09:56Z`)
-> - **Current Status:** `M0 NOT_CLOSED / DO NOT ENTER M1` | Wave 1–2 Signed (`22/51` raw; `22/50 = 44.0%` actionable; `ADR-CORE` & `MVP-06` SIGNED) | **`Q-10` & `MVP-04` = `OPEN` (`[ ]`, Wave 3 — `0/7` signed)** | `M1-G07` = **`BLOCKED`** | `FG-27` / `EVA-EXT-003` / `HND-019` / `HND-038` / `SPEC-M025` = `PARTIAL`
+> - **Sign-Off Mirror Timestamp:** `2026-12-10T14:26Z` (`2026-12-10 22:26+08:00`, Wave 3 Option 1 signed by `zcking2026-cpu`; Remote CI Run `#48563130306` `2026-12-10T14:02:53Z–14:10:43Z`)
+> - **Current Status:** `M0 NOT_CLOSED / DO NOT ENTER M1` | Wave 1–3 Signed (`29/51` raw; `29/50 = 58.0%` actionable = `100%` Bucket 1) | **`Q-10` & `MVP-04` = `SIGNED (Option A, 2026-12-10T14:26Z; BLK-F11 CLOSED; BLK-E04b UNLOCKED)`** | `M1-G07` = **`BLOCKED`** (awaits pre-M1 `BLK-E04b` + `BLK-C01` [`Pre-M1 Hard Gate`]) | `FG-27` / `EVA-EXT-003` / `HND-019` / `HND-038` / `SPEC-M025` = `PARTIAL`
 
 > [!CAUTION]
 > **Anti-Overfitting & Anti-Self-Grading Rule:** Per `modules/25_EVALUATION.md:19-23` and `MVP-ACCEPTANCE.md:61-63`, sample sizes, non-inferiority bounds, random spot-check rates, and independent acceptance rubrics **MUST be pre-registered BEFORE inspecting real experimental outcomes**. Model judges **cannot** replace security evidence or human spot-checks, and `"30 samples"` is explicitly a feasibility pilot floor — never a fabricated claim of universal statistical power.
@@ -28,9 +28,9 @@
 
 ---
 
-## 2. Verified Real Codebase Evidence & Honest Engineering Gaps (`28b1a3b`)
+## 2. Verified Real Codebase Evidence & Honest Engineering Gaps (`cd154d9`)
 
-### 2.1 What Is Already Implemented & Verified in PG16 / CI (Run `#48551826666`, 9/9 PASS)
+### 2.1 What Is Already Implemented & Verified in PG16 / CI (Run `#48563130306`, 9/9 PASS)
 1. **M3 A/B/C & Frozen-C Experiment Engine (`migrations/0003_m3_memory_capability_evolution.sql:948-1063`, `migrations/0008_tier1_tier2_hardening.sql:228-309`, `packages/evolution/src/execution-rag-and-experiments.ts:1938-4111`):**
    - Immutable `opc.experiment` (`DRAFT -> FROZEN -> RUNNING -> COMPLETED|ABORTED`, 64-hex `protocol_hash`, `holdout_hash`, `rubric_hash`, `max_allowed_regression_bps`), `opc.experiment_variant` (single `BASELINE` + `VARIANT` arms including `Frozen-C` via isolated `namespace_key`), `opc.experiment_assignment` (`protect_immutable_fact()`), `opc.experiment_outcome` (`PASS`/`FAIL`/`UNKNOWN`), and `opc.experiment_arm_execution` (`output_sha256`, 5 `MicroUsd` cost fields, `execution_digest`).
    - `evaluateAbcExperimentEconomics` (`packages/domain/src/memory-evolution.ts:1995-2073`) computes exact `BigInt` 7-component full cost (`directInference + embedding + toolSandbox + retryFailure + verification + amortizedRd + amortizedMaintenance`), enforces strict denominator conservation (`verifiedPassCount + failedCount + unknownCount === sampleCount`, counting unrecorded frozen assignments as `UNKNOWN` at `execution-rag-and-experiments.ts:3964-3970`), and requires `nonInferiorityPassed && netSavingsMicroUsd > 0n` (forcing `promoteEligible = false` if aborted or any legacy `execution_id === null` row exists).
@@ -95,9 +95,9 @@ A deliverable passes (`PASS`) **IF AND ONLY IF**: **(a) Total Score `>= 80 / 100
 
 ---
 
-## 5. Post-Approval Implementation Roadmap (After Founder Signs Wave 3)
+## 5. Post-Approval Implementation Roadmap (Wave 3 Signed `2026-12-10T14:26Z` — `BLK-F11` CLOSED; `BLK-E04b` UNLOCKED)
 
-Signing `Q-10` & `MVP-04` clears **`BLK-F11`** (the Founder decision half of `M1-G07`). Concrete engineering follow-through stays cleanly sequenced across Pre-M1 Closure Evidence, M1 Execution, and M3 Pre-Experiment:
+Founder signed `Q-10` Option A & `MVP-04` Option A on `2026-12-10T14:26Z`, clearing **`BLK-F11`** (the Founder decision half of `M1-G07`). Concrete engineering follow-through stays cleanly sequenced across Pre-M1 Closure Evidence, M1 Execution, and M3 Pre-Experiment:
 1. **Pre-M1 Closure Evidence (`BLK-E04b` — Required BEFORE Closing `M1-G07` / Entering M1, aligning with `M1_ENTRY_BLOCKER_REGISTER.md:27` & `FOUNDER_DECISION_WAVE_PLAN.md:101`):**
    - Commit the signed, immutable `Q-10` pre-registered evaluation configuration (`protocol_hash`) and applicable M1 offline holdout dataset hash (strictly preceding rubric finalization); AND
    - Commit the frozen `MVP-04` 5-dimension Rubric JSON + SHA-256 (`rubric_hash`).
