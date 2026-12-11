@@ -1,5 +1,18 @@
 # OPC OS M0 阶段收口审查报告（M0 Closure Review — Batch 5.4.2）
 
+> [!IMPORTANT]
+> **Historical Snapshot & Supersession Banner（历史快照冻结与现行权威指引）**
+> - **冻结声明：** 本文件正文完整冻结并原样保留为 **Batch 5.4.2 历史快照（`0c34c9f`, `2026-12-09`）**，用于历史审计追溯，**不再作为最新 M0 状态权威**。
+> - **现行权威状态入口：**
+>   - 机器可读单一状态索引（叠加于 `5399b58` 之上的 M0 Closure Prep 新增交付，待推送 CI）：[`M0_STATUS_INDEX.json`](./M0_STATUS_INDEX.json)
+>   - 现行 M0 就绪与门禁主档：[`M0_FINAL_READINESS_REPORT.md`](./M0_FINAL_READINESS_REPORT.md) · [`M1_ENTRY_BLOCKER_REGISTER.md`](./M1_ENTRY_BLOCKER_REGISTER.md)
+>   - M0 终局验收总包（叠加于 `5399b58` 之上的 M0 Closure Prep 新增交付，待推送 CI）：[`M0_FINAL_ACCEPTANCE_PACKAGE.md`](./M0_FINAL_ACCEPTANCE_PACKAGE.md)
+> - **现行实证基线（Pre-Change Verified HEAD Baseline `5399b58`）：**
+>   - **已验证远端 CI 基线：** `5399b5818213b43e1b1e7113b97a2f2adc5028a3`（`5399b58`，`docs(m0): formalize Q-13 PostgreSQL sole workflow state authority decision and ADR-0016`），GitHub Actions Run [`#48782585199`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199)（`run_number: 20`，`app_id: 15368`，UTC `2026-12-11T12:27:48Z–12:36:23Z` = `8m 35s / 515s`，**9/9 Checks `completed/success`**，`.github/workflows/ai-ux-live.yml` 零自动触发）。*(注：`M0_STATUS_INDEX.json`、`tests/unit/m0-governance-status-index.test.ts`、`docs/compliance/`、`M0_FINAL_ACCEPTANCE_PACKAGE.md`、`M1_M15_EXECUTION_ROADMAP_BASELINE.md` 与 `M0_CROSSVERIFY_ADJUDICATION_REPORT.md` 均属叠加于 `5399b58` 之上的 M0 Closure Prep 新增交付，待推送后 CI 验收，绝不归因于 `5399b58`。)*
+>   - **Founder 签批进展：** `FOUNDER_DECISIONS.md` §§1–7 已推进至 **`29 [x] / 22 [ ] = 51`**（`56.9%` 原始 / `29/50 = 58.0%` 可执行 / `30/51` 槽位已决 = Bucket 1 Waves 1–3 `100%` 已签 `2026-12-10`），叠加 `THREAT_MODEL.md §9.2` 批准（`2026-12-10T17:56Z`）、`Q-04` Path 2 修订（`2026-12-11T05:53Z`）及 `Q-13` Option A（`M1–M4`）正式归档（[`Q13_DECISION_RECORD.md`](./Q13_DECISION_RECORD.md)）。
+>   - **M1 门禁与 API/ADR 实况：** **`6/10` CLOSED**（`M1-G01`, `M1-G02` Stage 1 [`BLK-E02`], `M1-G03`, `M1-G05` [`BLK-E03`], `M1-G06` [`BLK-E04` Path 2], `M1-G09`）、`1/10` 准入决策已清（`M1-G04`: `RLS-PLAN-A`，实库 `BLK-E05` 门控至 M1 加固）、`1/10` 条件非阻塞 `PARTIAL`（`M1-G10` fail-closed）、**`2/10` 硬阻塞 `BLOCKED`**（`M1-G07` 人类 Founder/法务 `BLK-C01` [`BLK-E04b` 已闭环，`docs/compliance/` 预审包已备，`verified_whitelist_count = 0`，自动化摄取 `BLOCKED`]；`M1-G08` 仓库管理员远端 Branch Protection `NOT_ACTIVE`，于 `2026-12-11T13:21:24Z` 实查 4/4 分支 `protected: false` / `rulesets: []` / `rules/branches/*: []`）；44-API 矩阵为 **`14 VERIFIED / 27 PARTIAL / 0 BLOCKED / 3 NOT_STARTED`**（`ADR-0044` + 228 路由 `docs/api/OPENAPI.yaml` 已落盘，`8/44` ADR 已签）。
+>   - **现行综合裁定保持不变：** **`M0 NOT_CLOSED / DO NOT ENTER M1`** ｜ **`NOT PRODUCTION-READY`** ｜ **`REAL_PRODUCTION_BUSINESS = 0`** ｜ `opc_dev` 未触碰（`0/129` RLS）｜ `migrations/0000..0010` 未修改。
+
 | 字段 | 当前基线取值 |
 |---|---|
 | **Audit Baseline SHA** | `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` (`feat/v4-realignment-stage0-m0`; Batch 5.4.1 commit `chore(governance): Batch 5.4.1 evidence sync, DENY audit/redaction/RLS hardening & M0 final reassessment`, 39 files, CrossVerify `aud_2bdda2c65c345707` `F-001`..`F-005` `FIXED` + human sign-off; deferred `F-006` at `packages/shared/src/redaction.ts:165,914`) |

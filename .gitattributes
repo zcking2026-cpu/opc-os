@@ -1,0 +1,3 @@
+# Preserve exact verbatim archived legal/compliance snapshot bytes across Windows and Linux CI
+docs/compliance/sources/**/*.html -text
+docs/compliance/sources/**/*.pdf binary

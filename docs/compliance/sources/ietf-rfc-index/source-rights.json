@@ -1,0 +1,88 @@
+{
+  "schema_version": "opc.compliance.source_rights.v1",
+  "gate_id": "M1-G07",
+  "blocker_id": "BLK-C01",
+  "source_id": "ietf-rfc-index",
+  "source_name": "IETF / RFC Editor Official RFC Index Metadata",
+  "canonical_endpoint_url": "https://www.rfc-editor.org/rfc-index.xml",
+  "endpoint_fetched_by_agent": false,
+  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
+  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures). Under BOTH Path A and Path B, the IETF IPMC TLP currency check and committed per-source Founder/Legal sign-off remain mandatory.",
+  "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L87",
+  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+  "whitelist_active": false,
+  "automated_ingestion_authorized": false,
+  "license_spdx_or_class": "IETF-TLP-5.0 (IETF Documents) + BSD-3-Clause (Code Components only); IPMC successor transition & non-derivative prose rule require legal review",
+  "commercial_synthesis_permitted": null,
+  "commercial_synthesis_preliminary_assessment": "UNKNOWN_PENDING_HUMAN_LEGAL_CONFIRMATION (TLP 5.0 §3.d.i prohibits derivative works of RFC prose outside IETF Standards Process; bibliographic metadata indexing vs prose adaptation & IPMC successor terms require legal review)",
+  "allowed_uses_observed_from_official_docs": [
+    "IETF TLP 5.0 §3.c grants a non-exclusive, royalty-free, worldwide license outside the IETF Standards Process to copy, publish, display, and distribute IETF Documents or unmodified portions (and full translations), with clear IETF & RFC attribution (tos-snapshot-2026-12-11-ietf-tlp-5.html).",
+    "IETF TLP 5.0 §4.c licenses extracted Code Components under the Revised BSD License (BSD-3-Clause) unless restricted by §6.c legends (tos-snapshot-2026-12-11-ietf-tlp-5.html).",
+    "RFC Editor About page confirms IP governance under BCP 78 (RFC 5378), RFC 5743/5744/5745, BCP 79 (RFC 8179), and RFC 9920 (February 2026) (tos-snapshot-2026-12-11-rfc-editor-about.html)."
+  ],
+  "prohibited_uses_observed_from_official_docs": [
+    "TLP 5.0 §3.d.i explicitly does NOT grant any license to modify IETF Documents or create derivative works outside the IETF Standards Process (other than translations, §4 Code Components, or §9 Template Text) (tos-snapshot-2026-12-11-ietf-tlp-5.html).",
+    "TLP 5.0 §3.d.ii prohibits distributing documents or portions without required legends and notices; reproducing >1/5 of an RFC requires all original IETF legends, legal notices, and authorship indications (§3.c.iii.y).",
+    "TLP 5.0 §5.a grants NO patent license; §2.c/§5.c preserve older copyright regimes for pre-March 25, 2015 and Pre-5378 (pre-Nov 10, 2008) documents."
+  ],
+  "attribution_required": true,
+  "attribution_requirement_detail": "Clearly attribute to IETF and identify the exact RFC number, stream, and canonical RFC Editor URL; include full IETF copyright/TLP legends if reproducing any substantial unmodified portion (>1/5 of text); never represent third-party outputs as definitive RFC versions (§7.e).",
+  "redistribution_restrictions": [
+    "Do NOT create modified/derivative RFC prose outside the IETF Standards Process (§3.d.i); limit automated use to factual bibliographic metadata from rfc-index.xml + short attributed unmodified excerpts or independent original commentary subject to legal sign-off.",
+    "Alternate Streams (IAB, IRTF, Independent Submission, Editorial RFC 9920) and pre-2015/pre-2008 RFCs carry distinct stream/historical license rules (§2.c, §5.c, §8).",
+    "Notice on trustee.ietf.org footer states the IETF Trust transferred responsibilities and assets to the IETF Intellectual Property Management Corporation (IPMC) and trustee.ietf.org remains for historical purposes."
+  ],
+  "rate_limit_rule": "UNKNOWN_NO_PUBLISHED_NUMERIC_RATE_LIMIT (rfc-index.xml is a large single bulk XML index; use polite low-frequency conditional GET with ETag/If-Modified-Since <= 1x/day).",
+  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (Verify current IPMC-published TLP successor text and confirm bibliographic author-name handling).",
+  "archived_official_snapshots": [
+    {
+      "filename": "tos-snapshot-2026-12-11-ietf-tlp-5.html",
+      "rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-ietf-tlp-5.html",
+      "source_url": "https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/",
+      "final_url": "https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 71299,
+      "sha256": "c2679e5f020e3fc717d44ee4bffd3e650ba0a1df4f2b146a42e03dbe2a201afd",
+      "document_effective_date": "March 25, 2015 (BSD name corrected September 21, 2021)",
+      "retrieval_method": "direct_http_get_official_legal_page_only"
+    },
+    {
+      "filename": "tos-snapshot-2026-12-11-rfc-editor-about.html",
+      "rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-rfc-editor-about.html",
+      "source_url": "https://www.rfc-editor.org/about/",
+      "final_url": "https://www.rfc-editor.org/about/rfc-editor/",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 86458,
+      "sha256": "2628d0860bb761dd158fc00c05ea9c97e9bc7a0185c1c4ba74a2ba65de33cc69",
+      "page_updated_notice": "11 November 2026",
+      "retrieval_method": "direct_http_get_official_legal_page_only"
+    }
+  ],
+  "missing_or_blocked_official_snapshots": [
+    {
+      "source_url": "https://www.rfc-editor.org/copyright/",
+      "status": "HTTP_404_NOT_FOUND",
+      "blocking_for_archival_completeness": false,
+      "reason": "Advisory currency check only (TLP 5.0 and RFC Editor About are already archived): legacy URL https://www.rfc-editor.org/copyright/ returned HTTP 404 on 2026-12-11, and the trustee.ietf.org footer notes transfer of IETF Trust responsibilities/assets to the IETF Intellectual Property Management Corporation (IPMC). Founder/Legal must confirm whether a newer IPMC TLP successor supersedes TLP 5.0 before sign-off."
+    }
+  ],
+  "unresolved_legal_questions_for_human_review": [
+    "Verify whether IETF IPMC has published any TLP version superseding TLP 5.0 (March 25, 2015 / Sept 21, 2021).",
+    "Confirm that ingesting ONLY bibliographic metadata from rfc-index.xml (RFC number, title, date, status, stream, URL) and generating independent brief commentary complies with TLP 5.0 §3.d.i (no unauthorized derivative works of RFC prose) and RFC 9920.",
+    "Confirm whether pre-March 25, 2015 / Pre-5378 RFCs should be restricted to citation-only bibliographic metadata."
+  ],
+  "verified_by": null,
+  "verified_at_utc": null,
+  "review_expiry_utc": null,
+  "human_signoff": {
+    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
+    "signed_by": null,
+    "role": null,
+    "signed_at_utc": null,
+    "decision": null,
+    "max_review_validity_days": 180,
+    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment, mandatory IETF IPMC currency check, and per-source sign-off."
+  }
+}

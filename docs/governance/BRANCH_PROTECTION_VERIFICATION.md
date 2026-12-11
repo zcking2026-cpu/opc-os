@@ -1,88 +1,92 @@
-# OPC OS 远端 GitHub 分支保护核验与激活说明（Branch Protection Verification — Batch 5.4.2）
+# OPC OS 远端 GitHub 分支保护核验与激活说明（Branch Protection Verification — `5399b58` / M0 Closure Prep Sync）
 
 > **版本与证据一致性声明（Mandatory 6-Field Version Consistency Header）**
-> - **Audit Baseline SHA:** `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` (`feat/v4-realignment-stage0-m0`; Batch 5.4.1 代码、测试与 21 文件 shard-1 工作流已全部合入远端并获 9/9 绿灯；Batch 5.4.2 仅作治理文档基线同步与 Founder 决策就绪包对齐，零代码/测试/迁移改动；历史前序基线：Batch 5.4 `d0cd59c99d909fc5b261c6ebb52230a9e6e2389a`、Batch 5.3.1 `ce8aee2`)
-> - **Last Verified Remote CI SHA:** `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` (GitHub Actions Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151), `run_number: 8`, `app_id: 15368`, `2026-12-09T16:22:22Z–16:30:19Z`, **9/9 Checks `completed/success`**; [`.github/workflows/ai-ux-live.yml`](../../.github/workflows/ai-ux-live.yml) zero auto-trigger; 历史前序 CI：Batch 5.4 `d0cd59c99d909fc5b261c6ebb52230a9e6e2389a` Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) `2026-12-09T11:16:26Z–11:25:33Z` 9/9 PASS、Batch 5.3.1 `ce8aee2` Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) 9/9 PASS)
+> - **Audit Baseline SHA:** `5399b5818213b43e1b1e7113b97a2f2adc5028a3` (`5399b58`, `feat/v4-realignment-stage0-m0`; 已验证提交 `docs(m0): formalize Q-13 PostgreSQL sole workflow state authority decision and ADR-0016`，获远端 Run `#48782585199` 9/9 绿灯；**叠加于 `5399b58` 之上的 M0 收口准备新增交付物（待提交/推送/CI，严禁归属至 `5399b58`）：** [`M0_STATUS_INDEX.json`](./M0_STATUS_INDEX.json)、`tests/unit/m0-governance-status-index.test.ts`、`docs/compliance/` [`BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md`](../compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md)、[`M0_FINAL_ACCEPTANCE_PACKAGE.md`](./M0_FINAL_ACCEPTANCE_PACKAGE.md)、[`M1_M15_EXECUTION_ROADMAP_BASELINE.md`](./M1_M15_EXECUTION_ROADMAP_BASELINE.md)、[`M0_CROSSVERIFY_ADJUDICATION_REPORT.md`](./M0_CROSSVERIFY_ADJUDICATION_REPORT.md)；历史前序基线：`448acd8`、`d0708d4`、`17d787d`、Batch 5.4.1 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`、Batch 5.4 `d0cd59c99d909fc5b261c6ebb52230a9e6e2389a`、Batch 5.3.1 `ce8aee2`)
+> - **Last Verified Remote CI SHA:** `5399b5818213b43e1b1e7113b97a2f2adc5028a3` (GitHub Actions Run [`#48782585199`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199), `run_number: 20`, `event: push`, `app_id: 15368`, UTC `2026-12-11T12:27:48Z–12:36:23Z`, wall-clock `8m 35s / 515s`, **9/9 Checks `completed/success`**, `workflow_runs_for_sha = 1`; [`.github/workflows/ai-ux-live.yml`](../../.github/workflows/ai-ux-live.yml) zero auto-trigger; 历史前序 CI：`448acd8` Run [`#48729671396`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48729671396) 9/9 PASS、`d0708d4` Run [`#48703203354`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48703203354) 9/9 PASS、Batch 5.4.1 `0c34c9f` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) `2026-12-09T16:22:22Z–16:30:19Z` 9/9 PASS、Batch 5.4 `d0cd59c` Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) `2026-12-09T11:16:26Z–11:25:33Z` 9/9 PASS、Batch 5.3.1 `ce8aee2` Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) 9/9 PASS)
 > - **Evidence Type:** `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE`（严格 6 级证据隔离；**`REAL_PRODUCTION_BUSINESS = 0`**）
-> - **Verification Time:** `2026-12-09T17:31:23Z`（最新远端 Git / Branch Protection 6 端点全量实时快照 `2026-12-09T17:31:23Z` UTC [`2026-12-09T17:31:23.061Z`, `rate_remaining: 40`]；远端 CI Run `#48348169151` `2026-12-09T16:22:22Z–16:30:19Z`；历史对比快照 `2026-12-09T16:51:51Z` 与 `2026-12-09T11:33:23Z` / Run `#48289696645`）
+> - **Verification Time:** `2026-12-11T13:21:24Z`（最新远端 Git / Branch Protection 6 端点 + 双基底 `ci.yml` 全量实时快照 `2026-12-11T13:21:24Z` UTC [`2026-12-11T13:21:24.260Z`, `rate_remaining: 50..55`]；远端 CI Run `#48782585199` `2026-12-11T12:27:48Z–12:36:23Z`；历史对比快照 `2026-12-10T07:25Z`、`2026-12-09T17:31:23Z`、`2026-12-09T16:51:51Z` 与 `2026-12-09T11:33:23Z`）
 > - **Verification Environment:** GitHub Actions `ubuntu-latest`（PG16 + Docker）+ 本地 Windows x64（`Node v24.20.0`, `pnpm 10.34.9`, 一次性 Docker PG `16.16`；**非生产库**；本地 `opc_dev` 只读实查仍为 `0/129` RLS 表）
-> - **Current Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** ｜ **`NOT PRODUCTION-READY`** ｜ Founder 签批率 **`0%`（`0/51`）** ｜ 远端 Branch Protection **`NOT_ACTIVE`（`protected: false`）**
+> - **Current Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** ｜ **`NOT PRODUCTION-READY`** ｜ Founder 签批率 **`56.9%` 原始（`29/51`）/ `58.0%` 可执行（`29/50` = Bucket 1 `100%` DONE）** ｜ **`6/10` M1 门禁 `CLOSED`** ｜ **`2/10` 人类/管理员硬阻塞 `BLOCKED`**（`M1-G07` 人类 `BLK-C01`、`M1-G08` 远端 Branch Protection **`NOT_ACTIVE` [`protected: false`]**）
 
 > ### 远端实时强制状态（LIVE ENFORCEMENT STATUS）
 > **`NOT_ACTIVE / BLOCKED ON ADMIN EXECUTION`**
-> - 截至最新实时快照 **`2026-12-09T17:31:23Z` UTC**（`2026-12-09T17:31:23.061Z`，`rate_remaining: 40`），仓库 `zcking2026-cpu/opc-os` 下全部 4 条远端分支的 `protected` 标志均为 **`false`**，Repository Rulesets 为空（`HTTP 200 []`，`0` rulesets），且全部 **4/4** URL 编码有效分支规则端点（`/rules/branches/main`、`/rules/branches/fix%2Fcore-reliability-remediation`、`/rules/branches/feat%2Fv4-realignment-stage0-m0`、`/rules/branches/feat%2Fmagpie-codex-models`）均实测返回 **`HTTP 200 []`**（前序历史快照 `2026-12-09T16:51:51Z` 与 `2026-12-09T11:33:23Z` 完整保留于 §1.1 历史对比表）。
+> - 截至最新实时快照 **`2026-12-11T13:21:24Z` UTC**（`2026-12-11T13:21:24.260Z`，`rate_remaining: 50..55`），仓库 `zcking2026-cpu/opc-os` 下全部 4 条远端分支的 `protected` 标志均为 **`false`**，Repository Rulesets 为空（`HTTP 200 []`，`0` rulesets），全部 **4/4** URL 编码有效分支规则端点（`/rules/branches/main`、`/rules/branches/fix%2Fcore-reliability-remediation`、`/rules/branches/feat%2Fv4-realignment-stage0-m0`、`/rules/branches/feat%2Fmagpie-codex-models`）均实测返回 **`HTTP 200 []`**，且 **`GET /contents/.github/workflows/ci.yml?ref=main`** 与 **`?ref=fix/core-reliability-remediation`** 均实测返回 **`HTTP 404 Not Found`**（前序历史快照 `2026-12-10T07:25Z` 与 `2026-12-09T17:31:23Z` / `16:51:51Z` / `11:33:23Z` 完整保留于 §1.1 历史对比表）。
 > - **严格禁止宣称已激活**：本报告与主操作规范 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) 100% 逐项对齐，仅交付经静态/语法验证的可执行配置与校验脚本；实际激活必须由唯一仓库管理员 **`zcking2026-cpu`** 按下文强制三步顺序亲自执行并跑通 §7 校验后，再通过 PR 更新状态横幅。
 
 ---
 
-## 1. 远端实时核验真相（`2026-12-09T17:31:23Z` UTC）
+## 1. 远端实时核验真相（`2026-12-11T13:21:24Z` UTC）
 
 ### 1.1 四条远端分支保护状态清单（含历史快照对比）
 
-| 分支 | 实测 HEAD SHA（`2026-12-09T17:31:23Z`） | 目标保护范围 | `protected` | `/rules/branches/{branch}`（URL 编码全量实测） | 当前远端状态 |
-|---|---|---|---:|---|---|
-| `main` | `32154624cd5dbcd2e46e16e4e9cda9b42fab571c` | **必保（Required）** | **`false`** | `HTTP 200 []` | **`NOT_ACTIVE`** |
-| `fix/core-reliability-remediation` | `5b2df12f3424e38a1c2fcc038f18e894acc7f4a8` | **必保（Required）** | **`false`** | `HTTP 200 []` | **`NOT_ACTIVE`** |
-| `feat/v4-realignment-stage0-m0` | `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` | M0 冻结期可选 | **`false`** | `HTTP 200 []` | **`NOT_ACTIVE`** |
-| `feat/magpie-codex-models` | `70fb634e8e4b594daa106370cbae84fce39f54c3` | 特性分支（按设计不保） | **`false`** | `HTTP 200 []` | Unprotected (by design) |
+| 分支 | 实测 HEAD SHA（`2026-12-11T13:21:24Z`） | 目标保护范围 | `protected` | `/rules/branches/{branch}`（URL 编码全量实测） | `.github/workflows/ci.yml` 实测 | 当前远端状态 |
+|---|---|---|---:|---|---|---|
+| `main` | `32154624cd5dbcd2e46e16e4e9cda9b42fab571c` | **必保（Required）** | **`false`** | `HTTP 200 []` | **`HTTP 404 Not Found`** | **`NOT_ACTIVE`** |
+| `fix/core-reliability-remediation` | `5b2df12f3424e38a1c2fcc038f18e894acc7f4a8` | **必保（Required）** | **`false`** | `HTTP 200 []` | **`HTTP 404 Not Found`** | **`NOT_ACTIVE`** |
+| `feat/v4-realignment-stage0-m0` | `5399b5818213b43e1b1e7113b97a2f2adc5028a3` | 当前 Mode 1 范围外（严格条件可选，见 §5.1） | **`false`** | `HTTP 200 []` | 存在（Run `#48782585199` 9/9 PASS；未列入 `on.pull_request.branches`） | **`NOT_ACTIVE`** |
+| `feat/magpie-codex-models` | `70fb634e8e4b594daa106370cbae84fce39f54c3` | 特性分支（按设计不保） | **`false`** | `HTTP 200 []` | N/A（按设计不保） | Unprotected (by design) |
 
 #### 历史核验快照对比（Historical Comparison Rows）
 
-| 核验快照时间（UTC） | 基线批次 | `feat/v4-realignment-stage0-m0` HEAD SHA | 对应远端 CI Run | 远端分支 `protected` | `rulesets` / `/rules/branches/*` | 远端强制状态 |
+| 核验快照时间（UTC） | 基线批次 | `feat/v4-realignment-stage0-m0` HEAD SHA | 对应远端 CI Run | 远端分支 `protected` | `rulesets` / `/rules/branches/*` / 双基底 `ci.yml` | 远端强制状态 |
 |---|---|---|---|---|---|---|
-| **`2026-12-09T17:31:23Z`（最新当前，6 端点全量实查）** | **Batch 5.4.1 / 5.4.2** | `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` | Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`run_number: 8`, 9/9 PASS, 21 文件 shard 1 / `61/61` 集成文件) | 4/4 全部 `false` | `rulesets`: `HTTP 200 []` / 全部 **4/4** URL 编码 `/rules/branches/*`（含 `feat%2Fmagpie-codex-models`）: `HTTP 200 []` | **`NOT_ACTIVE`** |
+| **`2026-12-11T13:21:24Z`（最新当前，6 端点 + 双基底 `ci.yml` 全量实查）** | **M0 Closure Prep (`5399b58` 基线)** | `5399b5818213b43e1b1e7113b97a2f2adc5028a3` | Run [`#48782585199`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199) (`run_number: 20`, 9/9 PASS, `8m 35s / 515s`, `61/61` 集成文件) | 4/4 全部 `false` | `rulesets`: `HTTP 200 []` / 全部 **4/4** `/rules/branches/*`: `HTTP 200 []` / `main` & `fix/core-reliability-remediation` `ci.yml`: **`HTTP 404 Not Found`** | **`NOT_ACTIVE`** |
+| `2026-12-10T07:25Z`（认证 MCP 复核佐证，历史保留） | Wave 1 准备期 | *(认证 `github` MCP `list_branches`)* | 承接 `#48473467905`..`#48501338984` 9/9 PASS | 4/4 全部 `false` | 认证 `list_branches` 佐证全部 4 分支 `protected: false` | `NOT_ACTIVE`（历史） |
+| `2026-12-09T17:31:23Z`（6 端点全量实查，历史保留） | Batch 5.4.1 / 5.4.2 | `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` | Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`run_number: 8`, 9/9 PASS, 21 文件 shard 1 / `61/61` 集成文件) | 4/4 全部 `false` | `rulesets`: `HTTP 200 []` / 全部 **4/4** URL 编码 `/rules/branches/*`（含 `feat%2Fmagpie-codex-models`）: `HTTP 200 []` | `NOT_ACTIVE`（历史） |
 | `2026-12-09T16:51:51Z`（Batch 5.4.2 初始前序快照，历史保留） | Batch 5.4.1 / 5.4.2（初查） | `0c34c9f24d3040eedb5ddb1f25dbe84e18424519` | Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) (`run_number: 8`, 9/9 PASS, 21 文件 shard 1 / `61/61` 集成文件) | 4/4 全部 `false` | `rulesets`: `HTTP 200 []` / 3 分支 `/rules/branches/{main,fix%2F...,feat%2Fv4-...}`: `HTTP 200 []`（第 4 端点 `feat%2Fmagpie-codex-models` 由 `17:31:23Z` 补齐） | `NOT_ACTIVE`（历史） |
 | `2026-12-09T11:33:23Z`（历史对比） | Batch 5.4（历史基线） | `d0cd59c99d909fc5b261c6ebb52230a9e6e2389a` | Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) (9/9 PASS, 20 文件 shard 1 / `60/60` 集成文件) | 4/4 全部 `false` | `HTTP 200 []` / `HTTP 200 []` | `NOT_ACTIVE`（历史） |
 | `2026-12-09` 前序历史基线 | Batch 5.3.1（历史基线） | `ce8aee2806364df3a26457f7282701e06b8b9d23` | Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) (9/9 PASS) | 全部 `false` | `HTTP 200 []` | `NOT_ACTIVE`（历史） |
 
 ### 1.2 实测 API / MCP 响应与自动激活阻塞原因
 
-| 探针入口 | 观测结果（`2026-12-09T17:31:23Z` UTC [`17:31:23.061Z`, `rate_remaining: 40`] 全量实查） | 治理含义 |
+| 探针入口 | 观测结果（`2026-12-11T13:21:24Z` UTC [`13:21:24.260Z`, `rate_remaining: 50..55`] 全量实查） | 治理含义 |
 |---|---|---|
 | `GET /repos/zcking2026-cpu/opc-os` | `200` — `private: false`, `default_branch: "main"`, `owner.login: "zcking2026-cpu"`, `owner.type: "User"` | 公开个人仓库（Classic 分支保护须设 `"restrictions": null`） |
 | `github` MCP `list_repository_collaborators`（已认证，历史 `2026-12-09T11:33:23Z` 确认） | `[{"id": 344129867, "login": "zcking2026-cpu", "role_name": "admin"}]` | 确认 `zcking2026-cpu` 为唯一协作者与唯一管理员 |
-| `GET /repos/zcking2026-cpu/opc-os/branches?per_page=50` | **`HTTP 200`** — 全部 4 条分支均返回 `"protected": false`（`feat/magpie-codex-models` = `70fb634e8e4b594daa106370cbae84fce39f54c3`、`feat/v4-realignment-stage0-m0` = `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`、`fix/core-reliability-remediation` = `5b2df12f3424e38a1c2fcc038f18e894acc7f4a8`、`main` = `32154624cd5dbcd2e46e16e4e9cda9b42fab571c`） | 远端既无 Classic Branch Protection，也无生效的 Repository Rulesets |
+| `GET /repos/zcking2026-cpu/opc-os/branches?per_page=50` | **`HTTP 200`** — 全部 4 条分支均返回 `"protected": false`（`feat/magpie-codex-models` = `70fb634e8e4b594daa106370cbae84fce39f54c3`、`feat/v4-realignment-stage0-m0` = `5399b5818213b43e1b1e7113b97a2f2adc5028a3`、`fix/core-reliability-remediation` = `5b2df12f3424e38a1c2fcc038f18e894acc7f4a8`、`main` = `32154624cd5dbcd2e46e16e4e9cda9b42fab571c`） | 远端既无 Classic Branch Protection，也无生效的 Repository Rulesets |
 | `GET /repos/zcking2026-cpu/opc-os/rulesets` | **`HTTP 200 []`**（`0` rulesets） | 零 Repository Rulesets |
 | `GET /repos/zcking2026-cpu/opc-os/rules/branches/main` | **`HTTP 200 []`** | `main` 零有效分支规则 |
 | `GET /repos/zcking2026-cpu/opc-os/rules/branches/fix%2Fcore-reliability-remediation` | **`HTTP 200 []`** | `fix/core-reliability-remediation` 零有效分支规则 |
 | `GET /repos/zcking2026-cpu/opc-os/rules/branches/feat%2Fv4-realignment-stage0-m0` | **`HTTP 200 []`** | `feat/v4-realignment-stage0-m0` 零有效分支规则 |
-| `GET /repos/zcking2026-cpu/opc-os/rules/branches/feat%2Fmagpie-codex-models` | **`HTTP 200 []`**（`2026-12-09T17:31:23.061Z` 实查补齐，完成全部 4/4 分支有效规则实证） | `feat/magpie-codex-models` 零有效分支规则（特性分支按设计不保） |
+| `GET /repos/zcking2026-cpu/opc-os/rules/branches/feat%2Fmagpie-codex-models` | **`HTTP 200 []`**（`2026-12-11T13:21:24.260Z` 复测确认，延续 `2026-12-09T17:31:23.061Z` 4/4 全覆盖） | `feat/magpie-codex-models` 零有效分支规则（特性分支按设计不保） |
+| `GET /repos/zcking2026-cpu/opc-os/contents/.github/workflows/ci.yml?ref=main` | **`HTTP 404 Not Found`**（`2026-12-11T13:21:24.260Z` 实测） | `main`（`32154624`）仍缺失 `.github/workflows/ci.yml` 及配套脚本/测试；Step 1 必须先落盘完整匹配绿灯修订 |
+| `GET /repos/zcking2026-cpu/opc-os/contents/.github/workflows/ci.yml?ref=fix/core-reliability-remediation` | **`HTTP 404 Not Found`**（`2026-12-11T13:21:24.260Z` 实测） | `fix/core-reliability-remediation`（`5b2df12f`）仍缺失 `.github/workflows/ci.yml` 及配套脚本/测试；Step 1 必须先落盘完整匹配绿灯修订 |
 | 未认证 `GET /collaborators` 与 `GET /branches/main/protection` | `401 Unauthorized` (`Requires authentication`) | 写/读完整保护配置须管理员凭据；本地工作站未安装 `gh` CLI，且当前 `github` MCP 服务器不暴露分支保护/Rulesets 写工具，故**严格阻塞于管理员手动执行** |
 
 ---
 
 ## 2. 9 项必检状态上下文（严格逐字匹配 `.github/workflows/ci.yml` + `integration_id: 15368`）
 
-以下全部 **9** 项上下文均已在当前最新基线提交 `0c34c9f24d3040eedb5ddb1f25dbe84e18424519`（Batch 5.4.1，含已落地远端的 21 文件 shard 1 / `61/61` 集成文件）的远端 GitHub Actions Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151)（`run_number: 8`，`2026-12-09T16:22:22Z–16:30:19Z`）实证为 **`completed/success`**，全部由 GitHub Actions（`app_slug: "github-actions"`, **`app_id: 15368`** / **`integration_id: 15368`**）发出且零 `--passWithNoTests` 绕过 *(历史前序 CI 基线：Batch 5.4 `d0cd59c99d909fc5b261c6ebb52230a9e6e2389a` Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) `2026-12-09T11:16:26Z–11:25:33Z` 9/9 PASS；Batch 5.3.1 `ce8aee2` Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) 9/9 PASS)*：
+以下全部 **9** 项上下文均已在当前最新已验证基线提交 `5399b5818213b43e1b1e7113b97a2f2adc5028a3`（`docs(m0): formalize Q-13 PostgreSQL sole workflow state authority decision and ADR-0016`）的远端 GitHub Actions Run [`#48782585199`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199)（`run_number: 20`，`event: push`，UTC `2026-12-11T12:27:48Z–12:36:23Z`，总耗时 `8m 35s / 515s`，`workflow_runs_for_sha = 1`）实证为 **`completed/success`**，全部由 GitHub Actions（`app_slug: "github-actions"`, **`app_id: 15368`** / **`integration_id: 15368`**）发出且零 `--passWithNoTests` 绕过 *(历史前序 CI 基线：`448acd8` Run [`#48729671396`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48729671396) 9/9 PASS；`d0708d4` Run [`#48703203354`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48703203354) 9/9 PASS；Batch 5.4.1 `0c34c9f` Run [`#48348169151`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48348169151) `2026-12-09T16:22:22Z–16:30:19Z` 9/9 PASS；Batch 5.4 `d0cd59c` Run [`#48289696645`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48289696645) `2026-12-09T11:16:26Z–11:25:33Z` 9/9 PASS；Batch 5.3.1 `ce8aee2` Run [`#48250600611`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48250600611) 9/9 PASS)*：
 
-| # | 精确 Check Context（逐字一致） | `.github/workflows/ci.yml` Job | Run `#48348169151` Job ID | 耗时 | 强制钉死 App / Integration ID | 覆盖范围 |
+| # | 精确 Check Context（逐字一致） | `.github/workflows/ci.yml` Job | Run `#48782585199` Job ID (`5399b58`) | 耗时 | 强制钉死 App / Integration ID | 覆盖范围 |
 |---:|---|---|---|---:|---:|---|
-| 1 | `typecheck` | `typecheck` | `148460975923` | `53s` | **`15368`** | 全仓 `pnpm typecheck` + `pnpm typecheck:console` |
-| 2 | `console` | `console` | `148460975854` | `22s` | **`15368`** | `@opc/console` 构建与 `OPC_REQUIRE_CONSOLE_BUNDLE=1` 契约校验 |
-| 3 | `unit` | `unit` | `148460975789` | `29s` | **`15368`** | 全仓严格单测（`pnpm test:unit`，含 `bus-denied-audit.test.ts` 与 `redaction.test.ts`） |
-| 4 | `migrations` | `migrations` | `148460975841` | `27s` | **`15368`** | 临时 PG16 `0000`–`0010` 干净迁移、幂等重放、129 表 / 499 FK 与 §6 守卫 |
-| 5 | `docker-sandbox` | `docker-sandbox` | `148460976017` | `28s` | **`15368`** | 真实 Docker 沙盒隔离与编码运行时测试（`pnpm test:sandbox`） |
-| 6 | `pg-integration (core-governance-and-batch5)` | `pg-integration` (shard 1) | `148460975824` | `474s` | **`15368`** | 核心治理、M0 RLS、FT-01..09、Batch 1–5.4.1（**`.github/workflows/ci.yml` 21 文件 shard 1 现已落地远端 `feat/v4-realignment-stage0-m0`（`0c34c9f`）并在 Run `#48348169151` 远端实证 PASS**：含新增第 21 个文件 `tests/integration/batch5-deny-audit-security.test.ts`，全 CI 达 **`61/61`** 集成文件；历史对比：Batch 5.4 `d0cd59c9` Run `#48289696645` 为 20 文件 / `60/60` 集成文件） |
-| 7 | `pg-integration (m1-to-m7-suites)` | `pg-integration` (shard 2) | `148460975765` | `268s` | **`15368`** | 39 文件 / 189 用例全量 M1–M7 PG16 集成套件 |
-| 8 | `e2e` | `e2e` | `148460975802` | `117s` | **`15368`** | Phase 1–7 端到端验收（`pnpm test:e2e`） |
-| 9 | `ui-e2e` | `ui-e2e` | `148460974944` | `269s` | **`15368`** | 确定性浏览器 E2E、4 视口 WCAG 2.1 AA 与 `@playwright/mcp` AI QA（`pnpm test:browser`） |
+| 1 | `typecheck` | `typecheck` | `149974594550` | `54s` | **`15368`** | 全仓 `pnpm typecheck` + `pnpm typecheck:console` |
+| 2 | `console` | `console` | `149974593866` | `24s` | **`15368`** | `@opc/console` 构建与 `OPC_REQUIRE_CONSOLE_BUNDLE=1` 契约校验 |
+| 3 | `unit` | `unit` | `149974594355` | `34s` | **`15368`** | 全仓严格单测（`pnpm test:unit`：`39/39` 文件 / `555/555` 测试 on `5399b58`，含 `bus-denied-audit`、`redaction`、`blk-e04b-evaluation-integrity`、`sandbox-and-probes`） |
+| 4 | `migrations` | `migrations` | `149974594277` | `29s` | **`15368`** | 临时 PG16 `0000`–`0010` 干净迁移、幂等重放、129 表 / 499 FK 与 §6 守卫 |
+| 5 | `docker-sandbox` | `docker-sandbox` | `149974594380` | `32s` | **`15368`** | 真实 Docker 沙盒隔离与编码运行时测试（`pnpm test:sandbox`：`4/97` 测试含 `sandbox-and-probes.test.ts` `69/69` & live Docker `sandbox-security.test.ts` `10/10`） |
+| 6 | `pg-integration (core-governance-and-batch5)` | `pg-integration` (shard 1) | `149974594571` | `512s` | **`15368`** | **21 文件**（全 CI **`61/61`** 集成文件）：核心治理、M0 RLS、FT-01..09、Batch 1–Phase 1 含 `batch5-api-auth-matrix`（`13/13`）& `batch5-deny-audit-security`（`9/9`）*(历史 Batch 5.4.1 `0c34c9f` Run `#48348169151` job `148460975824` `474s`；Batch 5.4 `d0cd59c9` 为 20 文件 / `60/60`)* |
+| 7 | `pg-integration (m1-to-m7-suites)` | `pg-integration` (shard 2) | `149974594468` | `387s` | **`15368`** | **39 文件**全量 M1–M7 PG16 集成套件 |
+| 8 | `e2e` | `e2e` | `149974594595` | `113s` | **`15368`** | Phase 1–7 端到端验收（`pnpm test:e2e`） |
+| 9 | `ui-e2e` | `ui-e2e` | `149974594304` | `210s` | **`15368`** | 确定性浏览器 E2E（`20/20`）、4 视口 WCAG 2.1 AA 与 `@playwright/mcp` AI QA（`pnpm test:browser`） |
 
 > - **为何必须钉死 `integration_id: 15368`（Classic `app_id: 15368` — 应用级来源证明范围）：** 钉死 `15368` 实现的是**应用级来源证明（app-level provenance）**——仅允许 GitHub Actions（App ID `15368`）发出的状态检查通过门禁，防止任何持有 `statuses:write` 或 `checks:write` 的第三方 App/OAuth Token 伪造同名绿灯上下文绕过 CI。**注意：** `15368` 并**不**钉死特定 `.github/workflows/ci.yml` 文件修订版本（PR 分支仍可修改工作流文件）；工作流文件完整性在 **Mode 2**（第 2 名人类维护者加入后）通过 `.github/CODEOWNERS` 中的 `/.github/workflows/` + `require_code_owner_review: true` 保护（**Mode 1** 单人引导期 `required_approving_review_count` 为 `0`）。
-> - **显式排除 `.github/workflows/ai-ux-live.yml`：** `ai-ux-live-exploration (...)` 严格为 `workflow_dispatch` 手动触发的 advisory 活体视觉探索工作流（会产生真实外部模型费用；在 Run `#48348169151` 与历史 Run `#48289696645` 均证实零自动触发），**严禁**加入必检状态上下文或合并门禁。
+> - **显式排除 `.github/workflows/ai-ux-live.yml`：** `ai-ux-live-exploration (...)` 严格为 `workflow_dispatch` 手动触发的 advisory 活体视觉探索工作流（会产生真实外部模型费用；在最新 Run `#48782585199` 及全部历史 Run `#48729671396`/`#48703203354`/`#48348169151`/`#48289696645` 均证实零自动触发），**严禁**加入必检状态上下文或合并门禁。
 
 ---
 
 ## 3. 强制三步激活顺序（防止基线缺 Workflow 与脚本/测试死锁）
 
-截至最新实时快照 `2026-12-09T17:31:23Z`，`main`（`32154624`）与 `fix/core-reliability-remediation`（`5b2df12f`）不仅缺少 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)，而且同时缺少其调用的 `package.json` 脚本（`test:migrations`、`test:sandbox`、`test:e2e`、`test:browser`、`verify:console`、`typecheck:console`）、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、必需的集成/浏览器测试文件与夹具（`docker/media-sandbox.Dockerfile` 等）。请明确区分 `feat/v4-realignment-stage0-m0` 上已远端验证的两个修订版本：
-- **当前远端绿灯基线 · Batch 5.4.1 修订（`0c34c9f24d3040eedb5ddb1f25dbe84e18424519`，Run `#48348169151` 9/9 PASS，推荐落盘目标）：** 已落地远端并经 Run `#48348169151` 实证通过——`.github/workflows/ci.yml` shard 1 为 **21** 个文件（全 CI **`61/61`** 个集成测试文件：`21` shard 1 + `39` shard 2 + `1` `docker-sandbox`），包含 `tests/integration/batch5-deny-audit-security.test.ts` 及配套单测 `packages/kernel/test/bus-denied-audit.test.ts`、`packages/shared/test/redaction.test.ts`；
-- **历史 Batch 5.4 绿灯基线（`d0cd59c99d909fc5b261c6ebb52230a9e6e2389a`，历史 Run `#48289696645` 9/9 PASS）：** `core-governance-and-batch5` 分片为 **20** 个文件（全 CI **`60/60`** 个集成测试文件），该历史修订中尚不存在 `tests/integration/batch5-deny-audit-security.test.ts`。
+截至最新实时快照 `2026-12-11T13:21:24Z`（实测 `GET /contents/.github/workflows/ci.yml?ref={main,fix/core-reliability-remediation}` 均返回 **`HTTP 404 Not Found`**），`main`（`32154624`）与 `fix/core-reliability-remediation`（`5b2df12f`）不仅缺少 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)，而且同时缺少其调用的 `package.json` 脚本（`test:migrations`、`test:sandbox`、`test:e2e`、`test:browser`、`verify:console`、`typecheck:console`）、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、必需的集成/单测/浏览器测试文件与夹具（`docker/media-sandbox.Dockerfile` 等）。请明确区分 `feat/v4-realignment-stage0-m0` 上的最新与历史绿灯修订版本：
+- **当前远端绿灯基线（`5399b5818213b43e1b1e7113b97a2f2adc5028a3`+ / 最新绿灯 `feat/v4-realignment-stage0-m0` HEAD，Run `#48782585199` 9/9 PASS，推荐落盘目标）：** 已落地远端并经 Run `#48782585199` 实证 9/9 通过——`.github/workflows/ci.yml` shard 1 为 **21** 个文件（全 CI **`61/61`** 个集成测试文件：`21` shard 1 + `39` shard 2 + `1` `docker-sandbox`），`unit` 达 **`39/39` 文件 / `555/555` 测试**（含后续 M0 收口准备提交经远端 CI 9/9 验证后的最新 HEAD）、`docker-sandbox` `4/97`、`ui-e2e` `20/20`，并包含全部 Phase 1–2.1 & `Q-13` 交付物（`ADR-0044`、`OPENAPI.yaml`、`THREAT_MODEL.md`、`docs/evaluation/`、`codex-live-probe.ts` 等）；
+- **历史里程碑绿灯基线（仅保留溯源）：** Batch 5.4.1（`0c34c9f24d3040eedb5ddb1f25dbe84e18424519`，历史 Run `#48348169151` 9/9 PASS，首个 21 文件 shard 1 / `61/61` 基线）与 Batch 5.4（`d0cd59c99d909fc5b261c6ebb52230a9e6e2389a`，历史 Run `#48289696645` 9/9 PASS，20 文件 / `60/60`，尚不存在 `batch5-deny-audit-security.test.ts`）。
 
-若在匹配的完整修订版本落地前提前开启 9 项必检（或仅落盘 `ci.yml`、或将 21 文件版 `ci.yml` 落盘到 20 文件代码树），所有指向这两条基础分支的 PR 都将因检查失败或无法触发而死锁。因此管理员 **`zcking2026-cpu` 必须严格遵守以下 3 步顺序**（与 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) §2.2 / §4.1 / §5.1 / §7.3 完全一致）：
+**严禁仅单独落盘 `.github/workflows/ci.yml`！** 若在匹配的完整绿灯修订版本落地前提前开启 9 项必检（或仅单独落盘 `ci.yml`），所有指向这两条基础分支的 PR 都将因检查失败或无法触发而死锁。因此管理员 **`zcking2026-cpu` 必须严格遵守以下 3 步顺序**（与 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) §2.2 / §4.1 / §5.1 / §7.3 完全一致）：
 
-1. **Step 1 — 先将匹配的完整修订版本（含 `.github/workflows/ci.yml` 与全部对应脚本/测试/夹具）落盘至两条目标基础分支：** 在分支保护**尚未**强制 9 项必检之前，先将来自 `feat/v4-realignment-stage0-m0` 的**匹配完整修订版本**合并/落盘到 **两条**基础分支 `main` 与 `fix/core-reliability-remediation`——推荐直接落盘已远端绿灯的 **`0c34c9f`（Batch 5.4.1+ 完整 21 文件修订**，含 21 文件 shard 1 / `61/61` 集成文件的 `.github/workflows/ci.yml`、全部被调 `package.json` 脚本、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、夹具，以及 `tests/integration/batch5-deny-audit-security.test.ts`、`packages/kernel/test/bus-denied-audit.test.ts`、`packages/shared/test/redaction.test.ts` 等全部依赖）；若确需落盘历史 20 文件 `d0cd59c9` 工作流，则必须落盘 `d0cd59c9` 对应的完整 20 文件代码树（不含缺失的第 21 个测试），确保工作流引用与仓库文件严格一致。
+1. **Step 1 — 先将匹配的完整绿灯修订版本（`5399b58+` / 最新 9/9 绿灯 `feat/v4-realignment-stage0-m0` HEAD，含 `.github/workflows/ci.yml` 与全部对应脚本/测试/夹具）落盘至两条目标基础分支：** 在分支保护**尚未**强制 9 项必检之前，先将来自 `feat/v4-realignment-stage0-m0` 的**匹配完整绿灯修订版本（`5399b58+` / 最新绿灯 HEAD）**合并/落盘到 **两条**基础分支 `main` 与 `fix/core-reliability-remediation`——确保工作流引用与全部被调 `package.json` 脚本、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、夹具及全部 61 个集成测试和单测/浏览器套件严格一致（**严禁仅单独落地 `ci.yml`**）。
 2. **Step 2 — 针对每条目标基础分支分别实测真实 PR 必检：** 分别开启指向 `main` 与指向 `fix/core-reliability-remediation` 的真实 PR，确认 GitHub Actions（`app_id: 15368`）对两条基础分支均干净产出全部 **9/9** 精确上下文并取得绿灯。
-3. **Step 3 — 激活 Mode 1 并跑通 §7 校验至 `EXIT 0`：** 仅在 Steps 1–2 全部验证通过后，再激活 Option A（[`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) §4.1 Repository Rulesets，推荐）或 Option B（§5.1 Classic Branch Protection）的 **Mode 1**，立即运行 §7.1 `mode1`（或 §7.2 `mode1`）取得 `EXIT 0`，并在 §7.3 签收表中回填 Ruleset ID 与两条基础分支的实测 PR/Run ID。
+3. **Step 3 — 激活 Mode 1 并跑通 §7 校验至 `EXIT 0`：** 仅在 Steps 1–2 全部验证通过后，再激活 Option A（[`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) §4.1 Repository Rulesets，推荐）或 Option B（§5.1 Classic Branch Protection）的 **Mode 1**，立即运行 §7.1 `mode1`（或 §7.2 `mode1`）取得 `EXIT 0`，完成远端只读复核，并在 §7.3 签收表中回填 Ruleset ID 与两条基础分支的实测 PR/Run ID。
 
 ---
 
@@ -127,6 +131,16 @@ Batch 5.4.1 及后续 CrossVerify 对 [`.github/BRANCH_PROTECTION.md`](../../.gi
 ### 5.1 精确激活与校验入口（完整 JSON / Bash 载荷见 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md)）
 
 > **最小权限口令纪律（§6.2）：** 若本地无 `gh` CLI，仅签发针对 `zcking2026-cpu/opc-os` 单仓库、有效期 ≤ 24h、仅含 `Administration: Read and write` 的细粒度 PAT（导出至 `GITHUB_ADMIN_TOKEN`，严禁落盘或打印），并在跑通 §7 校验后**立即吊销**。
+>
+> **当前 Mode 1 激活范围严格限定（仅 2 条 CI 触发必保基底）：** 当前 Mode 1 激活手册严格仅覆盖 **`main`** 与 **`fix/core-reliability-remediation`** 两条已列入 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) `on.pull_request.branches` 且受 §7.1 校验脚本覆盖的必保基础分支。若计划在 M0 冻结期可选加入 `feat/v4-realignment-stage0-m0`，**严格以先完成两项前置为前提**：(1) 先将 `feat/v4-realignment-stage0-m0` 加入 `.github/workflows/ci.yml` 的 `on.pull_request.branches`（避免指向该分支的 PR 因未触发 9 项必检而死锁），**且** (2) 同步将其加入 §7.1 校验脚本 `BRANCHES` 数组（严禁静默添加未经 CI 触发与自动化校验覆盖的分支）。
+
+#### 管理员一键执行速查摘要（Turnkey Admin Execution Quick-Run Summary — Option A Rulesets Mode 1）
+
+| 阶段 | 管理员精确执行动作 | 必达验收信号 |
+|---|---|---|
+| **Step 1（双基底落地完整绿灯修订）** | 将 `feat/v4-realignment-stage0-m0` 的**匹配完整绿灯修订版本（`5399b58+` / 最新 9/9 绿灯 HEAD）**合并/落地到 `main`（当前 `32154624`）与 `fix/core-reliability-remediation`（当前 `5b2df12f`）——**严禁仅单独落地 `.github/workflows/ci.yml`**。 | `GET /contents/.github/workflows/ci.yml?ref={main,fix/core-reliability-remediation}` 均由 `404` 变为 `200`，且配套脚本与 61 个集成测试同步就位。 |
+| **Step 2（双基底实测 PR 9/9 绿灯）** | 分别开启指向 `main` 与 `fix/core-reliability-remediation` 的真实 PR，核对 GitHub Actions（`app_id: 15368`）产出全部 9/9 精确上下文（`typecheck`, `console`, `unit`, `migrations`, `docker-sandbox`, `pg-integration (core-governance-and-batch5)`, `pg-integration (m1-to-m7-suites)`, `e2e`, `ui-e2e`；排除 `ai-ux-live.yml`）。 | 两条保护基底各取得 1 条 9/9 `completed/success`（`app_id: 15368`）PR Run 记录。 |
+| **Step 3（激活 Mode 1 + 脚本 `EXIT 0` + 有效规则回读 + 正常 PR 合并验无死锁）** | 1) 执行 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) **§4.1** `POST /repos/zcking2026-cpu/opc-os/rulesets`（仅覆盖 `main` 与 `fix/core-reliability-remediation` 双基底，`enforcement: "active"`, `bypass_actors: []`, `strict_required_status_checks_policy: true`, 9/9 检查锁定 `integration_id: 15368`, `required_approving_review_count: 0`, `required_review_thread_resolution: true`）；<br>2) 运行自动化有效规则回读脚本 `bash verify-rulesets.sh mode1`（提取自 **§7.1**，覆盖 **`main` 与 `fix/core-reliability-remediation` 全部两条基底**，并留存 `/branches` `protected: true`、`/rulesets` 活跃 Ruleset ID 及 `/rules/branches/{main,fix%2Fcore-reliability-remediation}` 非空有效规则回读）；<br>3) 若执行直推拒收验证，必须使用**受控非空操作提交**（可 fast-forward 至当前 `origin/main` HEAD 的一次性测试提交，不保留在 `main` 上），确认 GitHub 返回**明确的 Ruleset / Branch Protection 拒收报错信息**（严禁以无变更 `Everything up-to-date` 或过时 ref / non-fast-forward 报错充当证明），并**立即吊销**临时 `GITHUB_ADMIN_TOKEN`；<br>4) 通过**正常 PR 合并**（例如更新状态横幅与 §5.2/§7.3 记录的 PR）验证在 Mode 1 + 9/9 CI 绿灯下可顺畅合入，实证**零单人管理员死锁**。 | `verify-rulesets.sh mode1` 覆盖双基底输出 **`PASS`** 且 **`EXIT 0`** + 受控非空提交直推返回明确 Ruleset/保护拒收信息 + 正常 PR 合并顺畅通过无单人死锁（解锁 `M1-G08`）。 |
 
 1. **Option A（推荐 — GitHub Repository Rulesets，单规则集原子覆盖双分支）：**
    - **Mode 1 激活：** 在完成 §3 Steps 1–2 后，执行 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) **§4.1** 的 `POST /repos/zcking2026-cpu/opc-os/rulesets`（`gh api` 或 `curl`，`enforcement: "active"`, `bypass_actors: []`, `strict_required_status_checks_policy: true`, 9/9 上下文全钉死 `integration_id: 15368`, `required_approving_review_count: 0`, `required_review_thread_resolution: true`）。
@@ -144,10 +158,10 @@ Batch 5.4.1 及后续 CrossVerify 对 [`.github/BRANCH_PROTECTION.md`](../../.gi
 
 ### 5.2 管理员激活签收清单（当前全部未完成 — `NOT_ACTIVE`）
 
-- [ ] **Step 1：** 将来自 `feat/v4-realignment-stage0-m0` 的**匹配完整修订版本**落盘至 `main` 与 `fix/core-reliability-remediation`——推荐已于远端 Run `#48348169151` 9/9 实证绿灯的 **`0c34c9f`（Batch 5.4.1+ 完整 21 文件修订**，含 21 文件 shard 1 / `61/61` 集成文件的 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)、全部被调 `package.json` 脚本、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、夹具及 `tests/integration/batch5-deny-audit-security.test.ts`、`packages/kernel/test/bus-denied-audit.test.ts`、`packages/shared/test/redaction.test.ts` 等依赖；或若落盘历史 20 文件 `d0cd59c9` 工作流则落盘其对应完整 20 文件代码树）。
+- [ ] **Step 1：** 将来自 `feat/v4-realignment-stage0-m0` 的**匹配完整绿灯修订版本（`5399b58+` / 最新 9/9 绿灯 HEAD，Run `#48782585199` 9/9 PASS 或更新绿灯提交）**落盘至 `main` 与 `fix/core-reliability-remediation`（含 21 文件 shard 1 / `61/61` 集成文件的 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)、全部被调 `package.json` 脚本、`scripts/verify-migrations.mjs`、`scripts/verify-console.mjs`、夹具及全部集成/单测/浏览器套件；**严禁仅单独落地 `ci.yml`**）。
 - [ ] **Step 2：** 分别在指向 `main` 与 `fix/core-reliability-remediation` 的真实 PR 上实测 GitHub Actions（`app_id: 15368`）9/9 精确必检上下文全部绿灯。
 - [ ] **Step 3：** 执行 Option A（§4.1）或 Option B（§5.1）激活 **Mode 1**。
-- [ ] **Step 4：** 执行 **§7.1 `mode1`**（或 **§7.2 `mode1`**）并留存 `EXIT 0` 输出日志与 `RULESET_ID`。
-- [ ] **Step 5：** 实测以管理员身份直接 `git push origin main` 被 GitHub 远端拒收，并立即吊销临时 `GITHUB_ADMIN_TOKEN`。
-- [ ] **Step 6：** 通过 PR 更新 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) 顶部状态横幅、本文件以及 [CURRENT_BASELINE.md](./CURRENT_BASELINE.md) / [M0_CLOSURE_REVIEW.md](./M0_CLOSURE_REVIEW.md)。
+- [ ] **Step 4：** 执行自动化有效规则回读脚本 `verify-rulesets.sh mode1`（**§7.1**，或 Option B 下 `verify-classic.sh mode1` **§7.2**），确认覆盖 **`main` 与 `fix/core-reliability-remediation` 两条必保基底**均输出 `PASS` 且 **`EXIT 0`**，留存输出日志、`RULESET_ID` 及远端 `/branches`、`/rulesets`、`/rules/branches/*` 回读证据。
+- [ ] **Step 5：** 使用受控**非空操作提交**（基于当前 `origin/main` HEAD 可 fast-forward 的临时提交，不合入 `main`）实测以管理员身份直推被 GitHub 返回**明确的 Ruleset / Branch Protection 拒收报错信息**（严禁以无变更 no-op 或过时 ref 拒收充当验证），并立即吊销临时 `GITHUB_ADMIN_TOKEN`。
+- [ ] **Step 6：** 通过正常 PR 更新 [`.github/BRANCH_PROTECTION.md`](../../.github/BRANCH_PROTECTION.md) 顶部状态横幅、本文件以及 [`M0_STATUS_INDEX.json`](./M0_STATUS_INDEX.json) / [M0_FINAL_READINESS_REPORT.md](./M0_FINAL_READINESS_REPORT.md) / [M1_ENTRY_BLOCKER_REGISTER.md](./M1_ENTRY_BLOCKER_REGISTER.md)，并验证该**正常 PR 在 Mode 1 + 9/9 CI 绿灯下顺畅合并**（实证零单人管理员死锁）。
 - [ ] **Step 7（M1 / 生产前）：** 第 2 名人类评审加入后立即合入 6/6 路径 `.github/CODEOWNERS`、升级 **Mode 2** 并跑通 **§7.1 `mode2`** / **§7.2 `mode2`**（含 `F-004` / `F-005` / `F-006` / `F-007` 与 `S2-CD F-002` / `F-008` 自动审计）。

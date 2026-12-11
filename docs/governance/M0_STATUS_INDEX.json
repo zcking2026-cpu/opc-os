@@ -1,0 +1,393 @@
+{
+  "schema_version": "opc.governance.m0_status_index.v1",
+  "index_updated_at_utc": "2026-12-11T13:35:00Z",
+  "repository": "https://github.com/zcking2026-cpu/opc-os",
+  "branch": "feat/v4-realignment-stage0-m0",
+  "stage_verdict": {
+    "m0_stage_status": "M0_NOT_CLOSED",
+    "m1_admission_status": "DO_NOT_ENTER_M1",
+    "closure_readiness_verdict": "M0_REMAINING_WORK",
+    "production_readiness": "NOT_PRODUCTION_READY",
+    "real_production_business": 0,
+    "no_average_score_offsetting": true
+  },
+  "pre_change_verified_baseline": {
+    "commit_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
+    "short_sha": "5399b58",
+    "commit_subject": "docs(m0): formalize Q-13 PostgreSQL sole workflow state authority decision and ADR-0016",
+    "remote_ci": {
+      "workflow_path": ".github/workflows/ci.yml",
+      "run_id": 48782585199,
+      "run_number": 20,
+      "run_url": "https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199",
+      "event": "push",
+      "app_id": 15368,
+      "app_slug": "github-actions",
+      "started_at_utc": "2026-12-11T12:27:48Z",
+      "completed_at_utc": "2026-12-11T12:36:23Z",
+      "wall_clock_seconds": 515,
+      "checks_passed": 9,
+      "checks_total": 9,
+      "conclusion": "success",
+      "ai_ux_live_auto_triggered": false,
+      "workflow_runs_for_sha": 1,
+      "jobs": [
+        { "name": "console", "id": 149974593866, "duration_seconds": 24, "conclusion": "success" },
+        { "name": "migrations", "id": 149974594277, "duration_seconds": 29, "conclusion": "success" },
+        { "name": "docker-sandbox", "id": 149974594380, "duration_seconds": 32, "conclusion": "success" },
+        { "name": "unit", "id": 149974594355, "duration_seconds": 34, "conclusion": "success" },
+        { "name": "typecheck", "id": 149974594550, "duration_seconds": 54, "conclusion": "success" },
+        { "name": "e2e", "id": 149974594595, "duration_seconds": 113, "conclusion": "success" },
+        { "name": "ui-e2e", "id": 149974594304, "duration_seconds": 210, "conclusion": "success" },
+        { "name": "pg-integration (m1-to-m7-suites)", "id": 149974594468, "duration_seconds": 387, "conclusion": "success" },
+        { "name": "pg-integration (core-governance-and-batch5)", "id": 149974594571, "duration_seconds": 512, "conclusion": "success" }
+      ]
+    },
+    "tracked_test_file_counts_on_baseline": {
+      "packages_unit_test_ts": 31,
+      "tests_unit_ts": 8,
+      "tests_integration_ts": 61,
+      "tests_e2e_ts": 7,
+      "tests_browser_spec_ts": 3,
+      "total_tracked_test_and_spec_files": 110,
+      "default_ci_live_model_e2e": 0
+    },
+    "historical_ci_runs_preserved": [
+      { "sha": "448acd882204df3bcd516f614f8df94e4c185716", "run_id": 48729671396, "result": "9/9 PASS", "label": "Phase 2.1 Q-04 Path 2" },
+      { "sha": "d0708d4925ba6457a24fa105f7e4b40ce9657f93", "run_id": 48703203354, "result": "9/9 PASS", "label": "Phase 2 BLK-E04 Live Codex Probe" },
+      { "sha": "17d787d7d0e9c210f4a8e4fc88d0a6507943949c", "run_id": 48604707357, "result": "9/9 PASS", "label": "Phase 1 BLK-E02/E03/E04b" },
+      { "sha": "cd154d9a613c2a1b43db7a939e8d20438a57a20d", "run_id": 48563130306, "result": "9/9 PASS", "label": "Wave 3 Founder Decisions" },
+      { "sha": "0c34c9f24d3040eedb5ddb1f25dbe84e18424519", "run_id": 48348169151, "result": "9/9 PASS", "label": "Batch 5.4.1 DENY/Redaction/RLS Hardening" },
+      { "sha": "d0cd59c99d909fc5b261c6ebb52230a9e6e2389a", "run_id": 48289696645, "result": "9/9 PASS", "label": "Batch 5.4 Governance Closure" },
+      { "sha": "ce8aee2806364df3a26457f7282701e06b8b9d23", "run_id": 48250600611, "result": "9/9 PASS", "label": "Batch 5.3.1 CI Recovery" }
+    ]
+  },
+  "m0_closure_prep_layer": {
+    "layered_on_verified_baseline_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
+    "scope": "Governance re-audit, machine-readable M0 status index + unit test, BLK-C01 five-source pre-review archive (pending human Founder/Legal sign-off), M1-G08 Branch Protection live verification & admin playbook update, M0 Final Acceptance Package, M1-M15 Execution Roadmap Baseline, and CrossVerify six-role cross-review adjudication.",
+    "zero_production_code_or_migration_mutations": true,
+    "new_deliverables": [
+      "docs/governance/M0_STATUS_INDEX.json",
+      "tests/unit/m0-governance-status-index.test.ts",
+      "docs/compliance/BLK_C01_REVIEW_MANIFEST.json",
+      "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md",
+      "docs/governance/M0_FINAL_ACCEPTANCE_PACKAGE.md",
+      "docs/governance/M1_M15_EXECUTION_ROADMAP_BASELINE.md",
+      "docs/governance/M0_CROSSVERIFY_ADJUDICATION_REPORT.md"
+    ]
+  },
+  "founder_decisions": {
+    "ledger_path": "docs/governance/FOUNDER_DECISIONS.md",
+    "sections_1_to_7_checked": 29,
+    "sections_1_to_7_unchecked": 22,
+    "sections_1_to_7_total": 51,
+    "actionable_total_excluding_mutually_exclusive_rls_plan_b": 50,
+    "resolved_slots_including_rls_plan_b": 30,
+    "bucket_1_m0_to_m1_mandatory_complete": true,
+    "post_wave_ratifications": [
+      {
+        "id": "THREAT_MODEL_SEC_9_2",
+        "approved_at_utc": "2026-12-10T17:56Z",
+        "scope": "Controlled M0/M1 single-host pilot only (production microVM gate retained)",
+        "ref": "docs/security/THREAT_MODEL.md"
+      },
+      {
+        "id": "Q04_PATH_2_CANCEL_AMENDMENT",
+        "approved_at_utc": "2026-12-11T05:53Z",
+        "scope": "Dual-track closure of BLK-E04 / M1-G06 / FD-04 / G03 (10/10 conclusive, $0 extra spend; raw proxyInFlightAborted=0 preserved)",
+        "ref": "docs/governance/Q04_CODEX_LIVE_PROBE_BRIEF.md"
+      },
+      {
+        "id": "Q13_FORMALIZATION_OPTION_A_M1_M4",
+        "approved_date": "2026-12-11",
+        "session_submission_utc": "2026-12-11T10:41:28Z",
+        "committed_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
+        "scope": "M1-M4 PostgreSQL sole authoritative persistent workflow business-state store; Supplementary Founder Instructions: None",
+        "ref": "docs/governance/Q13_DECISION_RECORD.md"
+      }
+    ]
+  },
+  "q13_and_adr0016_boundaries": {
+    "decision_record": "docs/governance/Q13_DECISION_RECORD.md",
+    "authoritative_in_repo_adr0016": "docs/governance/CORE_ADR_DECISION_MATRIX.md#L90",
+    "external_readonly_upstream_adr0016_sha256": "9fe19130c0ddfbee0018401459e01ff9e57f5bd5b4780d80a8c619cac2f27b4a",
+    "in_repo_adr_files_expected": [
+      "docs/adr/ADR-0044-api-authorization-and-route-mapping.md"
+    ],
+    "signed_adrs_count": 8,
+    "total_adrs_count": 44,
+    "four_binding_clauses": [
+      "PostgreSQL is the sole authoritative persistent workflow business-state store throughout M1-M4.",
+      "Temporal is NOT a second task, budget, or authorization authority.",
+      "External orchestration must invoke authorized, idempotent OPC OS commands.",
+      "Any future Temporal integration requires a separate ADR and explicit Founder approval."
+    ],
+    "non_commandbus_guarded_maintenance_transactions": [
+      {
+        "function": "wakeDueWaits",
+        "location": "packages/kernel/src/services/waits.ts:572,578-579",
+        "lock_scope": "opc.company_guard FOR UPDATE",
+        "callers": [
+          "apps/server/src/background-runtime.ts:3480 (housekeeping loop)",
+          "apps/server/src/background-runtime.ts:7184 (expired setup-claim recovery)"
+        ],
+        "planned_migration": "Stage 2 BLK-E06 (#17 WakeStep — migrate both callers)"
+      },
+      {
+        "function": "promoteQueuedTickets",
+        "location": "packages/kernel/src/services/quota-queue.ts:2758,2769-2770",
+        "lock_scope": "opc.company_guard FOR UPDATE",
+        "callers": [
+          "apps/server/src/background-runtime.ts:3492-3527 (call at :3518)"
+        ]
+      }
+    ],
+    "additional_guarded_runtime_diagnostic_writes_cross_ref": [
+      "apps/server/src/background-runtime.ts:11732,11794 (opc.company_guard FOR SHARE + opc.step FOR UPDATE diagnostic write to opc.step.blocked_reason; tracked under BLK-E05 105/35/1 inventory)"
+    ],
+    "six_preserved_engineering_risks": [
+      "company_guard contention",
+      "Long transaction duration",
+      "PostgreSQL availability",
+      "Outbox delivery semantics",
+      "External action UNKNOWN reconciliation",
+      "Cross-host Recovery Epoch Anchor under Q-14"
+    ],
+    "eight_explicit_out_of_scope_exclusions": [
+      "RLS migration 0011 promotion",
+      "Modification of opc_dev",
+      "Production database role switching",
+      "Production deployment",
+      "External side effects",
+      "Temporal integration",
+      "M1 admission",
+      "Automatic approval of Q-03, other ADRs, or SEM-DEP items"
+    ]
+  },
+  "m1_entry_gates": {
+    "summary": {
+      "total": 10,
+      "closed": 6,
+      "admission_decision_cleared_execution_deferred_to_m1_hardening": 1,
+      "conditional_non_blocking_partial": 1,
+      "hard_blocked": 2,
+      "pre_m1_engineering_hard_blockers_remaining": 0
+    },
+    "gates": [
+      {
+        "gate_id": "M1-G01",
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 1 (Founder)",
+        "summary": "Wave 1 (Q-13, Q-03 11/16, 7 Core ADRs, SEM-DEP-01..08) + Wave 2 SEM-DEP-09 signed 2026-12-10; Q-13 formalized 2026-12-11 on 5399b58."
+      },
+      {
+        "gate_id": "M1-G02",
+        "status": "CLOSED_STAGE_1",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 2 (Engineering)",
+        "summary": "Stage 1 (BLK-E02) closed on 17d787d / Run #48604707357: ADR-0044 + 228-route OPENAPI.yaml + #1 CreateTask HTTP 400 strip -> 44-API restored to 14/27/0/3. Stage 2 (BLK-E06/E07) mandatory before M1 exit."
+      },
+      {
+        "gate_id": "M1-G03",
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 1 (Founder)",
+        "summary": "Q-06 + 4 finite quotas (5/3/10/60000ms) + MVP-05 ($2/$15/$100 + 20%) + MVP-06 circuit breakers signed 2026-12-10."
+      },
+      {
+        "gate_id": "M1-G04",
+        "status": "ADMISSION_DECISION_CLEARED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 1 (Signed) + Bucket 2 (M1 Hardening BLK-E05)",
+        "summary": "Founder signed RLS-PLAN-A 2026-12-10. Live 0011 129-table cutover (BLK-E05) gated to M1 Hardening after M0 close; opc_dev untouched at 0/129 RLS; staged 0011 12/12 PASS in disposable PG16."
+      },
+      {
+        "gate_id": "M1-G05",
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 2 + Founder",
+        "summary": "docs/security/THREAT_MODEL.md + 11 new negative tests (BLK-E03, CrossVerify PASS) ratified by Founder 2026-12-10T17:56Z for controlled M0/M1 single-host pilot (production microVM gate retained)."
+      },
+      {
+        "gate_id": "M1-G06",
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 2 + Founder",
+        "summary": "BLK-E04 / FD-04 / G03 closed 2026-12-11T05:53Z via Founder Path 2 dual-track evidence (10/10 conclusive: 8 supported + 2 unsupported [checkpoint, resume] + 0 unknown; raw proxyInFlightAborted=0 preserved; DEV-001 prod Codex remains under Sec 7)."
+      },
+      {
+        "gate_id": "M1-G07",
+        "status": "BLOCKED",
+        "hard_blocker_now": true,
+        "owner_bucket": "Human Founder / Legal (BLK-C01)",
+        "summary": "BLK-E04b evaluation/rubric JCS hashes CLOSED (17d787d); remaining hard blocker is human Founder/Legal BLK-C01 sign-off for all 5 MVP-02 sources (verified_whitelist_count = 0, automated ingestion BLOCKED, nist-nvd-cve-v2 API ToU requires human browser save)."
+      },
+      {
+        "gate_id": "M1-G08",
+        "status": "BLOCKED",
+        "hard_blocker_now": true,
+        "owner_bucket": "Bucket 3 (Repo Admin zcking2026-cpu)",
+        "summary": "Live GitHub API 2026-12-11T13:21:24Z confirms 4/4 branches protected=false, rulesets=[], rules/branches/*=[], and ci.yml HTTP 404 on main & fix/core-reliability-remediation. Status: NOT_ACTIVE / BLOCKED ON ADMIN EXECUTION."
+      },
+      {
+        "gate_id": "M1-G09",
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 2 (Engineering)",
+        "summary": "Pre-change remote CI Run #48782585199 on 5399b58 verified 9/9 Checks completed/success (app_id: 15368, ai-ux-live.yml zero auto-trigger)."
+      },
+      {
+        "gate_id": "M1-G10",
+        "status": "PARTIAL",
+        "hard_blocker_now": false,
+        "owner_bucket": "Bucket 1 (Founder, conditional)",
+        "summary": "Code enforces fail-closed blockUnconfiguredOutboundDispatch: true (actionAdapter = undefined). Non-blocking while outbound remains disabled; requires per-channel Sec 7 sign-off before enabling real outbound dispatch."
+      }
+    ]
+  },
+  "m0_requirements_frozen_baseline": {
+    "source_matrix": "OPC-OS-v4.0.0-draft/specifications/TRACEABILITY_MATRIX.csv",
+    "source_matrix_sha256": "bb922857fc189a910f364416384c5aacbebd09ad09d92e25bb745988bf576b51",
+    "frozen_baseline_batch": "Batch 5.4.2 (0c34c9f, 2026-12-09)",
+    "total_m0_requirements": 31,
+    "verified": 1,
+    "partial": 27,
+    "blocked": 3,
+    "not_started": 0,
+    "full_301_matrix_frozen_counts": {
+      "total": 301,
+      "verified": 36,
+      "partial": 216,
+      "implemented_unverified": 7,
+      "blocked": 10,
+      "not_started": 32,
+      "untraced": 0
+    }
+  },
+  "api_authorization_matrix": {
+    "audit_doc": "docs/governance/API_AUTHORIZATION_MATRIX_AUDIT.md",
+    "total": 44,
+    "verified": 14,
+    "partial": 27,
+    "blocked": 0,
+    "not_started": 3,
+    "openapi_spec": "docs/api/OPENAPI.yaml",
+    "openapi_route_count": 228
+  },
+  "database_and_rls_state": {
+    "active_migrations_dir": "migrations",
+    "active_migration_count": 11,
+    "active_migration_range": "0000..0010",
+    "unapproved_0011_in_active_migrations": 0,
+    "opc_table_count": 129,
+    "tenant_fk_count": 499,
+    "opc_dev_rls_enabled_tables": 0,
+    "opc_dev_untouched": true,
+    "staged_0011_dir": "docs/migrations/0011_rls_candidate",
+    "staged_0011_disposable_pg16_tests": "12/12 PASS (11/11 readiness + 1/1 prototype)",
+    "rls_founder_decision": "RLS-PLAN-A (live BLK-E05 cutover gated to M1 Hardening after M0 close)"
+  },
+  "evaluation_and_compliance_m1_g07": {
+    "blk_e04b_manifest": "docs/evaluation/PRE_M1_EVALUATION_MANIFEST.json",
+    "blk_e04b_manifest_role": "IMMUTABLE_FROZEN_PRE_M1_EVALUATION_SNAPSHOT (do not mutate during BLK-C01 sign-off; live compliance state tracked in docs/compliance/BLK_C01_REVIEW_MANIFEST.json)",
+    "holdout_hash": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+    "protocol_hash": "f4f303bcb91db9130aef7c38eb8c5a346e9fc5b6fb97f5235adf0249279fd36f",
+    "rubric_hash": "096d672dccb8803799929a47ed64c3ad5f6cf19f16f235265c0c95a49604a9d9",
+    "blk_c01_manifest": "docs/compliance/BLK_C01_REVIEW_MANIFEST.json",
+    "blk_c01_signoff_package": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md",
+    "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
+    "blk_c01_preliminary_capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY (requires Founder/Legal Path A independent recapture OR Path B verified URL/content/SHA-256 + written Q-15 intake amendment; human browser save mandatory for nvd.nist.gov/developers/terms-of-use)",
+    "current_live_ingestion_block_mechanism": "NO_LIVE_EXTERNAL_CRAWLER_ENTRYPOINT_IMPLEMENTED",
+    "crawl_denied_runtime_contract": "DECLARED_CONTRACT_REQUIRED_AT_FIRST_FUTURE_INGESTION_BOUNDARY",
+    "required_source_count": 5,
+    "sources_with_zero_open_snapshot_gaps": 3,
+    "sources_with_advisory_currency_check_only": 1,
+    "sources_with_blocking_missing_snapshot": 1,
+    "verified_whitelist_count": 0,
+    "sources_human_legal_verified": 0,
+    "automated_ingestion_blocked": true,
+    "required_sources": [
+      "nist-nvd-cve-v2",
+      "cisa-kev-catalog",
+      "github-releases-ghsa",
+      "arxiv-cc-by-oai",
+      "ietf-rfc-index"
+    ]
+  },
+  "crossverify_six_role_adjudication": {
+    "report_path": "docs/governance/M0_CROSSVERIFY_ADJUDICATION_REPORT.md",
+    "host_family": "google",
+    "external_cross_family_reviewer": "gpt-sol62 (codex/gpt-6.2-sol, openai)",
+    "audits": [
+      {
+        "audit_id": "aud_46ec913426cadeba",
+        "roles": ["architecture", "database"],
+        "decision_id": "dec_abe47060203f",
+        "outcome": "ACCEPT",
+        "round3_severity_counts": { "critical": 0, "high": 0, "medium": 0, "low": 0 },
+        "round3_verdict": "ESCALATE_EXTERNAL_SANDBOX_ONLY"
+      },
+      {
+        "audit_id": "aud_c0a3e689aef530ae",
+        "roles": ["security", "compliance"],
+        "discussion_thread_id": "thr_90b0a926a542888c",
+        "decision_id": "dec_e4511ef4efaa",
+        "outcome": "PARTIAL_ACCEPT",
+        "round3_severity_counts": { "critical": 0, "high": 1, "medium": 1, "low": 0 },
+        "round3_verdict": "ESCALATE_WITH_POST_R3_LOCAL_HARDENING_OF_F009_AND_DEFERRED_F007"
+      },
+      {
+        "audit_id": "aud_92aa9673f92522b6",
+        "roles": ["engineering", "governance"],
+        "decision_id": "dec_bcc981f3aa53",
+        "outcome": "ACCEPT",
+        "round3_severity_counts": { "critical": 0, "high": 1, "medium": 2, "low": 0 },
+        "round3_verdict": "ESCALATE_WITH_POST_R3_LOCAL_HARDENING_OF_F002"
+      }
+    ]
+  },
+  "branch_protection_m1_g08": {
+    "status": "NOT_ACTIVE",
+    "blocker": "BLOCKED_ON_ADMIN_EXECUTION",
+    "enforcement_mechanism": null,
+    "live_verified_at_utc": "2026-12-11T13:21:24.260Z",
+    "sole_admin": "zcking2026-cpu",
+    "rulesets_count": 0,
+    "protected_branches_count": 0,
+    "total_remote_branches": 4,
+    "required_protected_bases": [
+      "main",
+      "fix/core-reliability-remediation"
+    ],
+    "verified_protected_bases": [],
+    "mode1_readback_verified": false,
+    "mode1_readback_evidence_ref": null,
+    "verified_pr_run_evidence_by_base": {},
+    "base_branches_missing_ci_yml": [
+      "main",
+      "fix/core-reliability-remediation"
+    ],
+    "spec_path": ".github/BRANCH_PROTECTION.md",
+    "verification_report_path": "docs/governance/BRANCH_PROTECTION_VERIFICATION.md"
+  },
+  "canonical_documents": {
+    "status_index": "docs/governance/M0_STATUS_INDEX.json",
+    "m0_final_acceptance_package": "docs/governance/M0_FINAL_ACCEPTANCE_PACKAGE.md",
+    "m0_final_readiness_report": "docs/governance/M0_FINAL_READINESS_REPORT.md",
+    "m1_entry_blocker_register": "docs/governance/M1_ENTRY_BLOCKER_REGISTER.md",
+    "m0_closure_review_historical_snapshot": "docs/governance/M0_CLOSURE_REVIEW.md",
+    "founder_decisions": "docs/governance/FOUNDER_DECISIONS.md",
+    "founder_decision_wave_plan": "docs/governance/FOUNDER_DECISION_WAVE_PLAN.md",
+    "implementation_evidence": "docs/governance/IMPLEMENTATION_EVIDENCE.md",
+    "q13_decision_record": "docs/governance/Q13_DECISION_RECORD.md",
+    "core_adr_decision_matrix": "docs/governance/CORE_ADR_DECISION_MATRIX.md",
+    "design_to_code_traceability": "docs/governance/DESIGN_TO_CODE_TRACEABILITY.md",
+    "api_authorization_matrix_audit": "docs/governance/API_AUTHORIZATION_MATRIX_AUDIT.md",
+    "branch_protection_spec": ".github/BRANCH_PROTECTION.md",
+    "branch_protection_verification": "docs/governance/BRANCH_PROTECTION_VERIFICATION.md",
+    "blk_c01_signoff_package": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md",
+    "m1_m15_roadmap_baseline": "docs/governance/M1_M15_EXECUTION_ROADMAP_BASELINE.md",
+    "m0_crossverify_adjudication_report": "docs/governance/M0_CROSSVERIFY_ADJUDICATION_REPORT.md"
+  }
+}

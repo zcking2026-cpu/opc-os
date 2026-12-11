@@ -1,0 +1,88 @@
+{
+  "schema_version": "opc.compliance.source_rights.v1",
+  "gate_id": "M1-G07",
+  "blocker_id": "BLK-C01",
+  "source_id": "cisa-kev-catalog",
+  "source_name": "CISA Known Exploited Vulnerabilities (KEV) Catalog JSON Feed",
+  "canonical_endpoint_url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+  "endpoint_fetched_by_agent": false,
+  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
+  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures), plus committed per-source Founder/Legal sign-off.",
+  "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L84",
+  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+  "whitelist_active": false,
+  "automated_ingestion_authorized": false,
+  "license_spdx_or_class": "US-Gov-Public-Domain-Website (CISA Linking Policy; 17 U.S.C. § 105 scope & non-US commercial reuse require legal confirmation)",
+  "commercial_synthesis_permitted": null,
+  "commercial_synthesis_preliminary_assessment": "UNKNOWN_PENDING_HUMAN_LEGAL_CONFIRMATION",
+  "allowed_uses_observed_from_official_docs": [
+    "CISA Linking Policy states verbatim: 'CISA.gov (www.cisa.gov) is the official website of the Cybersecurity and Infrastructure Security Agency (CISA). It is a public domain website, so you can link to CISA.gov at no cost and without specific permissions.' (tos-snapshot-2026-12-11-cisa-linking-policy.html).",
+    "CISA Terms of Use permits authorized viewing/use of general information subject to security, monitoring, and no-disruption terms (tos-snapshot-2026-12-11-cisa-terms-use.html)."
+  ],
+  "prohibited_uses_observed_from_official_docs": [
+    "Links may NOT be used to imply relationship, affiliation, sponsorship, or endorsement by CISA.gov, or 'to promote any commercial product or service' (tos-snapshot-2026-12-11-cisa-linking-policy.html).",
+    "CISA does not and cannot authorize use of copyrighted materials contained in third-party linked websites (tos-snapshot-2026-12-11-cisa-linking-policy.html).",
+    "Causing technical disruption incurs civil/criminal liability; absence of access controls is not authorization; non-U.S. viewers must verify compliance with local laws (tos-snapshot-2026-12-11-cisa-terms-use.html)."
+  ],
+  "attribution_required": true,
+  "attribution_requirement_detail": "Attribute factual KEV entries neutrally to CISA KEV Catalog with canonical URL without implying CISA affiliation, sponsorship, endorsement, or commercial product promotion; do not use DHS/CISA seals or logos.",
+  "redistribution_restrictions": [
+    "No CISA/DHS logo or seal usage; no promotional endorsement claims.",
+    "External vendor advisories referenced in KEV notes field are third-party copyrighted materials and must not be copied verbatim.",
+    "CISA /terms-use does not include an explicit foreign-copyright waiver (unlike NIST); non-U.S. commercial redistribution relies on legal assessment of factual data / 17 U.S.C. § 105."
+  ],
+  "rate_limit_rule": "UNKNOWN_NO_PUBLISHED_NUMERIC_RATE_LIMIT (respect polite polling <= 1x/hour with conditional ETag/If-Modified-Since to avoid technical disruption under CISA Terms of Use).",
+  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (CISA Terms of Use expressly requires non-U.S. users to verify local-jurisdiction legality; KEV feed contains vulnerability metadata without personal data, subject to legal verification).",
+  "archived_official_snapshots": [
+    {
+      "filename": "tos-snapshot-2026-12-11-cisa-terms-use.html",
+      "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-terms-use.html",
+      "source_url": "https://www.cisa.gov/terms-use",
+      "final_url": "https://www.cisa.gov/terms-use",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 55313,
+      "sha256": "b6d62935c1f241a01cfc78a12a1ec027ac133384acb39dac8f7c565dde9d9b52",
+      "retrieval_method": "direct_http_get_official_legal_page_only"
+    },
+    {
+      "filename": "tos-snapshot-2026-12-11-cisa-linking-policy.html",
+      "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-linking-policy.html",
+      "source_url": "https://www.cisa.gov/linking-policy",
+      "final_url": "https://www.cisa.gov/linking-policy",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 53632,
+      "sha256": "b0705b4393e1049492d43603b78f64b456903361a97421efd634a9042d700d46",
+      "retrieval_method": "direct_http_get_official_legal_page_only"
+    },
+    {
+      "filename": "tos-snapshot-2026-12-11-cisa-website-policies.html",
+      "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-website-policies.html",
+      "source_url": "https://www.cisa.gov/website-privacy-policy",
+      "final_url": "https://www.cisa.gov/privacy-policy",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 61533,
+      "sha256": "4c4a0158263e269c0faff5ff499e4f473667b7af8a9021edac329091f674edf3",
+      "retrieval_method": "direct_http_get_official_legal_page_only"
+    }
+  ],
+  "missing_or_blocked_official_snapshots": [],
+  "unresolved_legal_questions_for_human_review": [
+    "Confirm legal acceptability of citing CISA KEV structured facts inside a commercial brief given CISA Linking Policy's 'may not be used ... to promote any commercial product or service' clause.",
+    "Confirm foreign-copyright and non-U.S. jurisdiction treatment under CISA Terms of Use (which lacks NIST's explicit foreign-copyright waiver)."
+  ],
+  "verified_by": null,
+  "verified_at_utc": null,
+  "review_expiry_utc": null,
+  "human_signoff": {
+    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
+    "signed_by": null,
+    "role": null,
+    "signed_at_utc": null,
+    "decision": null,
+    "max_review_validity_days": 180,
+    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment and per-source sign-off."
+  }
+}

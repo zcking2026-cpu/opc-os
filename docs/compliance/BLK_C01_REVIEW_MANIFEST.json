@@ -1,0 +1,155 @@
+{
+  "schema_version": "opc.compliance.blk_c01_manifest.v1",
+  "gate_id": "M1-G07",
+  "blocker_id": "BLK-C01",
+  "gate_status": "BLOCKED_PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
+  "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
+  "verified_whitelist_count": 0,
+  "automated_ingestion_blocked": true,
+  "current_live_ingestion_block_mechanism": "NO_LIVE_EXTERNAL_CRAWLER_ENTRYPOINT_IMPLEMENTED",
+  "fail_closed_error_code": "CRAWL_DENIED",
+  "crawl_denied_runtime_status": "DECLARED_CONTRACT_REQUIRED_AT_FIRST_FUTURE_INGESTION_BOUNDARY",
+  "crawl_denied_contract_note": "Current live-ingestion block is enforced structurally by the absence of any live automated external crawler/ingestion entry point in runtime code (offline synthetic fixtures only). CRAWL_DENIED is the required fail-closed runtime error contract (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md §3) that MUST be implemented and tested at the first future M1/M3 ingestion boundary before any live retrieval is enabled.",
+  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
+  "human_intake_requirement": "All 10 Agent-collected HTML files are preliminary pre-review captures collected under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading any source to VERIFIED, Founder/Legal MUST choose either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures). Under BOTH Path A and Path B, human browser capture + SHA-256 of https://nvd.nist.gov/developers/terms-of-use (nist-nvd-cve-v2), IETF IPMC currency check (ietf-rfc-index), and committed per-source Founder/Legal sign-offs remain mandatory.",
+  "prepared_at_utc": "2026-12-11T13:26:00Z",
+  "pre_change_verified_baseline_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
+  "pre_change_verified_ci_run_id": 48782585199,
+  "required_source_count": 5,
+  "sources_with_zero_open_snapshot_gaps": 3,
+  "sources_with_advisory_currency_check_only": 1,
+  "sources_with_blocking_missing_snapshot": 1,
+  "sources_human_legal_verified": 0,
+  "roster_reduction_prohibited_notice": "Per Founder directive and Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md §4.2, all 5 signed MVP-02 sources must remain in this roster; any reduction requires explicit Founder decision.",
+  "agent_authority_boundary": "Agent collected 10 preliminary pre-review captures of official public legal documentation pages ONLY under the 2026-12-11 Founder M0 Closure Execution Directive (zero dataset/feed endpoints fetched), computed SHA-256 digests, and drafted structured pending source-rights.json files. These captures are PRELIMINARY_AGENT_PRE_REVIEW_ONLY and are NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Agent did NOT sign for Legal, did NOT infer commercial authorization, did NOT bypass Cloudflare on nvd.nist.gov, and did NOT upgrade any source to VERIFIED.",
+  "sources": [
+    {
+      "source_id": "nist-nvd-cve-v2",
+      "rights_file": "docs/compliance/sources/nist-nvd-cve-v2/source-rights.json",
+      "legal_review_status": "BLOCKED_MISSING_NVD_API_TOU_SNAPSHOT",
+      "whitelist_active": false,
+      "archived_snapshot_count": 1,
+      "blocking_missing_snapshot_count": 1,
+      "advisory_currency_check_count": 0,
+      "missing_or_blocked_count": 1,
+      "snapshots": [
+        {
+          "rel_path": "docs/compliance/sources/nist-nvd-cve-v2/tos-snapshot-2026-12-11-nist-copyright.html",
+          "source_url": "https://www.nist.gov/open/copyright-fair-use-and-licensing-statements-srd-data-software-and-technical-series-publications",
+          "bytes": 94035,
+          "sha256": "a0742a9d1801677568480c5b5a9ed31feeddbc074796bfd2cea5cb682610115a",
+          "raw_http_response_bytes": 94062,
+          "raw_http_response_sha256": "c31693e3d4acf129e7f1a9839f43ee10a85e92cc1ca2bd5fd1f382b3b6e0a335",
+          "redaction_note": "Single non-legal NIST Drupal <head> nist_map.mapbox_access_token string redacted to respect GitHub Push Protection without bypass; legal <body> text is untouched."
+        }
+      ],
+      "human_action_required": "Save rendered https://nvd.nist.gov/developers/terms-of-use in human browser (blocked by Angular SPA + Cloudflare challenge script on HTTP GET), record SHA-256, and complete Legal sign-off."
+    },
+    {
+      "source_id": "cisa-kev-catalog",
+      "rights_file": "docs/compliance/sources/cisa-kev-catalog/source-rights.json",
+      "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+      "whitelist_active": false,
+      "archived_snapshot_count": 3,
+      "blocking_missing_snapshot_count": 0,
+      "advisory_currency_check_count": 0,
+      "missing_or_blocked_count": 0,
+      "snapshots": [
+        {
+          "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-terms-use.html",
+          "source_url": "https://www.cisa.gov/terms-use",
+          "bytes": 55313,
+          "sha256": "b6d62935c1f241a01cfc78a12a1ec027ac133384acb39dac8f7c565dde9d9b52"
+        },
+        {
+          "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-linking-policy.html",
+          "source_url": "https://www.cisa.gov/linking-policy",
+          "bytes": 53632,
+          "sha256": "b0705b4393e1049492d43603b78f64b456903361a97421efd634a9042d700d46"
+        },
+        {
+          "rel_path": "docs/compliance/sources/cisa-kev-catalog/tos-snapshot-2026-12-11-cisa-website-policies.html",
+          "source_url": "https://www.cisa.gov/website-privacy-policy",
+          "bytes": 61533,
+          "sha256": "4c4a0158263e269c0faff5ff499e4f473667b7af8a9021edac329091f674edf3"
+        }
+      ],
+      "human_action_required": "Review archived CISA Terms of Use & Linking Policy (confirm non-promotional commercial citation & non-U.S. jurisdiction treatment) and sign off."
+    },
+    {
+      "source_id": "github-releases-ghsa",
+      "rights_file": "docs/compliance/sources/github-releases-ghsa/source-rights.json",
+      "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+      "whitelist_active": false,
+      "archived_snapshot_count": 2,
+      "blocking_missing_snapshot_count": 0,
+      "advisory_currency_check_count": 0,
+      "missing_or_blocked_count": 0,
+      "snapshots": [
+        {
+          "rel_path": "docs/compliance/sources/github-releases-ghsa/tos-snapshot-2026-12-11-github-tos.html",
+          "source_url": "https://docs.github.com/en/site-policy/github-terms/github-terms-of-service",
+          "bytes": 374185,
+          "sha256": "945448f1d567ab4f281789711f186657c0b6938bb897c7b9d755802519075e4b"
+        },
+        {
+          "rel_path": "docs/compliance/sources/github-releases-ghsa/tos-snapshot-2026-12-11-github-additional-terms.html",
+          "source_url": "https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features",
+          "bytes": 200282,
+          "sha256": "23f761b40368f33a995d100384a4e24bc04463e09ba98db4e79f35f8c751f387"
+        }
+      ],
+      "human_action_required": "Review GHSA CC-BY-4.0 + GitHub ToS Section H (non-resale API boundary & per-repo OSI release license filter) and sign off."
+    },
+    {
+      "source_id": "arxiv-cc-by-oai",
+      "rights_file": "docs/compliance/sources/arxiv-cc-by-oai/source-rights.json",
+      "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+      "whitelist_active": false,
+      "archived_snapshot_count": 2,
+      "blocking_missing_snapshot_count": 0,
+      "advisory_currency_check_count": 0,
+      "missing_or_blocked_count": 0,
+      "snapshots": [
+        {
+          "rel_path": "docs/compliance/sources/arxiv-cc-by-oai/tos-snapshot-2026-12-11-arxiv-api-tou.html",
+          "source_url": "https://info.arxiv.org/help/api/tou.html",
+          "bytes": 84988,
+          "sha256": "2fe6f8d90802452678a0cd97d9416b9f04fa21faace271773a5aa170ba72e6fd"
+        },
+        {
+          "rel_path": "docs/compliance/sources/arxiv-cc-by-oai/tos-snapshot-2026-12-11-arxiv-license.html",
+          "source_url": "https://info.arxiv.org/help/license/index.html",
+          "bytes": 101096,
+          "sha256": "1313b975dfedaa773f87a7330d8ee20f5ebcc4411a6a9398f5cc1a94dcc0c450"
+        }
+      ],
+      "human_action_required": "Confirm CC0 1.0 descriptive-metadata commercial scope, strict fail-closed exclusion of PDFs/non-CC papers, and global 1-req/3s single-connection throttle, then sign off."
+    },
+    {
+      "source_id": "ietf-rfc-index",
+      "rights_file": "docs/compliance/sources/ietf-rfc-index/source-rights.json",
+      "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
+      "whitelist_active": false,
+      "archived_snapshot_count": 2,
+      "blocking_missing_snapshot_count": 0,
+      "advisory_currency_check_count": 1,
+      "missing_or_blocked_count": 1,
+      "snapshots": [
+        {
+          "rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-ietf-tlp-5.html",
+          "source_url": "https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/",
+          "bytes": 71299,
+          "sha256": "c2679e5f020e3fc717d44ee4bffd3e650ba0a1df4f2b146a42e03dbe2a201afd"
+        },
+        {
+          "rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-rfc-editor-about.html",
+          "source_url": "https://www.rfc-editor.org/about/",
+          "bytes": 86458,
+          "sha256": "2628d0860bb761dd158fc00c05ea9c97e9bc7a0185c1c4ba74a2ba65de33cc69"
+        }
+      ],
+      "human_action_required": "Confirm whether IETF IPMC has published any successor to TLP 5.0, confirm bibliographic-metadata-only scope under TLP 5.0 §3.d.i (no derivative RFC prose outside IETF Standards Process) & pre-2015 RFCs, and sign off."
+    }
+  ]
+}
