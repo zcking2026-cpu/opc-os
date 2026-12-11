@@ -25,6 +25,7 @@ export * from './sandbox/docker-sandbox.js';
 export * from './probes/types.js';
 export * from './probes/sandbox-probe.js';
 export * from './probes/model-probe.js';
+export * from './probes/codex-live-probe.js';
 export * from './probes/coding-cli-probe.js';
 export * from './probes/run-probes.js';
 export * from './testing/mock-model-provider.js';

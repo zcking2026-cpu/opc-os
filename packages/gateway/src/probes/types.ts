@@ -59,15 +59,84 @@ export interface ModelProbeResult {
 export type CodingCliAvailability = 'supported' | 'unsupported' | 'not_installed';
 
 /**
+ * Per-sub-probe spend & request ledger captured by the host-side metered proxy.
+ */
+export interface LiveCodexSubProbeLedger {
+  readonly subProbeId: string;
+  readonly requestCount: number;
+  readonly paidRequestCount: number;
+  readonly settledPaidRequestCount: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly settledMicroUsd: string;
+  readonly activeReservedMicroUsd: string;
+  readonly worstCaseHeldMicroUsd: string;
+  readonly observedOverrunMicroUsd?: string;
+  readonly billingUnresolved: boolean;
+  readonly abortedRequests: number;
+  readonly paidReceiptConfirmedAborts: number;
+  readonly cancelTriggeredPaidReceiptAborts: number;
+  readonly rejectedRequests: number;
+}
+
+/**
+ * Per-capability empirical evidence row from the authorized `BLK-E04` live Codex probe.
+ */
+export interface LiveCodexCapabilityEvidence {
+  readonly capability: keyof CodingRuntimeCapabilities['lifecycle'];
+  readonly classification: CapabilitySupport;
+  readonly subProbeId: string;
+  readonly detail: string;
+}
+
+/**
+ * Full structured empirical evidence from an opt-in `OPC_PROBE_ALLOW_LIVE_CODEX=1` run.
+ */
+export interface LiveCodexProbeEvidence {
+  readonly probeSessionId: string;
+  readonly executedAt: string;
+  readonly durationMs: number;
+  readonly image: string;
+  readonly imageDigest: string;
+  readonly codexVersion: string;
+  readonly model: string;
+  readonly upstreamBaseUrl: string;
+  readonly sessionBudgetMicroUsd: string;
+  readonly subProbeBudgetMicroUsd: string;
+  readonly maxRequests: number;
+  readonly isolationVerified: boolean;
+  readonly isolationDetail: string;
+  readonly totalRequests: number;
+  readonly paidRequests: number;
+  readonly totalInputTokens: number;
+  readonly totalOutputTokens: number;
+  readonly settledMicroUsd: string;
+  readonly worstCaseHeldMicroUsd: string;
+  readonly observedOverrunMicroUsd?: string;
+  readonly billingUnresolved: boolean;
+  readonly billingUnresolvedReason?: string;
+  readonly orphanContainersRemaining: number;
+  readonly leakedTempDirs: number;
+  readonly unresolvedCapabilities: readonly (keyof CodingRuntimeCapabilities['lifecycle'])[];
+  readonly conclusiveZeroUnknown: boolean;
+  readonly coreLaunchFailed?: boolean;
+  readonly launchFailureDetail?: string;
+  readonly subProbes: readonly LiveCodexSubProbeLedger[];
+  readonly capabilitiesDetail: readonly LiveCodexCapabilityEvidence[];
+}
+
+/**
  * Empirically probed availability and capability matrix for a coding CLI runtime.
  */
 export interface CodingCliProbeEntry {
   readonly cli: 'codex' | 'claude';
   readonly availability: CodingCliAvailability;
+  readonly liveProbeFailed?: boolean;
   readonly version?: string;
   readonly executablePath?: string;
   readonly detail: string;
   readonly capabilities: CodingRuntimeCapabilities;
+  readonly liveCodexProbe?: LiveCodexProbeEvidence;
 }
 
 /**
@@ -86,6 +155,7 @@ export interface CodingCliProbeResult {
  */
 export interface Phase0ProbeOptions {
   readonly allowLivePaidModel?: boolean;
+  readonly allowLiveCodex?: boolean;
   readonly reportPath?: string;
   readonly writeReport?: boolean;
 }

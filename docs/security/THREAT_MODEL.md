@@ -1,8 +1,8 @@
 # OPC OS — Security & Isolation Threat Model (`BLK-E03` / `M1-G05`)
 
-> ### Governance & Baseline Consistency Header (Pre-M1 `BLK-E03` Engineering Proof — Awaiting Founder Ratification)
+> ### Governance & Baseline Consistency Header (Pre-M1 `BLK-E03` / `M1-G05` — Founder Ratified for Controlled M0/M1 Single-Host Pilot Scope)
 > - **Repository / Branch:** `https://github.com/zcking2026-cpu/opc-os` (`feat/v4-realignment-stage0-m0`)
-> - **Audit Baseline Commit SHA:** `2d48cc80d8872d0f890bd3a076f26f02756b71d1` (GitHub Actions Remote CI Run [`#48574249722`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48574249722), **9/9 Checks PASS**)
+> - **Audit Baseline Commit SHA:** `17d787d3807cb75048ccb3cf235ff77818a655ec` (GitHub Actions Remote CI Run [`#48604707357`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48604707357), **9/9 Checks PASS**; CrossVerify `aud_2872a7728143d2c9` **PASS**)
 > - **External v4.0.0 Archive Provenance (`MANIFEST_MATCH`, `0` Diffs):**
 >   - Archive ZIP SHA-256: `a2be4bbcf76770bb618ae450e11e4177555959dd0f390b632bb2c1a38289e347`
 >   - `FILE_MANIFEST.json` SHA-256: `924eed51c50411121d5eed3c13da405386945caccb8b214bfa971c4dac52d2cd` (`493` entries)
@@ -13,7 +13,7 @@
 > - **Honest Operational & Gate Status (Zero Concealment):**
 >   - **Milestone Status:** **`M0 NOT_CLOSED / DO NOT ENTER M1`** | **`NOT PRODUCTION-READY`** | **`REAL_PRODUCTION_BUSINESS = 0`**
 >   - **Database RLS Status (`RISK-01`):** Live `opc_dev` remains **`0/129` RLS superuser untouched**; PostgreSQL non-superuser RLS migration **`0011` remains staged only** under [`docs/migrations/0011_rls_candidate/`](../migrations/0011_rls_candidate/) (live cutover `BLK-E05` is strictly scheduled for M1 Hardening after M0 closure per signed `RLS-PLAN-A`).
->   - **Gate `M1-G05` Status:** Remains **`BLOCKED`** until unified repository verification completes and Founder signs the ratification block in §9 below (engineering attestation never self-ratifies).
+>   - **Gate `M1-G05` Status:** **`CLOSED (2026-12-10T17:56Z)`** — Founder (`zcking2026-cpu`) explicitly ratified §9.2 below for controlled M0/M1 single-host pilot scope ONLY (pre-Prod Firecracker/Kata/gVisor & M1 Hardening `BLK-E05` live RLS cutover gates remain strictly active).
 
 ---
 
@@ -168,7 +168,7 @@ Managed Playwright browser MCP and opt-in raw stdio external MCP servers run as 
 ### 7.3 Incident Containment & Recovery Playbook Linkage
 1. **Immediate Tenant Halt (`StopCompany` / `SAFE_STOP`):** [`stopCompany`](../../packages/kernel/src/services/governance.ts#L1196) increments `stop_epoch` and flips `opc.company_guard.stopped = true`; [`CommandBus`](../../packages/kernel/src/bus.ts#L1073-L1141) immediately blocks all mutating commands and post-stop action handoffs with `COMPANY_STOPPED` while preserving independent finance `SettleUsage`, ticket release, and reconciler `ReconcileFact`.
 2. **Instant Capability & Credential Revocation:** Quarantining/revoking a capability atomically updates `opc.capability_head` (serialized against `FOR SHARE` checks) and unregisters live tools (`unregisterCompanyToolIfTokenMatches`); revoking a principal's API bearer token immediately denies subsequent HTTP requests authenticated with that token (`401 UNAUTHORIZED` via `opc.api_token`, [`governance.ts:118-159`](../../packages/kernel/src/services/governance.ts#L118-L159)), whereas cross-organization `DataReleaseGate` containment requires revoking the source principal or applicable release grants ([`lca-router.ts:2091-2140`](../../packages/org/src/lca-router.ts#L2091-L2140), [`org-tree.ts:643-732`](../../packages/domain/src/org-tree.ts#L643-L732)).
-3. **Ambiguous Side-Effect Containment (`UNKNOWN` + `ReconcileFact`):** Timed-out or lost-receipt external actions and coding runs transition strictly to `UNKNOWN` (holding risk budget reservation and blocking blind retry/re-handoff) until an independent reconciler (enforcing SoD) records authoritative outcome via [`ReconcileFact`](../../packages/kernel/src/services/actions.ts#L267-L282).
+3. **Ambiguous Side-Effect Containment (`UNKNOWN` + `ReconcileFact` vs Coding-Run Audit):** Timed-out or lost-receipt **outbound external action dispatch attempts** transition strictly to `UNKNOWN` (holding risk budget reservation and blocking blind retry/re-handoff) until an independent reconciler (enforcing SoD) records the authoritative outcome via [`ReconcileFact`](../../packages/kernel/src/services/actions.ts#L3220-L3360). Independently, timed-out or lost-receipt **sandboxed coding runs** return `status: 'unknown'` without blind retry and record an `evolution.rd_unknown` audit event against the proposal ([`packages/evolution/src/evolution-pipeline.ts:1624`](../../packages/evolution/src/evolution-pipeline.ts#L1624)), requiring operator review before any retry.
 4. **Split-Brain DR Fencing (`recovery_epoch`):** Failover advances the external monotonic [`FileExternalEpochAnchor`](../../packages/operations/src/replay-and-recovery.ts#L943-L980); [`CommandBus`](../../packages/kernel/src/bus.ts#L807-L870) rejects any superseded site/primary with `FENCING_EPOCH_STALE`.
 
 ---
@@ -213,11 +213,11 @@ Managed Playwright browser MCP and opt-in raw stdio external MCP servers run as 
 ### 9.1 Engineering / Security Technical Attestation
 - `[x]` **Engineering Technical Attestation Completed**
   - **Date (UTC):** `2026-12-10`
-  - **Baseline SHA:** `2d48cc80d8872d0f890bd3a076f26f02756b71d1` (Remote CI Run `#48574249722` 9/9 PASS)
+  - **Baseline SHA:** `17d787d3807cb75048ccb3cf235ff77818a655ec` (`17d787d`; GitHub Actions Remote CI Run [`#48604707357`](https://github.com/zcking2026-cpu/opc-os/actions/runs/48604707357), `2026-12-10T17:29:08Z–17:37:01Z`, 9/9 Checks `completed/success`, `docker-sandbox` 4/4 files 48/48 tests PASS incl. live Docker Test 5c; CrossVerify `aud_2872a7728143d2c9` `PASS`)
   - **Attested Scope:** Authoritative repository threat model authored covering all 4 trust domains, all 12 v4.0.0 threat classes, signed Wave 2 `Q-07` Option A stratified isolation boundary (incl. non-root Linux pilot host mandate & pre-Prod Firecracker/Kata/gVisor gate), signed Wave 3 `Q-04` narrow probe-only `Q-07` isolation exception, external MCP host-process & single-host FS lock limits (`RISK-06`), fail-closed outbound dispatch (`blockUnconfiguredOutboundDispatch: true`), honest `opc_dev` `0/129` RLS disclosure (`RISK-01`), incident containment, and 11 new concrete negative security tests across 6 test suites.
 
 ### 9.2 Founder Ratification Sign-Off (`BLK-E03` / `M1-G05`)
-- `[ ]` **Founder Ratification Approved — Closes `BLK-E03` & `M1-G05` (Controlled M0/M1 Single-Host Pilot Scope ONLY; Pre-Prod microVM & `BLK-E05` Live RLS Cutover Remain Explicitly Gated)**
-  - **Founder Signature:** `______________________________`
-  - **Date (UTC):** `____-__-__`
-  - **Ratification Notes:** `Pending Founder review and written sign-off`
+- `[x]` **Founder Ratification Approved — Closes `BLK-E03` & `M1-G05` (Controlled M0/M1 Single-Host Pilot Scope ONLY; Pre-Prod microVM & `BLK-E05` Live RLS Cutover Remain Explicitly Gated)**
+  - **Founder Signature:** `zcking2026-cpu` (Direct Founder sign-off via chat Option `1`)
+  - **Date (UTC):** `2026-12-10T17:56Z` (`2026-12-11 01:56+08:00`)
+  - **Ratification Notes:** `Approved for controlled M0/M1 single-host pilot scope ONLY (retaining mandatory non-root Linux pilot host, pre-Prod Firecracker/Kata/gVisor microVM gate, and M1 Hardening BLK-E05 live RLS cutover gate).`
