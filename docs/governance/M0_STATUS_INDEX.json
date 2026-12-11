@@ -1,6 +1,6 @@
 {
   "schema_version": "opc.governance.m0_status_index.v1",
-  "index_updated_at_utc": "2026-12-11T13:35:00Z",
+  "index_updated_at_utc": "2026-12-11T15:26:00Z",
   "repository": "https://github.com/zcking2026-cpu/opc-os",
   "branch": "feat/v4-realignment-stage0-m0",
   "stage_verdict": {
@@ -53,6 +53,8 @@
       "default_ci_live_model_e2e": 0
     },
     "historical_ci_runs_preserved": [
+      { "sha": "27c21694efa93bb82fa2ea79d7cfd1b44a346960", "run_id": 48803358247, "result": "9/9 PASS", "label": "M0 Closure Prep, Status Index & CrossVerify Adjudication (499s, unit 40/561)" },
+      { "sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3", "run_id": 48782585199, "result": "9/9 PASS", "label": "Q-13 Formalization & ADR-0016" },
       { "sha": "448acd882204df3bcd516f614f8df94e4c185716", "run_id": 48729671396, "result": "9/9 PASS", "label": "Phase 2.1 Q-04 Path 2" },
       { "sha": "d0708d4925ba6457a24fa105f7e4b40ce9657f93", "run_id": 48703203354, "result": "9/9 PASS", "label": "Phase 2 BLK-E04 Live Codex Probe" },
       { "sha": "17d787d7d0e9c210f4a8e4fc88d0a6507943949c", "run_id": 48604707357, "result": "9/9 PASS", "label": "Phase 1 BLK-E02/E03/E04b" },
@@ -104,6 +106,13 @@
         "committed_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
         "scope": "M1-M4 PostgreSQL sole authoritative persistent workflow business-state store; Supplementary Founder Instructions: None",
         "ref": "docs/governance/Q13_DECISION_RECORD.md"
+      },
+      {
+        "id": "BLK_C01_PATH_B_Q15_AMENDMENT_AND_5_SOURCE_SIGNOFF",
+        "approved_at_utc": "2026-12-11T15:26:00Z",
+        "review_expiry_utc": "2027-06-01T00:00:00Z",
+        "scope": "Path B written Q-15 intake amendment + 5/5 MVP-02 sources VERIFIED (nist-nvd-cve-v2 human browser PDF capture; github-releases-ghsa strictly GHSA-only; ietf-rfc-index TLP 5.0 CURRENT_CONFIRMED via IPMC /tlp/ snapshot); automated live crawling remains fail-closed blocked until M1/M3 CRAWL_DENIED boundary",
+        "ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11"
       }
     ]
   },
@@ -167,10 +176,10 @@
   "m1_entry_gates": {
     "summary": {
       "total": 10,
-      "closed": 6,
+      "closed": 7,
       "admission_decision_cleared_execution_deferred_to_m1_hardening": 1,
       "conditional_non_blocking_partial": 1,
-      "hard_blocked": 2,
+      "hard_blocked": 1,
       "pre_m1_engineering_hard_blockers_remaining": 0
     },
     "gates": [
@@ -218,24 +227,24 @@
       },
       {
         "gate_id": "M1-G07",
-        "status": "BLOCKED",
-        "hard_blocker_now": true,
-        "owner_bucket": "Human Founder / Legal (BLK-C01)",
-        "summary": "BLK-E04b evaluation/rubric JCS hashes CLOSED (17d787d); remaining hard blocker is human Founder/Legal BLK-C01 sign-off for all 5 MVP-02 sources (verified_whitelist_count = 0, automated ingestion BLOCKED, nist-nvd-cve-v2 API ToU requires human browser save)."
+        "status": "CLOSED",
+        "hard_blocker_now": false,
+        "owner_bucket": "Human Founder / Legal (BLK-C01 — CLOSED 2026-12-11T15:26:00Z)",
+        "summary": "CLOSED on 2026-12-11T15:26:00Z UTC: BLK-E04b evaluation/rubric JCS hashes closed (17d787d) AND Founder zcking2026-cpu executed Path B written Q-15 intake amendment, direct human browser 4-page PDF capture of nvd.nist.gov/developers/terms-of-use, IETF IPMC TLP 5.0 CURRENT_CONFIRMED determination, and 5/5 MVP-02 source sign-offs (verified_whitelist_count = 5, expiry 2027-06-01T00:00:00Z; github-releases-ghsa strictly GHSA-only; automated live crawling remains structurally fail-closed blocked until M1/M3 CRAWL_DENIED boundary)."
       },
       {
         "gate_id": "M1-G08",
         "status": "BLOCKED",
         "hard_blocker_now": true,
         "owner_bucket": "Bucket 3 (Repo Admin zcking2026-cpu)",
-        "summary": "Live GitHub API 2026-12-11T13:21:24Z confirms 4/4 branches protected=false, rulesets=[], rules/branches/*=[], and ci.yml HTTP 404 on main & fix/core-reliability-remediation. Status: NOT_ACTIVE / BLOCKED ON ADMIN EXECUTION."
+        "summary": "Sole remaining pre-M1 hard blocker: Live GitHub API 2026-12-11T13:21:24Z confirms 4/4 branches protected=false, rulesets=[], rules/branches/*=[], and ci.yml HTTP 404 on main & fix/core-reliability-remediation. Status: NOT_ACTIVE / BLOCKED ON ADMIN EXECUTION."
       },
       {
         "gate_id": "M1-G09",
         "status": "CLOSED",
         "hard_blocker_now": false,
         "owner_bucket": "Bucket 2 (Engineering)",
-        "summary": "Pre-change remote CI Run #48782585199 on 5399b58 verified 9/9 Checks completed/success (app_id: 15368, ai-ux-live.yml zero auto-trigger)."
+        "summary": "Latest remote CI Run #48803358247 on 27c2169 (499s, unit 40/561) and prior Run #48782585199 on 5399b58 both verified 9/9 Checks completed/success (app_id: 15368, ai-ux-live.yml zero auto-trigger)."
       },
       {
         "gate_id": "M1-G10",
@@ -297,15 +306,15 @@
     "blk_c01_manifest": "docs/compliance/BLK_C01_REVIEW_MANIFEST.json",
     "blk_c01_signoff_package": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md",
     "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
-    "blk_c01_preliminary_capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY (requires Founder/Legal Path A independent recapture OR Path B verified URL/content/SHA-256 + written Q-15 intake amendment; human browser save mandatory for nvd.nist.gov/developers/terms-of-use)",
+    "blk_c01_preliminary_capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT (Path B written Founder Q-15 intake amendment executed 2026-12-11T15:26:00Z UTC + direct human browser 4-page PDF capture of nvd.nist.gov/developers/terms-of-use + IETF IPMC /tlp/ status snapshot; expiry 2027-06-01T00:00:00Z)",
     "current_live_ingestion_block_mechanism": "NO_LIVE_EXTERNAL_CRAWLER_ENTRYPOINT_IMPLEMENTED",
     "crawl_denied_runtime_contract": "DECLARED_CONTRACT_REQUIRED_AT_FIRST_FUTURE_INGESTION_BOUNDARY",
     "required_source_count": 5,
-    "sources_with_zero_open_snapshot_gaps": 3,
-    "sources_with_advisory_currency_check_only": 1,
-    "sources_with_blocking_missing_snapshot": 1,
-    "verified_whitelist_count": 0,
-    "sources_human_legal_verified": 0,
+    "sources_with_zero_open_snapshot_gaps": 5,
+    "sources_with_advisory_currency_check_only": 0,
+    "sources_with_blocking_missing_snapshot": 0,
+    "verified_whitelist_count": 5,
+    "sources_human_legal_verified": 5,
     "automated_ingestion_blocked": true,
     "required_sources": [
       "nist-nvd-cve-v2",

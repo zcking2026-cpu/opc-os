@@ -6,15 +6,24 @@
   "source_name": "IETF / RFC Editor Official RFC Index Metadata",
   "canonical_endpoint_url": "https://www.rfc-editor.org/rfc-index.xml",
   "endpoint_fetched_by_agent": false,
-  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
-  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures). Under BOTH Path A and Path B, the IETF IPMC TLP currency check and committed per-source Founder/Legal sign-off remain mandatory.",
+  "capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT",
+  "q15_amendment_ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11",
+  "human_intake_requirement": "Satisfied via Path B written Founder Q-15 intake amendment (2026-12-11T15:26:00Z UTC) verifying all 3 archived IETF/RFC Editor/IPMC official legal pages and Founder IETF IPMC currency determination (CURRENT_CONFIRMED for TLP 5.0).",
   "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L87",
-  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
-  "whitelist_active": false,
+  "legal_review_status": "VERIFIED",
+  "whitelist_active": true,
   "automated_ingestion_authorized": false,
-  "license_spdx_or_class": "IETF-TLP-5.0 (IETF Documents) + BSD-3-Clause (Code Components only); IPMC successor transition & non-derivative prose rule require legal review",
-  "commercial_synthesis_permitted": null,
-  "commercial_synthesis_preliminary_assessment": "UNKNOWN_PENDING_HUMAN_LEGAL_CONFIRMATION (TLP 5.0 §3.d.i prohibits derivative works of RFC prose outside IETF Standards Process; bibliographic metadata indexing vs prose adaptation & IPMC successor terms require legal review)",
+  "license_spdx_or_class": "IETF-TLP-5.0 (CURRENT_CONFIRMED per IETF IPMC /tlp/ status page; TLP 6.0 still DRAFT) + BSD-3-Clause (Code Components only)",
+  "commercial_synthesis_permitted": true,
+  "commercial_synthesis_scope_conditions": "Permitted strictly for factual bibliographic metadata from rfc-index.xml (RFC number, title, date, status, stream, URL) plus original independent commentary. Strictly prohibits creating derivative works of RFC prose outside the IETF Standards Process (TLP 5.0 §3.d.i); pre-2015 / Pre-5378 RFCs restricted to citation-only bibliographic metadata. Live automated crawling remains fail-closed blocked until M1/M3 runtime CRAWL_DENIED gate is implemented and tested.",
+  "ietf_currency_determination": {
+    "status": "CURRENT_CONFIRMED",
+    "determined_by": "zcking2026-cpu",
+    "determined_at_utc": "2026-12-11T15:26:00Z",
+    "evidence_url": "https://www.ietf-ipm.org/tlp/",
+    "evidence_snapshot_rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-ietf-ipmc-tlp-status.html",
+    "notes": "Official IETF IPMC Technical Legal Provisions page (https://www.ietf-ipm.org/tlp/, archived 2026-12-11) explicitly states verbatim: 'This page currently contains TLP 6.0 drafts being developed by the IETF IPMC. The proposed cut-over date for TLP 6.0 is Dec 1, 2026. This is only a working date and has not been officially set.' Accordingly, TLP 5.0 remains the current effective published legal terms until IPMC officially adopts TLP 6.0 (re-check at <=180d renewal)."
+  },
   "allowed_uses_observed_from_official_docs": [
     "IETF TLP 5.0 §3.c grants a non-exclusive, royalty-free, worldwide license outside the IETF Standards Process to copy, publish, display, and distribute IETF Documents or unmodified portions (and full translations), with clear IETF & RFC attribution (tos-snapshot-2026-12-11-ietf-tlp-5.html).",
     "IETF TLP 5.0 §4.c licenses extracted Code Components under the Revised BSD License (BSD-3-Clause) unless restricted by §6.c legends (tos-snapshot-2026-12-11-ietf-tlp-5.html).",
@@ -28,12 +37,12 @@
   "attribution_required": true,
   "attribution_requirement_detail": "Clearly attribute to IETF and identify the exact RFC number, stream, and canonical RFC Editor URL; include full IETF copyright/TLP legends if reproducing any substantial unmodified portion (>1/5 of text); never represent third-party outputs as definitive RFC versions (§7.e).",
   "redistribution_restrictions": [
-    "Do NOT create modified/derivative RFC prose outside the IETF Standards Process (§3.d.i); limit automated use to factual bibliographic metadata from rfc-index.xml + short attributed unmodified excerpts or independent original commentary subject to legal sign-off.",
-    "Alternate Streams (IAB, IRTF, Independent Submission, Editorial RFC 9920) and pre-2015/pre-2008 RFCs carry distinct stream/historical license rules (§2.c, §5.c, §8).",
-    "Notice on trustee.ietf.org footer states the IETF Trust transferred responsibilities and assets to the IETF Intellectual Property Management Corporation (IPMC) and trustee.ietf.org remains for historical purposes."
+    "Do NOT create modified/derivative RFC prose outside the IETF Standards Process (§3.d.i); limit automated use strictly to factual bibliographic metadata from rfc-index.xml + independent original commentary.",
+    "Alternate Streams (IAB, IRTF, Independent Submission, Editorial RFC 9920) and pre-2015/pre-2008 RFCs are restricted to citation-only bibliographic metadata.",
+    "Re-verify IETF IPMC TLP 6.0 final cut-over status upon next <=180-day compliance renewal."
   ],
-  "rate_limit_rule": "UNKNOWN_NO_PUBLISHED_NUMERIC_RATE_LIMIT (rfc-index.xml is a large single bulk XML index; use polite low-frequency conditional GET with ETag/If-Modified-Since <= 1x/day).",
-  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (Verify current IPMC-published TLP successor text and confirm bibliographic author-name handling).",
+  "rate_limit_rule": "No published numeric rate limit — rfc-index.xml is a large single bulk XML index; use polite low-frequency conditional GET with ETag/If-Modified-Since <= 1x/day.",
+  "cross_border_check": "FOUNDER_REVIEWED_PATH_B (Worldwide royalty-free license for unmodified copying/bibliographic metadata indexing under TLP 5.0 §3.c; confirmed current via IPMC /tlp/ status page; no non-public PII).",
   "archived_official_snapshots": [
     {
       "filename": "tos-snapshot-2026-12-11-ietf-tlp-5.html",
@@ -45,7 +54,7 @@
       "bytes": 71299,
       "sha256": "c2679e5f020e3fc717d44ee4bffd3e650ba0a1df4f2b146a42e03dbe2a201afd",
       "document_effective_date": "March 25, 2015 (BSD name corrected September 21, 2021)",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     },
     {
       "filename": "tos-snapshot-2026-12-11-rfc-editor-about.html",
@@ -57,32 +66,36 @@
       "bytes": 86458,
       "sha256": "2628d0860bb761dd158fc00c05ea9c97e9bc7a0185c1c4ba74a2ba65de33cc69",
       "page_updated_notice": "11 November 2026",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
-    }
-  ],
-  "missing_or_blocked_official_snapshots": [
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
+    },
     {
-      "source_url": "https://www.rfc-editor.org/copyright/",
-      "status": "HTTP_404_NOT_FOUND",
-      "blocking_for_archival_completeness": false,
-      "reason": "Advisory currency check only (TLP 5.0 and RFC Editor About are already archived): legacy URL https://www.rfc-editor.org/copyright/ returned HTTP 404 on 2026-12-11, and the trustee.ietf.org footer notes transfer of IETF Trust responsibilities/assets to the IETF Intellectual Property Management Corporation (IPMC). Founder/Legal must confirm whether a newer IPMC TLP successor supersedes TLP 5.0 before sign-off."
+      "filename": "tos-snapshot-2026-12-11-ietf-ipmc-tlp-status.html",
+      "rel_path": "docs/compliance/sources/ietf-rfc-index/tos-snapshot-2026-12-11-ietf-ipmc-tlp-status.html",
+      "source_url": "https://www.ietf-ipm.org/tlp/",
+      "final_url": "https://www.ietf-ipm.org/tlp/",
+      "retrieved_at_utc": "2026-12-11T15:05:00Z",
+      "http_status": 200,
+      "bytes": 20097,
+      "sha256": "f40669b220d25decd01f6c0f3ef7f597645c12d8d096295f9ccc81aaab0c9ef5",
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     }
   ],
-  "unresolved_legal_questions_for_human_review": [
-    "Verify whether IETF IPMC has published any TLP version superseding TLP 5.0 (March 25, 2015 / Sept 21, 2021).",
-    "Confirm that ingesting ONLY bibliographic metadata from rfc-index.xml (RFC number, title, date, status, stream, URL) and generating independent brief commentary complies with TLP 5.0 §3.d.i (no unauthorized derivative works of RFC prose) and RFC 9920.",
-    "Confirm whether pre-March 25, 2015 / Pre-5378 RFCs should be restricted to citation-only bibliographic metadata."
+  "missing_or_blocked_official_snapshots": [],
+  "resolved_legal_review_notes": [
+    "IETF IPMC official Technical Legal Provisions page (https://www.ietf-ipm.org/tlp/, archived as tos-snapshot-2026-12-11-ietf-ipmc-tlp-status.html) confirms TLP 6.0 remains in DRAFT status with no formally set cut-over date; Founder recorded CURRENT_CONFIRMED for TLP 5.0.",
+    "Scope strictly limited to bibliographic metadata from rfc-index.xml plus original commentary (no derivative RFC prose per TLP 5.0 §3.d.i; pre-2015/Pre-5378 RFCs citation-only)."
   ],
-  "verified_by": null,
-  "verified_at_utc": null,
-  "review_expiry_utc": null,
+  "verified_by": "zcking2026-cpu",
+  "verified_at_utc": "2026-12-11T15:26:00Z",
+  "review_expiry_utc": "2027-06-01T00:00:00Z",
   "human_signoff": {
-    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
-    "signed_by": null,
-    "role": null,
-    "signed_at_utc": null,
-    "decision": null,
+    "status": "APPROVED",
+    "signed_by": "zcking2026-cpu",
+    "role": "Founder",
+    "signed_at_utc": "2026-12-11T15:26:00Z",
+    "decision": "APPROVED",
     "max_review_validity_days": 180,
-    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment, mandatory IETF IPMC currency check, and per-source sign-off."
+    "provenance": "Explicit human Founder approval in Antigravity session (2026-12-11T15:26:00Z UTC / 23:26+08:00) under Path B written Q-15 intake amendment with explicit CURRENT_CONFIRMED determination for TLP 5.0. Conversational Founder approval record (no separate cryptographic PGP/SSH signature).",
+    "notes": "Approved for BLK-C01 legal allowlist strictly limited to bibliographic metadata from rfc-index.xml + independent commentary under TLP 5.0 (CURRENT_CONFIRMED via IPMC /tlp/ status snapshot). Live automated ingestion remains fail-closed blocked (automated_ingestion_authorized: false) until M1/M3 runtime CRAWL_DENIED boundary is implemented and tested."
   }
 }

@@ -918,7 +918,7 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
     const wavePlan = readText('docs/governance/FOUNDER_DECISION_WAVE_PLAN.md');
     expect(wavePlan.slice(0, 6500)).toContain('5399b58');
     expect(wavePlan.slice(0, 6500)).toContain('48782585199');
-    expect(wavePlan.slice(0, 6500)).toContain('6/10');
+    expect(wavePlan.slice(0, 6500)).toContain(`${statusIndex.m1_entry_gates.summary.closed}/10`);
     expect(wavePlan).toContain('对应可执行签批槽位');
     expect(wavePlan).not.toContain('对应实际签批数');
 

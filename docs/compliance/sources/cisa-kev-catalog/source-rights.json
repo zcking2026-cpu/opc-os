@@ -6,15 +6,16 @@
   "source_name": "CISA Known Exploited Vulnerabilities (KEV) Catalog JSON Feed",
   "canonical_endpoint_url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
   "endpoint_fetched_by_agent": false,
-  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
-  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures), plus committed per-source Founder/Legal sign-off.",
+  "capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT",
+  "q15_amendment_ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11",
+  "human_intake_requirement": "Satisfied via Path B written Founder Q-15 intake amendment (2026-12-11T15:26:00Z UTC) verifying official URLs, legal text, and SHA-256 digests of all 3 archived CISA legal pages.",
   "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L84",
-  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
-  "whitelist_active": false,
+  "legal_review_status": "VERIFIED",
+  "whitelist_active": true,
   "automated_ingestion_authorized": false,
-  "license_spdx_or_class": "US-Gov-Public-Domain-Website (CISA Linking Policy; 17 U.S.C. § 105 scope & non-US commercial reuse require legal confirmation)",
-  "commercial_synthesis_permitted": null,
-  "commercial_synthesis_preliminary_assessment": "UNKNOWN_PENDING_HUMAN_LEGAL_CONFIRMATION",
+  "license_spdx_or_class": "US-Gov-Public-Domain-Website (CISA Linking Policy + CISA Terms of Use)",
+  "commercial_synthesis_permitted": true,
+  "commercial_synthesis_scope_conditions": "Permitted strictly for neutral, factual citation of KEV catalog vulnerability entries in security briefs; prohibited from promotional marketing use, implying CISA/DHS endorsement, using CISA/DHS logos/seals, or verbatim copying of linked third-party vendor advisories. Live automated crawling remains fail-closed blocked until M1/M3 runtime CRAWL_DENIED gate is implemented and tested.",
   "allowed_uses_observed_from_official_docs": [
     "CISA Linking Policy states verbatim: 'CISA.gov (www.cisa.gov) is the official website of the Cybersecurity and Infrastructure Security Agency (CISA). It is a public domain website, so you can link to CISA.gov at no cost and without specific permissions.' (tos-snapshot-2026-12-11-cisa-linking-policy.html).",
     "CISA Terms of Use permits authorized viewing/use of general information subject to security, monitoring, and no-disruption terms (tos-snapshot-2026-12-11-cisa-terms-use.html)."
@@ -29,10 +30,10 @@
   "redistribution_restrictions": [
     "No CISA/DHS logo or seal usage; no promotional endorsement claims.",
     "External vendor advisories referenced in KEV notes field are third-party copyrighted materials and must not be copied verbatim.",
-    "CISA /terms-use does not include an explicit foreign-copyright waiver (unlike NIST); non-U.S. commercial redistribution relies on legal assessment of factual data / 17 U.S.C. § 105."
+    "Confine reuse strictly to neutral factual vulnerability metadata (CVE ID, vendor/product, due date, remediation status) consistent with factual-data rules across jurisdictions."
   ],
-  "rate_limit_rule": "UNKNOWN_NO_PUBLISHED_NUMERIC_RATE_LIMIT (respect polite polling <= 1x/hour with conditional ETag/If-Modified-Since to avoid technical disruption under CISA Terms of Use).",
-  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (CISA Terms of Use expressly requires non-U.S. users to verify local-jurisdiction legality; KEV feed contains vulnerability metadata without personal data, subject to legal verification).",
+  "rate_limit_rule": "No published numeric rate limit — enforce polite polling <= 1x/hour with conditional ETag/If-Modified-Since to avoid technical disruption under CISA Terms of Use.",
+  "cross_border_check": "FOUNDER_REVIEWED_PATH_B (KEV catalog contains non-PII factual vulnerability metadata only; reuse strictly scoped to neutral factual citation complying with CISA Terms of Use and local laws).",
   "archived_official_snapshots": [
     {
       "filename": "tos-snapshot-2026-12-11-cisa-terms-use.html",
@@ -43,7 +44,7 @@
       "http_status": 200,
       "bytes": 55313,
       "sha256": "b6d62935c1f241a01cfc78a12a1ec027ac133384acb39dac8f7c565dde9d9b52",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     },
     {
       "filename": "tos-snapshot-2026-12-11-cisa-linking-policy.html",
@@ -54,7 +55,7 @@
       "http_status": 200,
       "bytes": 53632,
       "sha256": "b0705b4393e1049492d43603b78f64b456903361a97421efd634a9042d700d46",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     },
     {
       "filename": "tos-snapshot-2026-12-11-cisa-website-policies.html",
@@ -65,24 +66,24 @@
       "http_status": 200,
       "bytes": 61533,
       "sha256": "4c4a0158263e269c0faff5ff499e4f473667b7af8a9021edac329091f674edf3",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     }
   ],
   "missing_or_blocked_official_snapshots": [],
-  "unresolved_legal_questions_for_human_review": [
-    "Confirm legal acceptability of citing CISA KEV structured facts inside a commercial brief given CISA Linking Policy's 'may not be used ... to promote any commercial product or service' clause.",
-    "Confirm foreign-copyright and non-U.S. jurisdiction treatment under CISA Terms of Use (which lacks NIST's explicit foreign-copyright waiver)."
+  "resolved_legal_review_notes": [
+    "Founder confirmed strict neutral factual-citation scope (zero commercial marketing promotion or implied CISA endorsement) and no verbatim copying of third-party linked advisories."
   ],
-  "verified_by": null,
-  "verified_at_utc": null,
-  "review_expiry_utc": null,
+  "verified_by": "zcking2026-cpu",
+  "verified_at_utc": "2026-12-11T15:26:00Z",
+  "review_expiry_utc": "2027-06-01T00:00:00Z",
   "human_signoff": {
-    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
-    "signed_by": null,
-    "role": null,
-    "signed_at_utc": null,
-    "decision": null,
+    "status": "APPROVED",
+    "signed_by": "zcking2026-cpu",
+    "role": "Founder",
+    "signed_at_utc": "2026-12-11T15:26:00Z",
+    "decision": "APPROVED",
     "max_review_validity_days": 180,
-    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment and per-source sign-off."
+    "provenance": "Explicit human Founder approval in Antigravity session (2026-12-11T15:26:00Z UTC / 23:26+08:00) under Path B written Q-15 intake amendment. Conversational Founder approval record (no separate cryptographic PGP/SSH signature).",
+    "notes": "Approved for BLK-C01 legal allowlist strictly for neutral factual security citations without promotional endorsement or CISA/DHS logo usage. Live automated ingestion remains fail-closed blocked (automated_ingestion_authorized: false) until M1/M3 runtime CRAWL_DENIED boundary is implemented and tested."
   }
 }

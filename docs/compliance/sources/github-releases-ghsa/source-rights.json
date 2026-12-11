@@ -3,38 +3,39 @@
   "gate_id": "M1-G07",
   "blocker_id": "BLK-C01",
   "source_id": "github-releases-ghsa",
-  "source_name": "GitHub Official REST API — Global Security Advisories (GHSA) & Selected OSI-Licensed Public Releases",
+  "source_name": "GitHub Official REST API — Global Security Advisories (GHSA ONLY, CC-BY-4.0)",
   "canonical_endpoint_url": "https://api.github.com/advisories",
   "endpoint_fetched_by_agent": false,
-  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
-  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures), plus committed per-source Founder/Legal sign-off.",
+  "capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT",
+  "q15_amendment_ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11",
+  "human_intake_requirement": "Satisfied via Path B written Founder Q-15 intake amendment (2026-12-11T15:26:00Z UTC) verifying official URLs, legal text, and SHA-256 digests of both archived GitHub legal pages.",
   "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L85",
-  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
-  "whitelist_active": false,
+  "legal_review_status": "VERIFIED",
+  "whitelist_active": true,
   "automated_ingestion_authorized": false,
-  "license_spdx_or_class": "CC-BY-4.0 (GitHub Advisory Database / GHSA ONLY) + GitHub ToS Section H (API Terms); OSS Releases governed per-repository license",
-  "commercial_synthesis_permitted": null,
-  "commercial_synthesis_preliminary_assessment": "PENDING_HUMAN_LEGAL_CONFIRMATION (GHSA is explicitly CC-BY-4.0; GitHub ToS Section H API non-resale & per-repo release license filtering require legal sign-off)",
+  "license_spdx_or_class": "CC-BY-4.0 (GitHub Advisory Database / GHSA ONLY) + GitHub ToS Section H (API Terms)",
+  "commercial_synthesis_permitted": true,
+  "commercial_synthesis_scope_conditions": "STRICTLY GHSA-ONLY (/advisories, CC-BY-4.0) per Founder scope determination (2026-12-11T15:26:00Z UTC). Non-GHSA public repository release notes are FAIL-CLOSED EXCLUDED unless separately reviewed and whitelisted in a future compliance cycle. Strictly prohibits raw API data resale and GitHub user PII harvesting (GitHub ToS Section H). Live automated crawling remains fail-closed blocked until M1/M3 runtime CRAWL_DENIED gate is implemented and tested.",
   "allowed_uses_observed_from_official_docs": [
     "GitHub Terms for Additional Products and Features (Effective Aug 27, 2026) explicitly states: 'The GitHub Advisory Database is licensed under the Creative Commons Attribution 4.0 license. The attribution term may be fulfilled by linking to the GitHub Advisory Database at https://github.com/advisories or to individual GitHub Advisory Database records used, prefixed by https://github.com/advisories.' (tos-snapshot-2026-12-11-github-additional-terms.html).",
     "GitHub Terms of Service Section H permits authorized API usage subject to rate limits, Terms of Service, and GitHub Privacy Statement (tos-snapshot-2026-12-11-github-tos.html)."
   ],
   "prohibited_uses_observed_from_official_docs": [
+    "Non-GHSA repository release notes and arbitrary repository contents are EXCLUDED from this sign-off scope (Founder selection: GHSA-only).",
     "Excessive/abusive API requests may result in temporary or permanent suspension (ToS Section H, tos-snapshot-2026-12-11-github-tos.html).",
     "Prohibited: sharing API tokens to exceed rate limits (ToS Section H).",
     "Prohibited: downloading data or Content for spamming or selling GitHub users' personal information (ToS Section H).",
-    "High-throughput API access or access that would result in resale of GitHub's Service may require a GitHub subscription agreement (ToS Section H).",
-    "Competitive Benchmarking clause in Additional Terms waives competitive-use/benchmarking restrictions as to GitHub if offering a competing product."
+    "Prohibited: reselling raw GitHub API access as a substitute for GitHub's Service (ToS Section H)."
   ],
   "attribution_required": true,
-  "attribution_requirement_detail": "For GHSA records: link directly to https://github.com/advisories or the individual advisory URL prefixed by https://github.com/advisories (CC-BY-4.0 attribution). For public OSS repository releases: retain per-repository OSI license attribution and release URL.",
+  "attribution_requirement_detail": "Fulfill CC-BY-4.0 attribution by linking directly to https://github.com/advisories or to each individual GitHub Advisory Database record prefixed by https://github.com/advisories, including CC-BY-4.0 license link and change indication.",
   "redistribution_restrictions": [
+    "Strictly restricted to GHSA (/advisories, CC-BY-4.0); non-GHSA repository release notes are fail-closed excluded.",
     "GHSA CC-BY-4.0 requires attribution, license link, and indication of changes.",
-    "Public repository release notes are NOT covered by GHSA's CC-BY-4.0 grant; ingestion must fail-closed unless the specific repository's OSI license (e.g. MIT, Apache-2.0, BSD) is explicitly whitelisted and no personal user data is harvested.",
-    "Cannot resell raw GitHub API access as a substitute for GitHub's Service."
+    "Cannot resell raw GitHub API access or harvest GitHub user emails/profile PII."
   ],
   "rate_limit_rule": "Respect authenticated/unauthenticated GitHub REST API X-RateLimit-* headers and secondary rate limits; strictly prohibit token sharing across accounts (GitHub ToS Section H).",
-  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (Do not harvest GitHub user emails/profile PII; verify compliance with GitHub Privacy Statement & applicable cross-border transfer rules).",
+  "cross_border_check": "FOUNDER_REVIEWED_PATH_B (GHSA-only scope excludes personal user profiles/emails; strictly strip any incidental author handles/PII and comply with GitHub Privacy Statement).",
   "archived_official_snapshots": [
     {
       "filename": "tos-snapshot-2026-12-11-github-tos.html",
@@ -45,7 +46,7 @@
       "http_status": 200,
       "bytes": 374185,
       "sha256": "945448f1d567ab4f281789711f186657c0b6938bb897c7b9d755802519075e4b",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     },
     {
       "filename": "tos-snapshot-2026-12-11-github-additional-terms.html",
@@ -57,25 +58,25 @@
       "bytes": 200282,
       "sha256": "23f761b40368f33a995d100384a4e24bc04463e09ba98db4e79f35f8c751f387",
       "page_effective_date": "August 27, 2026",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     }
   ],
   "missing_or_blocked_official_snapshots": [],
-  "unresolved_legal_questions_for_human_review": [
-    "Confirm whether commercial synthesis briefs derived from GHSA (CC-BY-4.0) avoid triggering GitHub ToS Section H's 'resale of GitHub's Service' subscription requirement.",
-    "Decide whether M1/M3 scope restricts this source strictly to GHSA (/advisories, CC-BY-4.0) or also enumerates a fixed allowlist of MIT/Apache-2.0 repositories for release metadata.",
-    "Review GitHub Privacy Statement obligations regarding author handles/metadata."
+  "resolved_legal_review_notes": [
+    "Founder explicitly narrowed scope to GHSA-ONLY (/advisories, CC-BY-4.0), excluding arbitrary repository release notes from this authorization.",
+    "Value-added synthesis briefs with CC-BY-4.0 attribution links to https://github.com/advisories avoid raw API service resale; zero GitHub user PII harvesting."
   ],
-  "verified_by": null,
-  "verified_at_utc": null,
-  "review_expiry_utc": null,
+  "verified_by": "zcking2026-cpu",
+  "verified_at_utc": "2026-12-11T15:26:00Z",
+  "review_expiry_utc": "2027-06-01T00:00:00Z",
   "human_signoff": {
-    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
-    "signed_by": null,
-    "role": null,
-    "signed_at_utc": null,
-    "decision": null,
+    "status": "APPROVED",
+    "signed_by": "zcking2026-cpu",
+    "role": "Founder",
+    "signed_at_utc": "2026-12-11T15:26:00Z",
+    "decision": "APPROVED",
     "max_review_validity_days": 180,
-    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment and per-source sign-off."
+    "provenance": "Explicit human Founder approval in Antigravity session (2026-12-11T15:26:00Z UTC / 23:26+08:00) under Path B written Q-15 intake amendment, explicitly selecting GHSA-only scope. Conversational Founder approval record (no separate cryptographic PGP/SSH signature).",
+    "notes": "Approved for BLK-C01 legal allowlist STRICTLY scoped to GHSA (/advisories, CC-BY-4.0, attribution https://github.com/advisories), with non-GHSA repository release notes excluded, zero raw API resale, and zero PII harvesting. Live automated ingestion remains fail-closed blocked (automated_ingestion_authorized: false) until M1/M3 runtime CRAWL_DENIED boundary is implemented and tested."
   }
 }

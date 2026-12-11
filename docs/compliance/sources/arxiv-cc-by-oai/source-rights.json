@@ -6,15 +6,16 @@
   "source_name": "arXiv API / OAI-PMH — Descriptive Metadata (CC0 1.0) & CC-BY-4.0/CC0 Filtered Records Only",
   "canonical_endpoint_url": "https://export.arxiv.org/api/query",
   "endpoint_fetched_by_agent": false,
-  "capture_authority": "PRELIMINARY_AGENT_PRE_REVIEW_ONLY",
-  "human_intake_requirement": "Preliminary pre-review captures collected by Agent under the 2026-12-11 Founder M0 Closure Execution Directive — NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15 (Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md:56 / FOUNDER_DECISIONS.md:157). Before upgrading this source to VERIFIED, human Founder/Legal MUST complete either Path A (default under signed Wave 3 Q-15: independently re-capture and hash every required official legal page in a human browser/session with recorded human capture provenance) OR Path B (independently verify each preliminary archived file's official URL, legal text, and SHA-256 digest AND countersign an explicit written Founder Q-15 intake-policy amendment accepting those verified captures), plus committed per-source Founder/Legal sign-off.",
+  "capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT",
+  "q15_amendment_ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11",
+  "human_intake_requirement": "Satisfied via Path B written Founder Q-15 intake amendment (2026-12-11T15:26:00Z UTC) verifying official URLs, legal text, and SHA-256 digests of both archived arXiv legal pages.",
   "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L86",
-  "legal_review_status": "PENDING_HUMAN_LEGAL_REVIEW",
-  "whitelist_active": false,
+  "legal_review_status": "VERIFIED",
+  "whitelist_active": true,
   "automated_ingestion_authorized": false,
   "license_spdx_or_class": "CC0-1.0 (descriptive metadata ONLY) + per-record filter strictly to CC-BY-4.0 / CC0-1.0; arXiv API Terms of Use",
-  "commercial_synthesis_permitted": null,
-  "commercial_synthesis_preliminary_assessment": "PENDING_HUMAN_LEGAL_CONFIRMATION (Descriptive metadata including title/abstract/authors/IDs is explicitly CC0 1.0; full-text PDFs/non-CC papers are strictly excluded fail-closed)",
+  "commercial_synthesis_permitted": true,
+  "commercial_synthesis_scope_conditions": "Permitted strictly for CC0 1.0 descriptive metadata (title, abstract, authors, arXiv ID, categories) and per-record verified CC-BY-4.0 / CC0-1.0 content ONLY. Full-text PDFs/LaTeX sources and all CC-BY-NC-* / arXiv 1.0 papers are FAIL-CLOSED EXCLUDED; global hard throttle <= 1 request / 3 seconds, 1 single connection across all operator hosts is mandatory. Live automated crawling remains fail-closed blocked until M1/M3 runtime CRAWL_DENIED gate is implemented and tested.",
   "allowed_uses_observed_from_official_docs": [
     "arXiv API Terms of Use states verbatim: 'You are free to use descriptive metadata about arXiv e-prints under the terms of the Creative Commons Universal (CC0 1.0) Public Domain Declaration.' Footnote 1 defines descriptive metadata as including 'title, abstract, authors, identifiers, and classification terms' (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
     "arXiv API Terms of Use explicitly lists under 'Things that you can (and should!) do': retrieve, store, transform, and share descriptive metadata; provide discovery/notification tools and services; link users to arXiv.org abstract pages (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
@@ -33,7 +34,7 @@
     "Do not store or re-host full e-print PDFs or LaTeX sources."
   ],
   "rate_limit_rule": "HARD LIMIT (verbatim arXiv API TOU): No more than 1 request every 3 seconds, single connection at a time, enforced across ALL machines under operator control as a whole.",
-  "cross_border_check": "PENDING_HUMAN_LEGAL_REVIEW (Metadata contains scholarly author names; verify author-name PII handling and arXiv Privacy Policy obligations).",
+  "cross_border_check": "FOUNDER_REVIEWED_PATH_B (Public scholarly bibliographic metadata under CC0 1.0; no non-public PII collected; link to official arXiv.org abstract pages).",
   "archived_official_snapshots": [
     {
       "filename": "tos-snapshot-2026-12-11-arxiv-api-tou.html",
@@ -44,7 +45,7 @@
       "http_status": 200,
       "bytes": 84988,
       "sha256": "2fe6f8d90802452678a0cd97d9416b9f04fa21faace271773a5aa170ba72e6fd",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     },
     {
       "filename": "tos-snapshot-2026-12-11-arxiv-license.html",
@@ -55,24 +56,24 @@
       "http_status": 200,
       "bytes": 101096,
       "sha256": "1313b975dfedaa773f87a7330d8ee20f5ebcc4411a6a9398f5cc1a94dcc0c450",
-      "retrieval_method": "direct_http_get_official_legal_page_only"
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
     }
   ],
   "missing_or_blocked_official_snapshots": [],
-  "unresolved_legal_questions_for_human_review": [
-    "Confirm legal acceptability of using arXiv API descriptive metadata (CC0 1.0) in commercial discovery/brief services (noting TOU distinguishes descriptive metadata CC0 1.0 from personal/research-only full e-print usage).",
-    "Confirm mandatory technical enforcement of global 1-req/3s single-connection throttle and fail-closed rejection of full-text PDF downloads."
+  "resolved_legal_review_notes": [
+    "Founder confirmed strict CC0 1.0 descriptive-metadata + per-record CC-BY-4.0/CC0-1.0 scope, fail-closed exclusion of PDFs/source & NC/arXiv-1.0 papers, and mandatory global 1-req/3s single-connection throttle."
   ],
-  "verified_by": null,
-  "verified_at_utc": null,
-  "review_expiry_utc": null,
+  "verified_by": "zcking2026-cpu",
+  "verified_at_utc": "2026-12-11T15:26:00Z",
+  "review_expiry_utc": "2027-06-01T00:00:00Z",
   "human_signoff": {
-    "status": "PENDING_HUMAN_FOUNDER_LEGAL_SIGNOFF",
-    "signed_by": null,
-    "role": null,
-    "signed_at_utc": null,
-    "decision": null,
+    "status": "APPROVED",
+    "signed_by": "zcking2026-cpu",
+    "role": "Founder",
+    "signed_at_utc": "2026-12-11T15:26:00Z",
+    "decision": "APPROVED",
     "max_review_validity_days": 180,
-    "notes": "Preliminary Agent pre-review capture ONLY (collected under the 2026-12-11 Founder M0 Closure Execution Directive; NOT self-authorizing BLK-C01 closure evidence under signed Wave 3 Q-15). Does NOT authorize whitelist activation or automated crawling; requires human Founder/Legal Path A re-capture or Path B independent verification + written Q-15 intake amendment and per-source sign-off."
+    "provenance": "Explicit human Founder approval in Antigravity session (2026-12-11T15:26:00Z UTC / 23:26+08:00) under Path B written Q-15 intake amendment. Conversational Founder approval record (no separate cryptographic PGP/SSH signature).",
+    "notes": "Approved for BLK-C01 legal allowlist strictly limited to CC0 1.0 descriptive metadata and CC-BY-4.0/CC0-1.0 verified records with full PDFs/NC/arXiv-1.0 excluded and global 1-req/3s single-connection throttle. Live automated ingestion remains fail-closed blocked (automated_ingestion_authorized: false) until M1/M3 runtime CRAWL_DENIED boundary is implemented and tested."
   }
 }
