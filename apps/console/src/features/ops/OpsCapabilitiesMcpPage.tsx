@@ -8,14 +8,19 @@ import {
   openBrowserMcpLoginApi,
   publishCapabilityApi,
   quarantineCapabilityApi,
+  reconnectExternalMcpServerApi,
   type CapabilityListEntryDto,
   type ConnectExternalMcpServerInput,
   type ExternalMcpServerDto,
   type OpenBrowserMcpLoginResponseDto,
+  type ReconnectExternalMcpServerInput,
 } from '../../api';
 import { isUnauthorizedApiError, useAuth } from '../../app/providers/AuthProvider';
 import { useWorkspaceData } from '../../app/providers/WorkspaceDataProvider';
-import { CapabilitiesTab } from '../../components/CapabilitiesTab';
+import {
+  CapabilitiesTab,
+  type McpCredentialResupplyPrompt,
+} from '../../components/CapabilitiesTab';
 import { Badge, Button, ErrorState, LoadingState } from '../../design-system/components';
 import { useOpsRefresh } from '../../layouts/OperationsLayout';
 import './ops-shared.css';
@@ -44,6 +49,32 @@ function isConflictOrStoppedError(err: unknown): boolean {
   return (
     err instanceof OpcApiError &&
     (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
+}
+
+function extractCredentialResupplyKeys(details: unknown): readonly string[] {
+  if (typeof details !== 'object' || details === null || !('redactedKeys' in details)) {
+    return [];
+  }
+  const rawKeys = (details as { readonly redactedKeys?: unknown }).redactedKeys;
+  if (!Array.isArray(rawKeys)) {
+    return [];
+  }
+  return rawKeys.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+function isCredentialResupplyError(err: unknown): err is OpcApiError {
+  if (!(err instanceof OpcApiError) || err.status !== 400 || err.code !== 'VALIDATION_ERROR') {
+    return false;
+  }
+  if (/requires fresh operator credentials/i.test(err.message)) {
+    return true;
+  }
+  return (
+    typeof err.details === 'object' &&
+    err.details !== null &&
+    'redactedKeys' in err.details &&
+    Array.isArray((err.details as { readonly redactedKeys?: unknown }).redactedKeys)
   );
 }
 
@@ -81,6 +112,9 @@ export function OpsCapabilitiesMcpPage() {
   const [loadErrors, setLoadErrors] = useState<readonly InlineErrorNotice[]>([]);
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
+  const [credentialResupplyPrompt, setCredentialResupplyPrompt] =
+    useState<McpCredentialResupplyPrompt | null>(null);
+  const resupplyPromptSeqRef = useRef<number>(0);
 
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
@@ -102,6 +136,7 @@ export function OpsCapabilitiesMcpPage() {
     setLoadErrors([]);
     setActionError(null);
     setBusyAction(false);
+    setCredentialResupplyPrompt(null);
     setHasLoadedOnce(false);
     setLoading(true);
   }, [sessionGen]);
@@ -193,7 +228,10 @@ export function OpsCapabilitiesMcpPage() {
     async <T,>(
       actionLabel: string,
       fn: (reqToken: string) => Promise<T>,
-    ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> => {
+    ): Promise<
+      | { readonly ok: true; readonly value: T }
+      | { readonly ok: false; readonly err?: unknown }
+    > => {
       if (mutationsBlocked) {
         setActionError({
           title: 'Mutation Blocked by Guard State',
@@ -234,7 +272,7 @@ export function OpsCapabilitiesMcpPage() {
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
-        return { ok: false };
+        return { ok: false, err };
       } finally {
         if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
@@ -267,6 +305,32 @@ export function OpsCapabilitiesMcpPage() {
         await openBrowserMcpLoginApi(reqToken, serverId, url),
       );
       return res.ok ? res.value : null;
+    },
+    [runMutation],
+  );
+
+  const handleReconnectMcpServer = useCallback(
+    async (
+      serverId: string,
+      input?: ReconnectExternalMcpServerInput,
+    ): Promise<ExternalMcpServerDto | null> => {
+      const res = await runMutation('Reconnect MCP Server', async (reqToken) =>
+        await reconnectExternalMcpServerApi(reqToken, serverId, input ?? {}),
+      );
+      if (res.ok) {
+        setCredentialResupplyPrompt(null);
+        return res.value;
+      }
+      if (isCredentialResupplyError(res.err)) {
+        resupplyPromptSeqRef.current += 1;
+        setCredentialResupplyPrompt({
+          serverId,
+          message: res.err.message,
+          redactedKeys: extractCredentialResupplyKeys(res.err.details),
+          seq: resupplyPromptSeqRef.current,
+        });
+      }
+      return null;
     },
     [runMutation],
   );
@@ -356,6 +420,9 @@ export function OpsCapabilitiesMcpPage() {
               return res.ok;
             }}
             onConnectMcpServer={handleConnectMcpServer}
+            onReconnectMcpServer={handleReconnectMcpServer}
+            credentialResupplyPrompt={credentialResupplyPrompt}
+            onDismissCredentialResupplyPrompt={() => setCredentialResupplyPrompt(null)}
             onDisconnectMcpServer={async (serverId) => {
               const res = await runMutation('Disconnect MCP Server', async (reqToken) => {
                 await disconnectExternalMcpServerApi(reqToken, serverId);

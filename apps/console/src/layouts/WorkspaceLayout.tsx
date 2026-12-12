@@ -55,7 +55,7 @@ interface DrawerOpsQuickItem {
   readonly icon: ReactNode;
 }
 
-const DRAWER_OPS_QUICK_ITEMS: readonly DrawerOpsQuickItem[] = [
+export const DRAWER_OPS_QUICK_ITEMS: readonly DrawerOpsQuickItem[] = [
   {
     key: 'agents',
     label: '智能体与组织',
@@ -91,6 +91,18 @@ const DRAWER_OPS_QUICK_ITEMS: readonly DrawerOpsQuickItem[] = [
     ),
   },
   {
+    key: 'memory',
+    label: '记忆与知识库',
+    route: { space: 'ops', category: 'memory' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <ellipse cx="9" cy="4.6" rx="5.5" ry="2.2" />
+        <path d="M3.5 4.6v4.4c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2V4.6" />
+        <path d="M3.5 9v4.4c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2V9" />
+      </svg>
+    ),
+  },
+  {
     key: 'execution',
     label: '执行与运行态',
     route: { space: 'ops', category: 'execution' },
@@ -109,6 +121,16 @@ const DRAWER_OPS_QUICK_ITEMS: readonly DrawerOpsQuickItem[] = [
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
         <path d="M9 2.4 14.5 4.8v4c0 3.3-2.3 5.7-5.5 6.8C5.8 14.5 3.5 12.1 3.5 8.8v-4L9 2.4Z" strokeLinejoin="round" />
         <path d="m6.6 9 1.7 1.7 3.2-3.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'evolution',
+    label: '演进实验室',
+    route: { space: 'ops', category: 'evolution' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M7 3h4M8 3v4.1L4.4 13.4A1.5 1.5 0 0 0 5.7 15.5h6.6a1.5 1.5 0 0 0 1.3-2.1L10 7.1V3" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     ),
   },

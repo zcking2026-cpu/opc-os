@@ -409,7 +409,7 @@ export interface TaskDeliverableStepOpsDto extends TaskDeliverableStepUserDto {
   readonly artifactId: string | null;
   readonly contentHash: string | null;
   readonly storageRef: string | null;
-  readonly byteLength: number | null;
+  readonly byteLength: string | null;
   readonly usageByModel: readonly StepModelUsageDto[];
 }
 
@@ -638,11 +638,12 @@ export interface DispatchProposalInThreadResponseDto {
 export interface SendFounderDeskChatInput {
   readonly requestId: string;
   readonly messages: readonly FounderDeskChatMessageDto[];
-  readonly preferredIntensity?: ProposalIntensity;
-  readonly focusTaskId?: string;
-  readonly focusStepId?: string;
-  readonly threadId?: string;
-  readonly attachmentIds?: readonly string[];
+  readonly preferredIntensity?: ProposalIntensity | undefined;
+  readonly focusTaskId?: string | undefined;
+  readonly focusStepId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly attachmentIds?: readonly string[] | undefined;
+  readonly answerClarificationId?: string | undefined;
 }
 
 export interface FounderDeskChatResponseDto {
@@ -1337,6 +1338,9 @@ export async function sendFounderDeskChatApi(
         : {}),
       ...(input.attachmentIds !== undefined && input.attachmentIds.length > 0
         ? { attachmentIds: input.attachmentIds }
+        : {}),
+      ...(input.answerClarificationId !== undefined && input.answerClarificationId.trim().length > 0
+        ? { answerClarificationId: input.answerClarificationId.trim() }
         : {}),
     }),
   });
@@ -5476,14 +5480,14 @@ export async function runCalibrationApi(
   input: {
     readonly profileKey: string;
     readonly domain: string;
-    readonly providerVersionTag: string;
-    readonly sampleSize: number;
-    readonly observedPasses: number;
-    readonly unknownCount: number;
+    readonly providerAccountId: string;
     readonly proposedWeightBps: number;
-    readonly candidateNetGainBps: number;
-    readonly versionDriftDetected: boolean;
-    readonly explorationCostMicroUsd?: string;
+    readonly providerVersionTag?: string;
+    readonly sampleSize?: number;
+    readonly observedPasses?: number;
+    readonly unknownCount?: number;
+    readonly candidateNetGainBps?: number;
+    readonly versionDriftDetected?: boolean;
   },
 ): Promise<unknown> {
   return await requestJson(
@@ -5492,7 +5496,22 @@ export async function runCalibrationApi(
     {
       method: 'POST',
       body: JSON.stringify({
-        ...input,
+        profileKey: input.profileKey,
+        domain: input.domain,
+        providerAccountId: input.providerAccountId,
+        proposedWeightBps: input.proposedWeightBps,
+        ...(input.providerVersionTag !== undefined
+          ? { providerVersionTag: input.providerVersionTag }
+          : {}),
+        ...(input.sampleSize !== undefined ? { sampleSize: input.sampleSize } : {}),
+        ...(input.observedPasses !== undefined ? { observedPasses: input.observedPasses } : {}),
+        ...(input.unknownCount !== undefined ? { unknownCount: input.unknownCount } : {}),
+        ...(input.candidateNetGainBps !== undefined
+          ? { candidateNetGainBps: input.candidateNetGainBps }
+          : {}),
+        ...(input.versionDriftDetected !== undefined
+          ? { versionDriftDetected: input.versionDriftDetected }
+          : {}),
         idempotencyKey: newIdempotencyKey(),
       }),
     },
@@ -6397,6 +6416,31 @@ export async function disconnectExternalMcpServerApi(
       body: JSON.stringify({}),
     },
   );
+}
+
+export interface ReconnectExternalMcpServerInput {
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly url?: string;
+}
+
+export async function reconnectExternalMcpServerApi(
+  token: string,
+  serverId: string,
+  input: ReconnectExternalMcpServerInput = {},
+  signal?: AbortSignal,
+): Promise<ExternalMcpServerDto> {
+  const data = await requestJson<{ readonly server: ExternalMcpServerDto }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/reconnect`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.server;
 }
 
 export async function openBrowserMcpLoginApi(

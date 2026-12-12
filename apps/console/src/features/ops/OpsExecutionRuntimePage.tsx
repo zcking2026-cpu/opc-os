@@ -35,6 +35,7 @@ import { MarkdownView } from '../../components/MarkdownView';
 import {
   Badge,
   Button,
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   LoadingState,
@@ -341,6 +342,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     markGuardStale,
     opsDeliverablesByTask,
     taskErrorsByTask,
+    revalidatingDeliverablesByTask,
     loadOpsDeliverables,
     invalidateTaskCache,
   } = useWorkspaceData();
@@ -410,6 +412,38 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const lastExpandedTaskSigRef = useRef<string | null>(null);
   const [localOpsErrors, setLocalOpsErrors] = useState<Readonly<Record<string, string>>>({});
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
+  const [rejectConfirm, setRejectConfirm] = useState<{
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly stepId: string;
+    readonly stepKey: string;
+    readonly resultId: string;
+  } | null>(null);
+  const [disableMissionConfirm, setDisableMissionConfirm] = useState<{
+    readonly missionId: string;
+    readonly goalRef: string;
+    readonly version: number;
+  } | null>(null);
+  const [leaseConfirm, setLeaseConfirm] = useState<
+    | {
+        readonly kind: 'mark_unknown';
+        readonly leaseId: string;
+        readonly poolLabel: string;
+        readonly state: ComputeLeaseStateDto;
+        readonly leaseEpoch: string;
+        readonly reason: string;
+      }
+    | {
+        readonly kind: 'release';
+        readonly leaseId: string;
+        readonly poolLabel: string;
+        readonly state: ComputeLeaseStateDto;
+        readonly leaseEpoch: string;
+        readonly releaseEvidenceRef: string;
+        readonly durationMsOverride?: number;
+      }
+    | null
+  >(null);
   const [stepStaleAlertById, setStepStaleAlertById] = useState<Readonly<Record<string, string>>>(
     {},
   );
@@ -500,6 +534,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     setLoadingDeliverablesByTask({});
     setLocalOpsErrors({});
     setVerifyingKey(null);
+    setRejectConfirm(null);
+    setDisableMissionConfirm(null);
+    setLeaseConfirm(null);
     setStepStaleAlertById({});
 
     setEvents([]);
@@ -520,6 +557,45 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     setNodesError(null);
     setLeasesError(null);
   }, [sessionGen]);
+
+  const isRejectTargetRevalidating =
+    rejectConfirm !== null &&
+    (loadingDeliverablesByTask[rejectConfirm.taskId] === true ||
+      Boolean(revalidatingDeliverablesByTask[rejectConfirm.taskId]) ||
+      refreshing);
+
+  useEffect(() => {
+    if (rejectConfirm === null || isRejectTargetRevalidating) {
+      return;
+    }
+    const taskMatch = overview?.tasks.find((t) => t.taskId === rejectConfirm.taskId);
+    const overviewStep = taskMatch?.steps.find((s) => s.stepId === rejectConfirm.stepId);
+    const opsStep = opsDeliverablesByTask[rejectConfirm.taskId]?.steps.find(
+      (s) => s.stepId === rejectConfirm.stepId,
+    );
+    const loadedResultId = opsStep?.resultId?.trim() ?? '';
+    if (
+      taskMatch === undefined ||
+      overviewStep?.status !== 'VERIFYING' ||
+      loadedResultId !== rejectConfirm.resultId
+    ) {
+      const staleMsg = `交付成果已刷新或步骤状态已变更（原凭据 ${rejectConfirm.resultId.slice(0, 8)} 已失效），请重新审阅最新成果与 resultId 后再确认 FAIL。`;
+      setStepStaleAlertById((prev) => ({
+        ...prev,
+        [rejectConfirm.stepId]: staleMsg,
+      }));
+      setFeedback({
+        tone: 'warning',
+        text: `任务「${rejectConfirm.taskTitle}」步骤 ${rejectConfirm.stepKey}：${staleMsg}`,
+      });
+      setRejectConfirm(null);
+    }
+  }, [
+    isRejectTargetRevalidating,
+    opsDeliverablesByTask,
+    overview?.tasks,
+    rejectConfirm,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1153,7 +1229,8 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       isGuardBlocked ||
       busyAction ||
       verifyingKey !== null ||
-      loadingDeliverablesByTask[taskId] === true
+      loadingDeliverablesByTask[taskId] === true ||
+      Boolean(revalidatingDeliverablesByTask[taskId])
     ) {
       return;
     }
@@ -1375,8 +1452,41 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     [computeLeases],
   );
 
-  const handleMarkLeaseUnknown = async (leaseId: string): Promise<void> => {
+  const executeMarkLeaseUnknown = async (leaseId: string, reason: string): Promise<void> => {
     if (isGuardUncertain) {
+      return;
+    }
+    await runOpsMutation(
+      async (reqToken) => {
+        await markComputeLeaseUnknownApi(reqToken, leaseId, { reason });
+        return `Compute lease ${leaseId.slice(0, 8)} marked UNKNOWN_DISCONNECTED.`;
+      },
+      fetchComputeScoped,
+    );
+  };
+
+  const executeReleaseLease = async (
+    leaseId: string,
+    releaseEvidenceRef: string,
+    durationMsOverride?: number,
+  ): Promise<void> => {
+    if (isGuardUncertain) {
+      return;
+    }
+    await runOpsMutation(
+      async (reqToken) => {
+        await releaseComputeLeaseApi(reqToken, leaseId, {
+          releaseEvidenceRef,
+          ...(durationMsOverride !== undefined ? { durationMsOverride } : {}),
+        });
+        return `Compute lease ${leaseId.slice(0, 8)} released and reconciled.`;
+      },
+      fetchComputeScoped,
+    );
+  };
+
+  const handleRequestMarkLeaseUnknownConfirm = (lease: ComputeLeaseDto): void => {
+    if (isGuardUncertain || busyAction) {
       return;
     }
     const trimmedReason = leaseUnknownReason.trim();
@@ -1387,17 +1497,18 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       });
       return;
     }
-    await runOpsMutation(
-      async (reqToken) => {
-        await markComputeLeaseUnknownApi(reqToken, leaseId, { reason: trimmedReason });
-        return `Compute lease ${leaseId.slice(0, 8)} marked UNKNOWN_DISCONNECTED.`;
-      },
-      fetchComputeScoped,
-    );
+    setLeaseConfirm({
+      kind: 'mark_unknown',
+      leaseId: lease.leaseId,
+      poolLabel: poolKeyById.get(lease.poolId) ?? lease.poolId,
+      state: lease.state,
+      leaseEpoch: lease.leaseEpoch,
+      reason: trimmedReason,
+    });
   };
 
-  const handleReleaseLease = async (leaseId: string): Promise<void> => {
-    if (isGuardUncertain) {
+  const handleRequestReleaseLeaseConfirm = (lease: ComputeLeaseDto): void => {
+    if (isGuardUncertain || busyAction) {
       return;
     }
     const trimmedEvidence = leaseReleaseEvidenceRef.trim();
@@ -1428,16 +1539,15 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       }
       parsedDuration = num;
     }
-    await runOpsMutation(
-      async (reqToken) => {
-        await releaseComputeLeaseApi(reqToken, leaseId, {
-          releaseEvidenceRef: trimmedEvidence,
-          ...(parsedDuration !== undefined ? { durationMsOverride: parsedDuration } : {}),
-        });
-        return `Compute lease ${leaseId.slice(0, 8)} released and reconciled.`;
-      },
-      fetchComputeScoped,
-    );
+    setLeaseConfirm({
+      kind: 'release',
+      leaseId: lease.leaseId,
+      poolLabel: poolKeyById.get(lease.poolId) ?? lease.poolId,
+      state: lease.state,
+      leaseEpoch: lease.leaseEpoch,
+      releaseEvidenceRef: trimmedEvidence,
+      ...(parsedDuration !== undefined ? { durationMsOverride: parsedDuration } : {}),
+    });
   };
 
   const tabItems: readonly TabItem[] = [
@@ -1757,7 +1867,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                           const isOpsExpanded = expandedOpsTaskId === task.taskId;
                           const opsDeliverables = opsDeliverablesByTask[task.taskId];
                           const hasLoadedDeliverable = opsDeliverables !== undefined;
-                          const isLoadingDeliverable = loadingDeliverablesByTask[task.taskId] === true;
+                          const isLoadingDeliverable =
+                            loadingDeliverablesByTask[task.taskId] === true ||
+                            Boolean(revalidatingDeliverablesByTask[task.taskId]);
                           const hasVerifyingStep = task.steps.some((s) => s.status === 'VERIFYING');
                           const opsErrorMsg =
                             localOpsErrors[task.taskId] ?? taskErrorsByTask[task.taskId]?.message;
@@ -1886,12 +1998,13 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                                 loading={failBusy}
                                                 disabled={verifyDisabled}
                                                 onClick={() =>
-                                                  void handleVerifyStep(
-                                                    task.taskId,
-                                                    step.stepId,
-                                                    'FAIL',
-                                                    boundResultId,
-                                                  )
+                                                  setRejectConfirm({
+                                                    taskId: task.taskId,
+                                                    taskTitle: task.title,
+                                                    stepId: step.stepId,
+                                                    stepKey: step.stepKey,
+                                                    resultId: boundResultId,
+                                                  })
                                                 }
                                               >
                                                 {failBusy ? '提交中…' : 'Verify FAIL'}
@@ -2110,7 +2223,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                                       </div>
                                                       <div>
                                                         storageRef: {step.storageRef ?? 'n/a'} (
-                                                        {step.byteLength ?? 0} B)
+                                                        {step.byteLength ?? '0'} B)
                                                       </div>
                                                     </div>
                                                   ) : (
@@ -2552,21 +2665,29 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
                           <div className="ops-header-meta">
                             <Button
-                              variant="secondary"
+                              variant={m.head.enabled ? 'danger' : 'secondary'}
                               size="sm"
                               disabled={busyAction || isGuardBlocked}
-                              onClick={() =>
+                              onClick={() => {
+                                if (m.head.enabled) {
+                                  setDisableMissionConfirm({
+                                    missionId: m.head.missionId,
+                                    goalRef: m.activePolicy?.goalRef ?? m.head.missionId,
+                                    version: m.head.version,
+                                  });
+                                  return;
+                                }
                                 void runOpsMutation(
                                   async (reqToken) => {
                                     await toggleInitiativeHeadApi(reqToken, m.head.missionId, {
                                       expectedVersion: m.head.version,
-                                      enabled: !m.head.enabled,
+                                      enabled: true,
                                     });
-                                    return `Mission ${m.head.missionId.slice(0, 8)} ${m.head.enabled ? 'disabled' : 'enabled'}.`;
+                                    return `Mission ${m.head.missionId.slice(0, 8)} enabled.`;
                                   },
                                   fetchProactiveScoped,
-                                )
-                              }
+                                );
+                              }}
                             >
                               {m.head.enabled ? 'Disable' : 'Enable'}
                             </Button>
@@ -3010,7 +3131,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                   variant="secondary"
                                   size="sm"
                                   disabled={busyAction || isGuardUncertain}
-                                  onClick={() => void handleMarkLeaseUnknown(l.leaseId)}
+                                  onClick={() => handleRequestMarkLeaseUnknownConfirm(l)}
                                 >
                                   Mark Unknown
                                 </Button>
@@ -3020,7 +3141,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                   variant="success"
                                   size="sm"
                                   disabled={busyAction || isGuardUncertain}
-                                  onClick={() => void handleReleaseLease(l.leaseId)}
+                                  onClick={() => handleRequestReleaseLeaseConfirm(l)}
                                 >
                                   Release
                                 </Button>
@@ -3037,6 +3158,143 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
           )}
         </section>
       )}
+
+      {/* Step Verify FAIL Confirmation Dialog strictly bound to step.resultId */}
+      <ConfirmDialog
+        open={rejectConfirm !== null}
+        onClose={() => setRejectConfirm(null)}
+        onConfirm={() => {
+          if (
+            rejectConfirm === null ||
+            isRejectTargetRevalidating ||
+            isGuardBlocked ||
+            busyAction ||
+            verifyingKey !== null
+          ) {
+            return;
+          }
+          const target = rejectConfirm;
+          const taskMatch = overview?.tasks.find((t) => t.taskId === target.taskId);
+          const overviewStep = taskMatch?.steps.find((s) => s.stepId === target.stepId);
+          const loadedResultId =
+            opsDeliverablesByTask[target.taskId]?.steps
+              .find((s) => s.stepId === target.stepId)
+              ?.resultId?.trim() ?? '';
+          if (
+            taskMatch === undefined ||
+            overviewStep?.status !== 'VERIFYING' ||
+            loadedResultId.length === 0 ||
+            loadedResultId !== target.resultId
+          ) {
+            const staleMsg = `交付成果已刷新或步骤状态已变更（原凭据 ${target.resultId.slice(0, 8)} 已失效），请重新审阅最新成果与 resultId 后再确认 FAIL。`;
+            setStepStaleAlertById((prev) => ({
+              ...prev,
+              [target.stepId]: staleMsg,
+            }));
+            setFeedback({
+              tone: 'warning',
+              text: `任务「${target.taskTitle}」步骤 ${target.stepKey}：${staleMsg}`,
+            });
+            setRejectConfirm(null);
+            return;
+          }
+          setRejectConfirm(null);
+          void handleVerifyStep(target.taskId, target.stepId, 'FAIL', target.resultId);
+        }}
+        title="确认标记步骤验收失败（Verify FAIL）？"
+        description={
+          rejectConfirm !== null
+            ? `确认将任务「${rejectConfirm.taskTitle}」的步骤 ${rejectConfirm.stepKey}（stepId: ${rejectConfirm.stepId.slice(0, 8)} · resultId: ${rejectConfirm.resultId.slice(0, 8)}）标记为 FAIL 吗？提交后该步骤将进入失败状态并记录验收审计日志。`
+            : ''
+        }
+        confirmLabel="确认 Verify FAIL"
+        cancelLabel="再检查一下"
+        tone="danger"
+        busy={(verifyingKey !== null && verifyingKey.endsWith(':FAIL')) || isRejectTargetRevalidating}
+      >
+        {isRejectTargetRevalidating ? (
+          <p className="ops-meta-mini" role="status">
+            正在刷新最新结果，请稍候...
+          </p>
+        ) : null}
+      </ConfirmDialog>
+
+      {/* Compute Lease High-Risk Confirmation Dialog */}
+      <ConfirmDialog
+        open={leaseConfirm !== null}
+        onClose={() => setLeaseConfirm(null)}
+        onConfirm={() => {
+          if (leaseConfirm === null || busyAction || isGuardUncertain) {
+            return;
+          }
+          const target = leaseConfirm;
+          setLeaseConfirm(null);
+          if (target.kind === 'mark_unknown') {
+            void executeMarkLeaseUnknown(target.leaseId, target.reason);
+          } else {
+            void executeReleaseLease(
+              target.leaseId,
+              target.releaseEvidenceRef,
+              target.durationMsOverride,
+            );
+          }
+        }}
+        title={
+          leaseConfirm?.kind === 'mark_unknown'
+            ? '高危警告：确认将算力租约标记为 UNKNOWN_DISCONNECTED？'
+            : '高危警告：确认终止释放该算力租约（Release）？'
+        }
+        description={
+          leaseConfirm === null
+            ? ''
+            : leaseConfirm.kind === 'mark_unknown'
+              ? `即将把算力租约「${leaseConfirm.leaseId.slice(0, 8)}」（池 ${leaseConfirm.poolLabel} · 当前状态 ${leaseConfirm.state} · epoch ${leaseConfirm.leaseEpoch}）标记为 UNKNOWN_DISCONNECTED，原因：${leaseConfirm.reason}。此操作将推进租约纪元（advance lease epoch）并立即围栏隔离（fence）活跃租约，阻断旧节点继续写入或执行。`
+              : `即将对算力租约「${leaseConfirm.leaseId.slice(0, 8)}」（池 ${leaseConfirm.poolLabel} · 当前状态 ${leaseConfirm.state} · epoch ${leaseConfirm.leaseEpoch}）执行终态释放（Release），释放凭据：${leaseConfirm.releaseEvidenceRef}${
+                  leaseConfirm.durationMsOverride !== undefined
+                    ? ` · 时长覆盖 ${leaseConfirm.durationMsOverride} ms`
+                    : ''
+                }。此操作不可逆，将终态释放该租约、归还算力池容量（return pool capacity）并触发费用摊销结算（settle cost amortization）。`
+        }
+        confirmLabel={
+          leaseConfirm?.kind === 'mark_unknown' ? '确认 Mark Unknown' : '确认释放租约'
+        }
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction || isGuardUncertain}
+      />
+
+      {/* Disable Proactive Mission Confirmation Dialog */}
+      <ConfirmDialog
+        open={disableMissionConfirm !== null}
+        onClose={() => setDisableMissionConfirm(null)}
+        onConfirm={() => {
+          if (disableMissionConfirm === null) {
+            return;
+          }
+          const target = disableMissionConfirm;
+          setDisableMissionConfirm(null);
+          void runOpsMutation(
+            async (reqToken) => {
+              await toggleInitiativeHeadApi(reqToken, target.missionId, {
+                expectedVersion: target.version,
+                enabled: false,
+              });
+              return `Mission ${target.missionId.slice(0, 8)} disabled.`;
+            },
+            fetchProactiveScoped,
+          );
+        }}
+        title="确认停用主动任务策略（Disable）？"
+        description={
+          disableMissionConfirm !== null
+            ? `确认停用主动任务「${disableMissionConfirm.goalRef}」（missionId: ${disableMissionConfirm.missionId.slice(0, 8)} · v${disableMissionConfirm.version}）吗？停用后将不再自动触发后续 UTC 周期扫描派发。`
+            : ''
+        }
+        confirmLabel="确认停用"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

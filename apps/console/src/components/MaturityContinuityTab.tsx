@@ -34,6 +34,7 @@ import {
   parseStrictIsoWithTzInput,
   splitCsvInput,
 } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface MaturityContinuityTabProps {
   readonly windows: readonly OperationWindowDto[];
@@ -346,6 +347,45 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
   const [drillRetryUnknown, setDrillRetryUnknown] = useState<boolean>(false);
   const [drillBackoffMs, setDrillBackoffMs] = useState<string>('5000');
   const [drillApplyTier, setDrillApplyTier] = useState<boolean>(true);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | {
+        readonly kind: 'abort_window';
+        readonly windowId: string;
+        readonly name: string;
+        readonly expectedVersion: number;
+      }
+    | {
+        readonly kind: 'execute_retirement';
+        readonly input: {
+          readonly assetRef: string;
+          readonly assetKind: string;
+          readonly criticality: AssetCriticalityDto;
+          readonly replacementRef: string | null;
+          readonly reason: string;
+          readonly explicitCriticalOverrideApproval: boolean;
+          readonly criticalOverrideReason: string | null;
+          readonly unknownDependenciesCount: number;
+        };
+      }
+    | {
+        readonly kind: 'transition_degradation';
+        readonly planId: string;
+        readonly providerKey: string;
+        readonly currentTier: DegradationTierDto;
+        readonly expectedVersion: number;
+        readonly nextTier: DegradationTierDto;
+        readonly triggerReason: string;
+        readonly failureCause: ContinuityFailureCauseDto;
+      }
+    | {
+        readonly kind: 'execute_continuity_drill';
+        readonly planId: string;
+        readonly providerKey: string;
+        readonly currentTier: DegradationTierDto;
+        readonly input: Parameters<MaturityContinuityTabProps['onExecuteContinuityDrill']>[1];
+      }
+    | null
+  >(null);
 
   const resolvedSnapWindowId =
     snapWindowId.length > 0 && windows.some((w) => w.windowId === snapWindowId)
@@ -567,7 +607,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
     });
   };
 
-  const handleExecuteRetirementSubmit = async (e: FormEvent): Promise<void> => {
+  const handleExecuteRetirementSubmit = (e: FormEvent): void => {
     e.preventDefault();
     if (ordinaryMutationDisabled) {
       return;
@@ -580,16 +620,19 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
       onValidationError('Retirement reason is required.');
       return;
     }
-    await onExecuteRetirement({
-      assetRef: valid.assetRef,
-      assetKind: valid.assetKind,
-      criticality: retCriticality,
-      replacementRef: retReplacementRef.trim().length > 0 ? retReplacementRef.trim() : null,
-      reason: retReason.trim(),
-      explicitCriticalOverrideApproval: retOverride,
-      criticalOverrideReason:
-        retOverrideReason.trim().length > 0 ? retOverrideReason.trim() : null,
-      unknownDependenciesCount: valid.unknownDependenciesCount,
+    setPendingConfirm({
+      kind: 'execute_retirement',
+      input: {
+        assetRef: valid.assetRef,
+        assetKind: valid.assetKind,
+        criticality: retCriticality,
+        replacementRef: retReplacementRef.trim().length > 0 ? retReplacementRef.trim() : null,
+        reason: retReason.trim(),
+        explicitCriticalOverrideApproval: retOverride,
+        criticalOverrideReason:
+          retOverrideReason.trim().length > 0 ? retOverrideReason.trim() : null,
+        unknownDependenciesCount: valid.unknownDependenciesCount,
+      },
     });
   };
 
@@ -630,7 +673,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
     });
   };
 
-  const handleTransitionDegSubmit = async (e: FormEvent): Promise<void> => {
+  const handleTransitionDegSubmit = (e: FormEvent): void => {
     e.preventDefault();
     if (ordinaryMutationDisabled) {
       return;
@@ -639,15 +682,24 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
       onValidationError('Select a Continuity Plan first.');
       return;
     }
-    await onTransitionDegradation(selectedDegPlan.planId, {
+    const trimmedReason = degReason.trim();
+    if (trimmedReason.length === 0) {
+      onValidationError('Trigger reason is required for degradation tier transition.');
+      return;
+    }
+    setPendingConfirm({
+      kind: 'transition_degradation',
+      planId: selectedDegPlan.planId,
+      providerKey: selectedDegPlan.providerKey,
+      currentTier: selectedDegPlan.degradationTier,
       expectedVersion: selectedDegPlan.version,
       nextTier: degNextTier,
-      triggerReason: degReason.trim(),
+      triggerReason: trimmedReason,
       failureCause: degCause,
     });
   };
 
-  const handleExecuteDrillSubmit = async (e: FormEvent): Promise<void> => {
+  const handleExecuteDrillSubmit = (e: FormEvent): void => {
     e.preventDefault();
     if (ordinaryMutationDisabled) {
       return;
@@ -661,20 +713,27 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
       onValidationError(parsedBackoff.message);
       return;
     }
-    await onExecuteContinuityDrill(resolvedDrillPlanId, {
-      drillKind,
-      failureCause: drillCause,
-      requestedFailoverMode: drillFailoverMode,
-      accountSwitchAttempted: drillAccountSwitch,
-      retryUnknownAttempted: drillRetryUnknown,
-      sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
-      targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
-      sourceLeaseRef: 'lease:console-src',
-      targetLeaseRef: 'lease:console-dst',
-      sourceManifestRef: 'man:console-src',
-      targetManifestRef: 'man:console-dst',
-      backoffMs: parsedBackoff.value,
-      applyDegradationTier: drillApplyTier,
+    const selectedDrillPlan = continuityPlans.find((p) => p.planId === resolvedDrillPlanId);
+    setPendingConfirm({
+      kind: 'execute_continuity_drill',
+      planId: resolvedDrillPlanId,
+      providerKey: selectedDrillPlan?.providerKey ?? resolvedDrillPlanId,
+      currentTier: selectedDrillPlan?.degradationTier ?? 'FULL',
+      input: {
+        drillKind,
+        failureCause: drillCause,
+        requestedFailoverMode: drillFailoverMode,
+        accountSwitchAttempted: drillAccountSwitch,
+        retryUnknownAttempted: drillRetryUnknown,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:console-src',
+        targetLeaseRef: 'lease:console-dst',
+        sourceManifestRef: 'man:console-src',
+        targetManifestRef: 'man:console-dst',
+        backoffMs: parsedBackoff.value,
+        applyDegradationTier: drillApplyTier,
+      },
     });
   };
 
@@ -754,7 +813,12 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                               className="btn btn-sm btn-danger"
                               disabled={ordinaryMutationDisabled}
                               onClick={() =>
-                                void onTransitionWindow(w.windowId, w.version, 'ABORTED')
+                                setPendingConfirm({
+                                  kind: 'abort_window',
+                                  windowId: w.windowId,
+                                  name: w.name,
+                                  expectedVersion: w.version,
+                                })
                               }
                             >
                               Abort
@@ -1352,7 +1416,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           </div>
         )}
 
-        <form className="inline-form" onSubmit={(e) => void handleExecuteRetirementSubmit(e)}>
+        <form className="inline-form" onSubmit={handleExecuteRetirementSubmit}>
           <label className="field field-wide">
             <span>Retirement Asset Ref</span>
             <input
@@ -1595,7 +1659,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           </button>
         </form>
 
-        <form className="inline-form" onSubmit={(e) => void handleTransitionDegSubmit(e)}>
+        <form className="inline-form" onSubmit={handleTransitionDegSubmit}>
           <label className="field field-wide">
             <span>Plan</span>
             <select
@@ -1654,7 +1718,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           </button>
         </form>
 
-        <form className="inline-form" onSubmit={(e) => void handleExecuteDrillSubmit(e)}>
+        <form className="inline-form" onSubmit={handleExecuteDrillSubmit}>
           <label className="field field-wide">
             <span>Drill Plan</span>
             <select
@@ -1824,6 +1888,86 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          if (pendingConfirm === null) {
+            return;
+          }
+          const target = pendingConfirm;
+          setPendingConfirm(null);
+          if (target.kind === 'abort_window') {
+            void onTransitionWindow(target.windowId, target.expectedVersion, 'ABORTED');
+          } else if (target.kind === 'execute_retirement') {
+            void onExecuteRetirement(target.input);
+          } else if (target.kind === 'execute_continuity_drill') {
+            void onExecuteContinuityDrill(target.planId, target.input);
+          } else {
+            void onTransitionDegradation(target.planId, {
+              expectedVersion: target.expectedVersion,
+              nextTier: target.nextTier,
+              triggerReason: target.triggerReason,
+              failureCause: target.failureCause,
+            });
+          }
+        }}
+        title={
+          pendingConfirm?.kind === 'abort_window'
+            ? '确认中止运营窗口（Abort Window）？'
+            : pendingConfirm?.kind === 'execute_retirement'
+              ? '确认执行受控资产退役（Controlled Retirement）？'
+              : pendingConfirm?.kind === 'execute_continuity_drill'
+                ? pendingConfirm.input.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                  ? '高危警告：确认执行将强制触发全公司 SAFE_STOP 的连续性演练？'
+                  : '确认执行连续性演练（Continuity Drill）？'
+                : pendingConfirm?.nextTier === 'SAFE_STOP' ||
+                    pendingConfirm?.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                  ? '高危警告：确认执行将触发全公司 SAFE_STOP 的降级阶梯切换？'
+                  : '确认切换服务降级阶梯（Degradation Tier）？'
+        }
+        description={
+          pendingConfirm === null
+            ? ''
+            : pendingConfirm.kind === 'abort_window'
+              ? `即将永久中止运营 SLO 窗口「${pendingConfirm.name}」（v${pendingConfirm.expectedVersion}），中止后无法恢复为 ACTIVE。`
+              : pendingConfirm.kind === 'execute_retirement'
+                ? `即将对资产「${pendingConfirm.input.assetRef}」（${pendingConfirm.input.assetKind} · ${pendingConfirm.input.criticality}）执行受控退役，原因：${pendingConfirm.input.reason}。退役后将永久下线该资产生命周期。`
+                : pendingConfirm.kind === 'execute_continuity_drill'
+                  ? `即将对连续性预案「${pendingConfirm.providerKey}」（当前阶梯 ${pendingConfirm.currentTier}）执行演练：${pendingConfirm.input.drillKind} · 故障原因 ${pendingConfirm.input.failureCause} · 模式 ${pendingConfirm.input.requestedFailoverMode}（Apply Tier=${String(pendingConfirm.input.applyDegradationTier)}）。${
+                      pendingConfirm.input.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                        ? ` 高危警告：选择 LEDGER_OR_AUTHZ_FAILURE 时，即使未勾选 Apply Tier（当前 Apply Tier=${String(pendingConfirm.input.applyDegradationTier)}），系统仍将强制触发全公司 SAFE_STOP 并围栏隔离（fence）所有活跃租约！`
+                        : pendingConfirm.input.applyDegradationTier
+                          ? ' 注意：已勾选 Apply Tier，演练将按所选故障原因实际应用降级阶梯变更。'
+                          : ''
+                    }`
+                  : `即将将连续性预案「${pendingConfirm.providerKey}」从 ${pendingConfirm.currentTier} 切换至 ${pendingConfirm.nextTier}（原因：${pendingConfirm.triggerReason} · ${pendingConfirm.failureCause}）。${
+                      pendingConfirm.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                        ? ` 高危警告：failureCause 为 LEDGER_OR_AUTHZ_FAILURE 时，即使目标阶梯低于 SAFE_STOP（当前选择 ${pendingConfirm.nextTier}），系统仍将强制触发全公司 SAFE_STOP 并围栏隔离（fence）所有活跃租约！`
+                        : pendingConfirm.nextTier === 'SAFE_STOP'
+                          ? ' 高危警告：SAFE_STOP 将触发全局安全停机阶梯限制并围栏隔离活跃租约！'
+                          : ''
+                    }`
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'abort_window'
+            ? '确认中止窗口'
+            : pendingConfirm?.kind === 'execute_retirement'
+              ? '确认执行退役'
+              : pendingConfirm?.kind === 'execute_continuity_drill'
+                ? pendingConfirm.input.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                  ? '确认演练（触发 SAFE_STOP）'
+                  : '确认执行演练'
+                : pendingConfirm?.nextTier === 'SAFE_STOP' ||
+                    pendingConfirm?.failureCause === 'LEDGER_OR_AUTHZ_FAILURE'
+                  ? '确认切换（触发 SAFE_STOP）'
+                  : '确认切换阶梯'
+        }
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

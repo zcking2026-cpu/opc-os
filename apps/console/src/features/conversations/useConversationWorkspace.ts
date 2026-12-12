@@ -26,7 +26,6 @@ import {
   transitionTaskApi,
   uploadFounderAttachmentApi,
   verifyStepApi,
-  type ApiErrorBody,
   type CancelTaskInDeskResponseDto,
   type FounderDeskChatMessageDto,
   type FounderDeskChatResponseDto,
@@ -272,72 +271,6 @@ function isPermissionDeniedError(err: unknown): boolean {
       err.code === 'NOT_FOUND_OR_FORBIDDEN' ||
       err.code === 'SEPARATION_OF_DUTIES_VIOLATION')
   );
-}
-
-/**
- * Sends a frozen chat payload. Delegates directly to `sendFounderDeskChatApi` when
- * `answerClarificationId` is absent, and preserves `answerClarificationId` verbatim
- * on POST /api/founder-desk/chat when present so retries never drop frozen fields.
- */
-async function sendFounderDeskChatExact(
-  token: string,
-  body: Readonly<FrozenFounderDeskChatBodyDto>,
-  signal?: AbortSignal,
-): Promise<FounderDeskChatResponseDto> {
-  if (body.answerClarificationId === undefined || body.answerClarificationId.trim().length === 0) {
-    return await sendFounderDeskChatApi(token, toFrozenChatBody(body), signal);
-  }
-
-  const res = await fetch('/api/founder-desk/chat', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    ...(signal !== undefined ? { signal } : {}),
-    body: JSON.stringify({
-      requestId: body.requestId,
-      messages: body.messages,
-      ...(body.preferredIntensity !== undefined
-        ? { preferredIntensity: body.preferredIntensity }
-        : {}),
-      ...(body.focusTaskId !== undefined && body.focusTaskId.trim().length > 0
-        ? { focusTaskId: body.focusTaskId.trim() }
-        : {}),
-      ...(body.focusStepId !== undefined && body.focusStepId.trim().length > 0
-        ? { focusStepId: body.focusStepId.trim() }
-        : {}),
-      ...(body.threadId !== undefined && body.threadId.trim().length > 0
-        ? { threadId: body.threadId.trim() }
-        : {}),
-      ...(body.attachmentIds !== undefined && body.attachmentIds.length > 0
-        ? { attachmentIds: body.attachmentIds }
-        : {}),
-      answerClarificationId: body.answerClarificationId.trim(),
-    }),
-  });
-
-  const text = await res.text();
-  if (!res.ok) {
-    let code = `HTTP_${res.status}`;
-    let message = `Request failed (${res.status})`;
-    let details: unknown;
-    try {
-      const parsed = JSON.parse(text) as ApiErrorBody;
-      if (parsed.error?.code) {
-        code = parsed.error.code;
-      }
-      if (parsed.error?.message) {
-        message = parsed.error.message;
-      }
-      details = parsed.error?.details;
-    } catch {
-      // keep fallback error details
-    }
-    throw new OpcApiError(res.status, code, message, details);
-  }
-
-  return JSON.parse(text) as FounderDeskChatResponseDto;
 }
 
 function buildBoundedMessages(turns: readonly ChatTurnItem[]): readonly FounderDeskChatMessageDto[] {
@@ -2032,7 +1965,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       chatAbortRef.current = controller;
 
       try {
-        const res = await sendFounderDeskChatExact(token, frozenBody, controller.signal);
+        const res = await sendFounderDeskChatApi(token, frozenBody, controller.signal);
         if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
@@ -2182,7 +2115,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
 
         // Step 2: Replay exact frozen body with the EXACT SAME requestId (handles none / CLAIMED / HANDED_OFF / INTERRUPTED)
-        const res = await sendFounderDeskChatExact(token, trackedPending.body, controller.signal);
+        const res = await sendFounderDeskChatApi(token, trackedPending.body, controller.signal);
         if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }

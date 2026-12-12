@@ -65,9 +65,7 @@ export interface PendingUploadItem {
  * Preserves every server-recognized field (including optional answerClarificationId)
  * so retries replay the exact identical request with the same requestId (INV-5 / INV-6).
  */
-export interface FrozenFounderDeskChatBody extends SendFounderDeskChatInput {
-  readonly answerClarificationId?: string;
-}
+export type FrozenFounderDeskChatBody = SendFounderDeskChatInput;
 
 export interface PendingChatSend {
   readonly sessionGen: number;
@@ -591,19 +589,5 @@ export function formatTaskControlActionLabel(action: TaskControlSuggestionDto['a
       return '继续执行';
     case 'cancel':
       return '取消任务';
-  }
-}
-
-export function formatUnavailableDeliverableMessage(reason: string): string {
-  switch (reason) {
-    case 'unverified_provenance':
-      return '该成果暂未通过可信来源校验，当前不展示正文内容。';
-    case 'artifact_missing':
-    case 'read_failed':
-      return '成果正文暂时无法读取，请稍后刷新查看。';
-    case 'no_artifact':
-      return '该步骤未生成附加正文，请查看上方成果摘要。';
-    default:
-      return '成果正文暂不可预览，请参考摘要或稍后刷新。';
   }
 }

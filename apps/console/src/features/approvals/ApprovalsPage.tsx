@@ -44,9 +44,11 @@ import {
   countPendingVerifyingItems,
   formatFriendlyUsd,
   formatRelativeTime,
+  formatUnavailableDeliverableMessage,
   isStepAwaitingVerification,
   isTerminalStatus,
   isVerifyingTaskCandidate,
+  mergeClarificationOptionDraft,
 } from '../../design-system/status/status-map';
 import {
   buildCompactTextExcerpt,
@@ -1006,16 +1008,14 @@ export function ApprovalsPage(): React.JSX.Element {
       if (session?.kind !== 'human') {
         return;
       }
-      setClarDraftById((prev) => {
-        const current = (prev[clar.clarificationId] ?? '').trim();
-        if (current.length === 0 || clar.options.includes(current)) {
-          return { ...prev, [clar.clarificationId]: option };
-        }
-        if (current.includes(option)) {
-          return prev;
-        }
-        return { ...prev, [clar.clarificationId]: `${current}\n${option}` };
-      });
+      setClarDraftById((prev) => ({
+        ...prev,
+        [clar.clarificationId]: mergeClarificationOptionDraft(
+          prev[clar.clarificationId],
+          option,
+          clar.options,
+        ),
+      }));
     },
     [session?.kind],
   );
@@ -1614,8 +1614,9 @@ export function ApprovalsPage(): React.JSX.Element {
                       </div>
                     ) : (
                       <div className="appr-readonly-note">
-                        {step.deliverableUnavailableReason ??
-                          '该阶段未提供文本摘要，请点击上方「预览完整成果」查看附件与详细信息。'}
+                        {step.deliverableUnavailableReason !== null
+                          ? formatUnavailableDeliverableMessage(step.deliverableUnavailableReason)
+                          : '该阶段未提供文本摘要，请点击上方「预览完整成果」查看附件与详细信息。'}
                       </div>
                     )}
 
@@ -2260,8 +2261,11 @@ export function ApprovalsPage(): React.JSX.Element {
               />
             ) : (
               <div className="appr-readonly-note">
-                {activePreviewStep.step.deliverableUnavailableReason ??
-                  '该步骤未产出正文文本交付。'}
+                {activePreviewStep.step.deliverableUnavailableReason !== null
+                  ? formatUnavailableDeliverableMessage(
+                      activePreviewStep.step.deliverableUnavailableReason,
+                    )
+                  : '该步骤未产出正文文本交付。'}
               </div>
             )}
 

@@ -15,6 +15,7 @@ import {
   parseSha256HexInput,
   splitCsvInput,
 } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface EvolutionLabTabProps {
   readonly proposals: readonly ChangeProposalDto[];
@@ -115,6 +116,12 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
   >({});
   const [baselineByProposal, setBaselineByProposal] = useState<Record<string, string>>({});
   const [reasonByProposal, setReasonByProposal] = useState<Record<string, string>>({});
+  const [pendingDecideConfirm, setPendingDecideConfirm] = useState<{
+    readonly proposalId: string;
+    readonly title: string;
+    readonly decision: 'REJECT' | 'REVOKE';
+    readonly reason: string;
+  } | null>(null);
 
   const resolvedExperimentId =
     selectedExperimentId.length > 0 &&
@@ -191,9 +198,17 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
       });
       return;
     }
+    if (decision === 'REJECT' || decision === 'REVOKE') {
+      setPendingDecideConfirm({
+        proposalId: proposal.proposalId,
+        title: proposal.title,
+        decision,
+        reason,
+      });
+      return;
+    }
     await onDecideProposal(proposal.proposalId, {
       decision,
-      ...(decision === 'REVOKE' ? { revokeAction: 'REVOKE' } : {}),
       reason,
     });
   };
@@ -611,6 +626,39 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
           </>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDecideConfirm !== null}
+        onClose={() => setPendingDecideConfirm(null)}
+        onConfirm={() => {
+          if (pendingDecideConfirm === null) {
+            return;
+          }
+          const target = pendingDecideConfirm;
+          setPendingDecideConfirm(null);
+          void onDecideProposal(target.proposalId, {
+            decision: target.decision,
+            ...(target.decision === 'REVOKE' ? { revokeAction: 'REVOKE' } : {}),
+            reason: target.reason,
+          });
+        }}
+        title={
+          pendingDecideConfirm?.decision === 'REVOKE'
+            ? '确认永久吊销演化提案及能力（REVOKE）？'
+            : '确认驳回演化提案（REJECT）？'
+        }
+        description={
+          pendingDecideConfirm === null
+            ? ''
+            : pendingDecideConfirm.decision === 'REVOKE'
+              ? `即将对提案「${pendingDecideConfirm.title}」执行 REVOKE（原因：${pendingDecideConfirm.reason}）。此操作将不可逆吊销关联能力与版本并阻断后续发布。`
+              : `即将驳回演化提案「${pendingDecideConfirm.title}」（原因：${pendingDecideConfirm.reason}）。驳回后该提案将进入终态。`
+        }
+        confirmLabel={pendingDecideConfirm?.decision === 'REVOKE' ? '确认 REVOKE' : '确认 REJECT'}
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

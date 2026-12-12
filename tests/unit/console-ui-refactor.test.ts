@@ -147,6 +147,43 @@ interface StatusMapModule {
   readonly computeRealTaskProgress: (task: Pick<TaskDto, 'steps'>) => TaskProgressInfo;
   readonly sanitizeBlockedReasonForUser: (reason: string | null | undefined) => string | null;
   readonly formatFriendlyUsd: (formattedOrMicroUsd: string | null | undefined) => string;
+  readonly formatUnavailableDeliverableMessage: (reason: string | null | undefined) => string;
+  readonly mergeClarificationOptionDraft: (
+    currentDraft: string | undefined,
+    option: string,
+    allOptions?: readonly string[],
+  ) => string;
+}
+
+interface WorkspaceLayoutModule {
+  readonly DRAWER_OPS_QUICK_ITEMS: readonly {
+    readonly key: OpsCategory;
+    readonly label: string;
+    readonly route: OpsRoute;
+  }[];
+}
+
+interface CapabilitiesTabModule {
+  readonly CapabilitiesTab: unknown;
+  readonly parseCredentialKeyValueInput: (
+    raw: string,
+    fieldLabel: string,
+  ) =>
+    | { readonly ok: true; readonly record: Record<string, string> | undefined }
+    | { readonly ok: false; readonly message: string };
+  readonly parseStdioReconnectArgsInput: (
+    raw: string,
+  ) =>
+    | { readonly ok: true; readonly args: readonly string[] | undefined }
+    | { readonly ok: false; readonly message: string };
+}
+
+interface TaskContextRailModule {
+  readonly TaskContextRail: unknown;
+}
+
+interface MaturityContinuityTabModule {
+  readonly MaturityContinuityTab: unknown;
 }
 
 type ApprovalEligibilityState =
@@ -339,14 +376,32 @@ describe('OPC OS Console UI Refactor (Phase 2-4)', () => {
   let approvalMod: ApprovalPolicyModule;
   let componentsMod: ComponentsBarrelModule;
   let markdownMod: MarkdownViewModule;
+  let workspaceLayoutMod: WorkspaceLayoutModule;
+  let capabilitiesTabMod: CapabilitiesTabModule;
+  let taskContextRailMod: TaskContextRailModule;
+  let maturityTabMod: MaturityContinuityTabModule;
 
   beforeAll(async () => {
-    [routerMod, statusMod, approvalMod, componentsMod, markdownMod] = await Promise.all([
+    [
+      routerMod,
+      statusMod,
+      approvalMod,
+      componentsMod,
+      markdownMod,
+      workspaceLayoutMod,
+      capabilitiesTabMod,
+      taskContextRailMod,
+      maturityTabMod,
+    ] = await Promise.all([
       loadConsoleModule<RouterModule>('app/router.tsx'),
       loadConsoleModule<StatusMapModule>('design-system/status/status-map.ts'),
       loadConsoleModule<ApprovalPolicyModule>('design-system/status/approval-policy.ts'),
       loadConsoleModule<ComponentsBarrelModule>('design-system/components/index.ts'),
       loadConsoleModule<MarkdownViewModule>('components/MarkdownView.tsx'),
+      loadConsoleModule<WorkspaceLayoutModule>('layouts/WorkspaceLayout.tsx'),
+      loadConsoleModule<CapabilitiesTabModule>('components/CapabilitiesTab.tsx'),
+      loadConsoleModule<TaskContextRailModule>('features/conversations/TaskContextRail.tsx'),
+      loadConsoleModule<MaturityContinuityTabModule>('components/MaturityContinuityTab.tsx'),
     ]);
   });
 
@@ -977,6 +1032,78 @@ describe('OPC OS Console UI Refactor (Phase 2-4)', () => {
 
       const stripped = statusMod.sanitizeBlockedReasonForUser('CUSTOM_BACKEND_CODE: 外部接口暂不可用');
       expect(stripped).toBe('外部接口暂不可用');
+
+      // Wrapped runtime exceptions (A2:F-004): must redact embedded codes & raw exception strings
+      const wrappedExecFailed = statusMod.sanitizeBlockedReasonForUser(
+        "步骤执行出错（EXECUTION_FAILED）：TypeError: Cannot read properties of undefined (reading 'model') at runStep (file:///app/packages/runtime/src/runner.ts:123:9)",
+      );
+      expect(wrappedExecFailed).not.toBeNull();
+      expect(CHINESE_CHAR_RE.test(wrappedExecFailed!)).toBe(true);
+      expect(wrappedExecFailed).not.toContain('EXECUTION_FAILED');
+      expect(wrappedExecFailed).not.toContain('TypeError');
+      expect(wrappedExecFailed).not.toContain('runner.ts');
+      expect(wrappedExecFailed).not.toContain('可用的 AI 模型');
+
+      const wrappedNoProfile = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行前置检查失败（NO_FEASIBLE_PROFILE）：No model profile satisfies tier T3',
+      );
+      expect(wrappedNoProfile).not.toBeNull();
+      expect(wrappedNoProfile).toContain('可用的 AI 模型');
+      expect(wrappedNoProfile).not.toContain('NO_FEASIBLE_PROFILE');
+      expect(wrappedNoProfile).not.toContain('satisfies tier T3');
+
+      const wrappedBudget = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行前置检查失败（BUDGET_INSUFFICIENT）：envelope env-1 remaining 0 microUsd',
+      );
+      expect(wrappedBudget).toContain('预算');
+      expect(wrappedBudget).not.toContain('BUDGET_INSUFFICIENT');
+      expect(wrappedBudget).not.toContain('env-1');
+
+      const wrappedQuota = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行出错（QUOTA_EXCEEDED）：429 concurrency limit reached',
+      );
+      expect(wrappedQuota).toContain('并发或配额');
+      expect(wrappedQuota).not.toContain('QUOTA_EXCEEDED');
+      expect(wrappedQuota).not.toContain('429');
+
+      const wrappedForbidden = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行出错（FORBIDDEN）：principal lacks capability permission',
+      );
+      expect(wrappedForbidden).toContain('缺少必要授权');
+      expect(wrappedForbidden).not.toContain('FORBIDDEN');
+      expect(wrappedForbidden).not.toContain('principal');
+
+      const wrappedUnknown = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行出错（PG_POOL_PANIC）：ECONNREFUSED 10.0.0.8:5432 password auth failed',
+      );
+      expect(wrappedUnknown).not.toBeNull();
+      expect(CHINESE_CHAR_RE.test(wrappedUnknown!)).toBe(true);
+      expect(wrappedUnknown).not.toContain('PG_POOL_PANIC');
+      expect(wrappedUnknown).not.toContain('ECONNREFUSED');
+      expect(wrappedUnknown).not.toContain('10.0.0.8');
+      expect(wrappedUnknown).not.toContain('password');
+
+      const wrappedUnknownPreflight = statusMod.sanitizeBlockedReasonForUser(
+        '步骤执行前置检查失败（WEIRD_PREFLIGHT_ERR）：SQLSTATE 42P01 missing relation',
+      );
+      expect(wrappedUnknownPreflight).toContain('前置检查未通过');
+      expect(wrappedUnknownPreflight).not.toContain('WEIRD_PREFLIGHT_ERR');
+      expect(wrappedUnknownPreflight).not.toContain('SQLSTATE');
+
+      const embeddedArbitrary = statusMod.sanitizeBlockedReasonForUser(
+        '任务受阻（VENDOR_GATEWAY_502）：Upstream Bad Gateway at api.vendor.internal',
+      );
+      expect(embeddedArbitrary).not.toContain('VENDOR_GATEWAY_502');
+      expect(embeddedArbitrary).not.toContain('Bad Gateway');
+      expect(embeddedArbitrary).not.toContain('api.vendor.internal');
+
+      const rawUnwrappedJsError = statusMod.sanitizeBlockedReasonForUser(
+        "TypeError: Cannot read properties of null (reading 'id')",
+      );
+      expect(rawUnwrappedJsError).not.toBeNull();
+      expect(CHINESE_CHAR_RE.test(rawUnwrappedJsError!)).toBe(true);
+      expect(rawUnwrappedJsError).not.toContain('TypeError');
+      expect(rawUnwrappedJsError).not.toContain('Cannot read properties');
     });
 
     it('derives task status display accurately for paused, approvals, clarifications, and blocked steps', () => {
@@ -1082,6 +1209,98 @@ describe('OPC OS Console UI Refactor (Phase 2-4)', () => {
       });
       expect(pausedApprovalDisplay.userLabel).toBe('等待审批');
       expect(pausedApprovalDisplay.tone).toBe('warning');
+    });
+
+    it('formats every unavailable deliverable reason including artifact store errors cleanly in Chinese', () => {
+      const reasons = [
+        'unverified_provenance',
+        'artifact_store_unconfigured',
+        'artifact_unreadable',
+        'artifact_missing',
+        'read_failed',
+        'no_artifact',
+        'unknown_reason_code',
+        null,
+        undefined,
+      ] as const;
+
+      const rendered = reasons.map((reason) =>
+        statusMod.formatUnavailableDeliverableMessage(reason),
+      );
+      for (const [idx, msg] of rendered.entries()) {
+        expect(msg.trim().length).toBeGreaterThan(0);
+        expect(CHINESE_CHAR_RE.test(msg)).toBe(true);
+        const raw = reasons[idx];
+        if (typeof raw === 'string') {
+          expect(msg).not.toContain(raw);
+        }
+      }
+      expect(statusMod.formatUnavailableDeliverableMessage('artifact_store_unconfigured')).toContain(
+        '制品存储',
+      );
+      expect(statusMod.formatUnavailableDeliverableMessage('artifact_unreadable')).toContain(
+        '无法读取',
+      );
+      expect(statusMod.formatUnavailableDeliverableMessage('unverified_provenance')).toContain(
+        '可信来源校验',
+      );
+    });
+
+    it('merges clarification quick-option chips deterministically without overwriting custom user drafts or duplicating options', () => {
+      const options = ['保留标准版报价', '补充年度企业折扣方案'] as const;
+
+      // Empty or whitespace draft selects clicked chip directly
+      expect(statusMod.mergeClarificationOptionDraft('', '保留标准版报价', options)).toBe(
+        '保留标准版报价',
+      );
+      expect(statusMod.mergeClarificationOptionDraft('   ', '补充年度企业折扣方案', options)).toBe(
+        '补充年度企业折扣方案',
+      );
+
+      // Clicking another quick option when current draft is an exact quick option replaces cleanly
+      expect(
+        statusMod.mergeClarificationOptionDraft(
+          '保留标准版报价',
+          '补充年度企业折扣方案',
+          options,
+        ),
+      ).toBe('补充年度企业折扣方案');
+
+      // Custom typed user draft is preserved and clicked option appends on a new line
+      expect(
+        statusMod.mergeClarificationOptionDraft('预算控制在 5 万元以内', '保留标准版报价', options),
+      ).toBe('预算控制在 5 万元以内\n保留标准版报价');
+
+      // Re-clicking an already appended option line is idempotent
+      expect(
+        statusMod.mergeClarificationOptionDraft(
+          '预算控制在 5 万元以内\n保留标准版报价',
+          '保留标准版报价',
+          options,
+        ),
+      ).toBe('预算控制在 5 万元以内\n保留标准版报价');
+
+      // Blank option does not mutate draft
+      expect(statusMod.mergeClarificationOptionDraft('现有草稿', '   ', options)).toBe('现有草稿');
+    });
+
+    it('exposes all 8/8 AI Operations categories in WorkspaceLayout DRAWER_OPS_QUICK_ITEMS', () => {
+      const primaryOpsCategories = routerMod.OPS_CATEGORIES.filter(
+        (category) => category !== 'design-system',
+      );
+      expect(primaryOpsCategories).toHaveLength(8);
+      expect(workspaceLayoutMod.DRAWER_OPS_QUICK_ITEMS).toHaveLength(8);
+
+      const keys = workspaceLayoutMod.DRAWER_OPS_QUICK_ITEMS.map((item) => item.key);
+      expect(keys).toEqual(primaryOpsCategories);
+      expect(keys).toContain('memory');
+      expect(keys).toContain('evolution');
+
+      for (const item of workspaceLayoutMod.DRAWER_OPS_QUICK_ITEMS) {
+        expect(item.label.trim().length).toBeGreaterThan(0);
+        expect(item.route).toEqual({ space: 'ops', category: item.key });
+        expect(routerMod.serializeHashRoute(item.route)).toBe(`#/ops/${item.key}`);
+      }
     });
   });
 
@@ -1663,6 +1882,239 @@ describe('OPC OS Console UI Refactor (Phase 2-4)', () => {
       expect(mdHtml).toContain('aria-label="复制代码"');
       expect(mdHtml).toContain('>复制</button>');
       expect(mdHtml).toContain('export const answer = 42;');
+    });
+
+    it('parses MCP credential resupply inputs safely and renders reconnect credential triggers in CapabilitiesTab', () => {
+      // Blank input -> undefined record
+      expect(capabilitiesTabMod.parseCredentialKeyValueInput('   \n  ', 'HTTP Headers')).toEqual({
+        ok: true,
+        record: undefined,
+      });
+
+      // KEY=VALUE lines (preserving '=' inside token values)
+      expect(
+        capabilitiesTabMod.parseCredentialKeyValueInput(
+          'Authorization=Bearer tok==\nX-API-Key=secret-123',
+          'HTTP Headers',
+        ),
+      ).toEqual({
+        ok: true,
+        record: {
+          Authorization: 'Bearer tok==',
+          'X-API-Key': 'secret-123',
+        },
+      });
+
+      // JSON object input
+      expect(
+        capabilitiesTabMod.parseCredentialKeyValueInput(
+          '{"API_TOKEN":"abc","REGION":"cn"}',
+          'Stdio Env',
+        ),
+      ).toEqual({
+        ok: true,
+        record: {
+          API_TOKEN: 'abc',
+          REGION: 'cn',
+        },
+      });
+
+      // Rejects missing '=', empty JSON object, non-string JSON values, and prototype keys without echoing secret
+      const missingEq = capabilitiesTabMod.parseCredentialKeyValueInput(
+        'raw_secret_without_equals',
+        'Stdio Env',
+      );
+      expect(missingEq.ok).toBe(false);
+      if (!missingEq.ok) {
+        expect(missingEq.message).not.toContain('raw_secret_without_equals');
+      }
+      expect(capabilitiesTabMod.parseCredentialKeyValueInput('{}', 'HTTP Headers').ok).toBe(false);
+      expect(capabilitiesTabMod.parseCredentialKeyValueInput('{"K":123}', 'HTTP Headers').ok).toBe(
+        false,
+      );
+      expect(
+        capabilitiesTabMod.parseCredentialKeyValueInput('__proto__=pollute', 'Stdio Env').ok,
+      ).toBe(false);
+
+      // SSR markup preserves one-click reconnect AND exposes credential resupply triggers
+      const capHtml = renderHtml(capabilitiesTabMod.CapabilitiesTab, {
+        capabilities: [],
+        mcpServers: [
+          {
+            serverId: 'secret_crm',
+            displayName: 'Secret CRM',
+            transport: 'http',
+            preset: null,
+            status: 'disconnected',
+            url: 'https://crm.example.com/mcp',
+            toolCount: 0,
+            tools: [],
+            lastError: null,
+            connectedAtIso: null,
+          },
+        ],
+        browserProfilesBaseDir: '/tmp/profiles',
+        busyAction: false,
+        onValidationError: () => undefined,
+        onPublishCapability: async () => true,
+        onQuarantineCapability: async () => true,
+        onConnectMcpServer: async () => null,
+        onReconnectMcpServer: async () => null,
+        onDisconnectMcpServer: async () => true,
+        onOpenBrowserLogin: async () => null,
+      });
+      expect(capHtml).toContain('重新连接');
+      expect(capHtml).toContain('带凭证重连');
+      expect(capHtml).toContain('按 Server ID 恢复连接（凭证重连）');
+
+      // A2:F-008: JSON string array preserves exact empty-string positional stdio arguments
+      const jsonArgs = capabilitiesTabMod.parseStdioReconnectArgsInput('["--prefix", "", "--mode", "strict"]');
+      expect(jsonArgs).toEqual({ ok: true, args: ['--prefix', '', '--mode', 'strict'] });
+      expect(capabilitiesTabMod.parseStdioReconnectArgsInput('[]').ok).toBe(false);
+      expect(capabilitiesTabMod.parseStdioReconnectArgsInput('[123]').ok).toBe(false);
+      expect(capabilitiesTabMod.parseStdioReconnectArgsInput('--flag value')).toEqual({
+        ok: true,
+        args: ['--flag', 'value'],
+      });
+    });
+
+    it('redacts wrapped runtime error strings in TaskContextRail SSR and renders MaturityContinuityTab cleanly', () => {
+      const task = makeTask({
+        taskId: 'task-rail-1',
+        status: 'BLOCKED',
+        blockedReason: '步骤执行出错（EXECUTION_FAILED）：TypeError: model boom at stack.ts:10',
+        steps: [
+          makeStep({
+            stepId: 'step-rail-1',
+            status: 'BLOCKED',
+            blockedReason: '步骤执行前置检查失败（NO_FEASIBLE_PROFILE）：tier T3 missing',
+          }),
+        ],
+      });
+      const railHtml = renderHtml(taskContextRailMod.TaskContextRail, {
+        session: makeSession(),
+        guardState: 'active',
+        isGuardActive: true,
+        guardBlockedReason: null,
+        activeTaskId: 'task-rail-1',
+        activeTask: task,
+        activeDeliverables: {
+          audience: 'user',
+          taskId: 'task-rail-1',
+          title: task.title,
+          goal: task.goal,
+          acceptanceCriteria: [],
+          status: 'BLOCKED',
+          version: 1,
+          businessStatus: '存在卡点',
+          waitingReason: null,
+          canCompleteTask: false,
+          hasFailedSteps: true,
+          blockedReason:
+            '步骤执行出错（EXECUTION_FAILED）：TypeError: Cannot read properties of null',
+          steps: [
+            {
+              stepId: 'step-rail-1',
+              title: '分析数据',
+              status: 'BLOCKED',
+              businessStatus: '存在卡点',
+              reviewStatus: 'NONE',
+              resultId: null,
+              canRetry: false,
+              retriesExhausted: false,
+              summary: null,
+              deliverableText: null,
+              deliverableTruncated: false,
+              deliverableUnavailableReason: null,
+              submittedAtIso: null,
+              blockedNextAction:
+                '步骤执行前置检查失败（NO_FEASIBLE_PROFILE）：No model profile satisfies tier T3',
+            },
+          ],
+        },
+        loadingActiveDeliverables: false,
+        activeDeliverablesError: null,
+        activeTaskApprovals: [],
+        allPendingApprovals: [],
+        tasks: [task],
+        activeTaskNotice: null,
+        activeCancelReceipt: null,
+        readyUploadCount: 0,
+        verifyingStepId: null,
+        taskActionBusyId: null,
+        approvingId: null,
+        approvalFeedback: null,
+        reviewNotesByStepId: {},
+        clarificationDraftById: {},
+        clarificationAttachReadyById: {},
+        answeringClarificationId: null,
+        clarificationErrorById: {},
+        onRefreshTaskContext: () => undefined,
+        onOpenTaskDetail: () => undefined,
+        onOpenApprovalsPage: () => undefined,
+        onOpenTasksPage: () => undefined,
+        onSelectTaskThread: () => undefined,
+        onPauseOrResumeTask: () => undefined,
+        onCancelTask: () => undefined,
+        onTransitionTask: () => undefined,
+        onApproveAction: () => undefined,
+        onSetReviewNote: () => undefined,
+        onStartReviewDiscussion: () => undefined,
+        onVerifyStep: () => undefined,
+        onSetClarificationDraft: () => undefined,
+        onSetClarificationAttachReady: () => undefined,
+        onAnswerClarification: () => undefined,
+      });
+      expect(railHtml).not.toContain('EXECUTION_FAILED');
+      expect(railHtml).not.toContain('NO_FEASIBLE_PROFILE');
+      expect(railHtml).not.toContain('TypeError');
+      expect(railHtml).not.toContain('Cannot read properties');
+      expect(railHtml).not.toContain('satisfies tier T3');
+      expect(railHtml).toContain('步骤执行过程中遇到内部或外部工具异常');
+      expect(railHtml).toContain('当前没有可用的 AI 模型满足本步骤要求');
+
+      const maturityHtml = renderHtml(maturityTabMod.MaturityContinuityTab, {
+        windows: [],
+        snapshots: [],
+        retrospectives: [],
+        techDebtItems: [],
+        assetInventory: null,
+        retirementEvaluation: null,
+        assetRetirements: [],
+        continuityPlans: [
+          {
+            planId: 'plan-1',
+            companyId: 'company-1',
+            providerKey: 'openai',
+            primaryAccountId: 'acct-1',
+            degradationTier: 'FULL',
+            max429BackoffMs: 15000,
+            emergencyReserveSlots: 2,
+            agingThresholdSeconds: 45,
+            version: 1,
+            createdAtIso: '2026-12-01T00:00:00.000Z',
+            updatedAtIso: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+        continuityDrills: [],
+        degradationState: null,
+        busyAction: false,
+        onValidationError: () => undefined,
+        onRegisterWindow: async () => true,
+        onTransitionWindow: async () => true,
+        onCaptureSnapshot: async () => true,
+        onRecordRetrospective: async () => true,
+        onRegisterTechDebt: async () => true,
+        onTransitionTechDebt: async () => true,
+        onEvaluateRetirement: async () => true,
+        onExecuteRetirement: async () => true,
+        onRegisterContinuityPlan: async () => true,
+        onTransitionDegradation: async () => true,
+        onExecuteContinuityDrill: async () => true,
+      });
+      expect(maturityHtml).toContain('Transition Degradation Tier');
+      expect(maturityHtml).toContain('Execute Continuity Drill');
+      expect(maturityHtml).toContain('LEDGER_OR_AUTHZ_FAILURE');
     });
   });
 

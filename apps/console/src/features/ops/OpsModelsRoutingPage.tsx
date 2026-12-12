@@ -25,6 +25,7 @@ import type { SemanticTone } from '../../design-system/colors';
 import {
   Badge,
   Button,
+  ConfirmDialog,
   DataTable,
   EmptyState,
   ErrorState,
@@ -157,6 +158,11 @@ export function OpsModelsRoutingPage() {
   const [loadErrors, setLoadErrors] = useState<readonly InlineErrorNotice[]>([]);
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyPolicyId, setBusyPolicyId] = useState<string | null>(null);
+  const [pendingPolicyConfirm, setPendingPolicyConfirm] = useState<{
+    readonly policy: RoutingWeightPolicyDto;
+    readonly operation: WeightPolicyOperationDto;
+    readonly reason: string;
+  } | null>(null);
 
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
@@ -180,6 +186,7 @@ export function OpsModelsRoutingPage() {
     setLoadErrors([]);
     setActionError(null);
     setBusyPolicyId(null);
+    setPendingPolicyConfirm(null);
     setHasLoadedOnce(false);
     setLoading(true);
   }, [sessionGen]);
@@ -292,10 +299,11 @@ export function OpsModelsRoutingPage() {
     };
   }, [loadCategoryData, sessionGen, opsRefreshSeq]);
 
-  const handlePolicyOperation = useCallback(
+  const executePolicyOperation = useCallback(
     async (
       policy: RoutingWeightPolicyDto,
       operation: WeightPolicyOperationDto,
+      trimmedReason: string,
     ): Promise<void> => {
       if (mutationsBlocked) {
         setActionError({
@@ -304,15 +312,6 @@ export function OpsModelsRoutingPage() {
             guardState === 'stopped'
               ? 'Company is STOPPED. Rearm before modifying routing weight policies.'
               : 'Guard state is syncing or unavailable. Wait for sync before mutating.',
-        });
-        return;
-      }
-      const trimmedReason = policyReason.trim();
-      if (trimmedReason.length === 0) {
-        setActionError({
-          title: 'Validation Error',
-          message:
-            'Policy operation reason is required before freezing, rolling back, or unfreezing.',
         });
         return;
       }
@@ -361,8 +360,37 @@ export function OpsModelsRoutingPage() {
       loadCategoryData,
       markGuardStale,
       mutationsBlocked,
-      policyReason,
     ],
+  );
+
+  const handlePolicyOperation = useCallback(
+    (policy: RoutingWeightPolicyDto, operation: WeightPolicyOperationDto): void => {
+      if (mutationsBlocked) {
+        setActionError({
+          title: 'Mutation Blocked by Guard State',
+          message:
+            guardState === 'stopped'
+              ? 'Company is STOPPED. Rearm before modifying routing weight policies.'
+              : 'Guard state is syncing or unavailable. Wait for sync before mutating.',
+        });
+        return;
+      }
+      const trimmedReason = policyReason.trim();
+      if (trimmedReason.length === 0) {
+        setActionError({
+          title: 'Validation Error',
+          message:
+            'Policy operation reason is required before freezing, rolling back, or unfreezing.',
+        });
+        return;
+      }
+      setPendingPolicyConfirm({
+        policy,
+        operation,
+        reason: trimmedReason,
+      });
+    },
+    [guardState, mutationsBlocked, policyReason],
   );
 
   const modelColumns = useMemo<readonly DataTableColumn<ConfiguredModelCatalogItemDto>[]>(
@@ -543,7 +571,7 @@ export function OpsModelsRoutingPage() {
                   size="sm"
                   disabled={disabled}
                   loading={busyPolicyId === p.policyId}
-                  onClick={() => void handlePolicyOperation(p, 'FREEZE')}
+                  onClick={() => handlePolicyOperation(p, 'FREEZE')}
                 >
                   Freeze
                 </Button>
@@ -553,7 +581,7 @@ export function OpsModelsRoutingPage() {
                 size="sm"
                 disabled={disabled}
                 loading={busyPolicyId === p.policyId}
-                onClick={() => void handlePolicyOperation(p, 'ROLLBACK_TO_BASELINE')}
+                onClick={() => handlePolicyOperation(p, 'ROLLBACK_TO_BASELINE')}
               >
                 Rollback
               </Button>
@@ -563,7 +591,7 @@ export function OpsModelsRoutingPage() {
                   size="sm"
                   disabled={disabled}
                   loading={busyPolicyId === p.policyId}
-                  onClick={() => void handlePolicyOperation(p, 'UNFREEZE')}
+                  onClick={() => handlePolicyOperation(p, 'UNFREEZE')}
                 >
                   Unfreeze
                 </Button>
@@ -1042,6 +1070,45 @@ export function OpsModelsRoutingPage() {
           ) : null}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingPolicyConfirm !== null}
+        onClose={() => setPendingPolicyConfirm(null)}
+        onConfirm={() => {
+          if (pendingPolicyConfirm === null) {
+            return;
+          }
+          const target = pendingPolicyConfirm;
+          setPendingPolicyConfirm(null);
+          void executePolicyOperation(target.policy, target.operation, target.reason);
+        }}
+        title={
+          pendingPolicyConfirm?.operation === 'ROLLBACK_TO_BASELINE'
+            ? '确认回滚路由权重策略至基线（Rollback）？'
+            : pendingPolicyConfirm?.operation === 'FREEZE'
+              ? '确认冻结路由权重策略（Freeze）？'
+              : '确认解冻路由权重策略（Unfreeze）？'
+        }
+        description={
+          pendingPolicyConfirm !== null
+            ? pendingPolicyConfirm.operation === 'ROLLBACK_TO_BASELINE'
+              ? `即将对策略「${pendingPolicyConfirm.policy.scope} / ${pendingPolicyConfirm.policy.mode}」（v${pendingPolicyConfirm.policy.version}）执行不可逆基线回滚，并重置当前动态校准权重。原因：${pendingPolicyConfirm.reason}`
+              : pendingPolicyConfirm.operation === 'FREEZE'
+                ? `即将冻结策略「${pendingPolicyConfirm.policy.scope} / ${pendingPolicyConfirm.policy.mode}」（v${pendingPolicyConfirm.policy.version}），期间将暂停自动权重校准调整。原因：${pendingPolicyConfirm.reason}`
+                : `即将解冻策略「${pendingPolicyConfirm.policy.scope} / ${pendingPolicyConfirm.policy.mode}」（v${pendingPolicyConfirm.policy.version}），恢复后续权重校准与策略变更。原因：${pendingPolicyConfirm.reason}`
+            : ''
+        }
+        confirmLabel={
+          pendingPolicyConfirm?.operation === 'ROLLBACK_TO_BASELINE'
+            ? '确认回滚'
+            : pendingPolicyConfirm?.operation === 'FREEZE'
+              ? '确认冻结'
+              : '确认解冻'
+        }
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyPolicyId !== null}
+      />
     </div>
   );
 }

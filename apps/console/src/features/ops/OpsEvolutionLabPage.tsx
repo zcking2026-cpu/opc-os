@@ -49,6 +49,7 @@ import { SelfRdTab } from '../../components/SelfRdTab';
 import {
   Badge,
   Button,
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   LoadingState,
@@ -252,6 +253,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   const [revokedSourceRef, setRevokedSourceRef] = useState<string>('');
   const [revokeReason, setRevokeReason] = useState<string>('');
   const [revokeMaxNodes, setRevokeMaxNodes] = useState<string>('');
+  const [pendingSourceRevokeConfirm, setPendingSourceRevokeConfirm] = useState<{
+    readonly revokedSourceRef: string;
+    readonly reason: string;
+    readonly maxLineageNodes?: number;
+  } | null>(null);
 
   // Reset all scoped state on session switch
   useEffect(() => {
@@ -298,6 +304,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     setDistillationJobs([]);
     setDistillationCheckpoints([]);
     setLastDistillRevocation(null);
+    setPendingSourceRevokeConfirm(null);
     setDistillError(null);
     setDistillForbidden(false);
   }, [sessionGen]);
@@ -766,7 +773,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     return map;
   }, [trainingDatasets]);
 
-  const handleRevokeTrainingSourceSubmit = async (e: FormEvent): Promise<void> => {
+  const handleRevokeTrainingSourceSubmit = (e: FormEvent): void => {
     e.preventDefault();
     if (isGuardBlocked) {
       return;
@@ -800,16 +807,30 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       }
       maxLineageNodes = parsed.value;
     }
+    setPendingSourceRevokeConfirm({
+      revokedSourceRef: trimmedSource,
+      reason: trimmedReason,
+      ...(maxLineageNodes !== undefined ? { maxLineageNodes } : {}),
+    });
+  };
+
+  const executeConfirmedRevokeTrainingSource = async (target: {
+    readonly revokedSourceRef: string;
+    readonly reason: string;
+    readonly maxLineageNodes?: number;
+  }): Promise<void> => {
     const ok = await runScopedMutation(async (reqToken, reqGen) => {
       const res = await revokeTrainingSourceApi(reqToken, {
-        revokedSourceRef: trimmedSource,
-        reason: trimmedReason,
-        ...(maxLineageNodes !== undefined ? { maxLineageNodes } : {}),
+        revokedSourceRef: target.revokedSourceRef,
+        reason: target.reason,
+        ...(target.maxLineageNodes !== undefined
+          ? { maxLineageNodes: target.maxLineageNodes }
+          : {}),
       });
       if (getLiveSessionGen() === reqGen) {
         setLastDistillRevocation(res);
       }
-      return `Training source ${trimmedSource} revoked and quarantine cascade executed.`;
+      return `Training source ${target.revokedSourceRef} revoked and quarantine cascade executed.`;
     }, fetchDistillationScoped);
     if (ok) {
       setRevokedSourceRef('');
@@ -1281,7 +1302,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
                 </h3>
                 <form
                   className="ops-form-row ops-form-row--borderless"
-                  onSubmit={(e) => void handleRevokeTrainingSourceSubmit(e)}
+                  onSubmit={handleRevokeTrainingSourceSubmit}
                 >
                   <label className="ops-field ops-field--wide">
                     <span>Revoked Source Ref (Required)</span>
@@ -1348,6 +1369,29 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
           )}
         </section>
       )}
+
+      <ConfirmDialog
+        open={pendingSourceRevokeConfirm !== null}
+        onClose={() => setPendingSourceRevokeConfirm(null)}
+        onConfirm={() => {
+          if (pendingSourceRevokeConfirm === null) {
+            return;
+          }
+          const target = pendingSourceRevokeConfirm;
+          setPendingSourceRevokeConfirm(null);
+          void executeConfirmedRevokeTrainingSource(target);
+        }}
+        title="确认撤销训练数据源并执行级联隔离？"
+        description={
+          pendingSourceRevokeConfirm !== null
+            ? `即将不可逆撤销训练数据源「${pendingSourceRevokeConfirm.revokedSourceRef}」（原因：${pendingSourceRevokeConfirm.reason}）。系统将执行防伪遗忘反向血缘级联，污染关联数据集、中止蒸馏任务并隔离衍生检查点与能力（最大扫描节点：${pendingSourceRevokeConfirm.maxLineageNodes ?? 4096}）。`
+            : ''
+        }
+        confirmLabel="确认撤销并级联隔离"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

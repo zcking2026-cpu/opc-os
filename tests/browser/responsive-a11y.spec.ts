@@ -1914,4 +1914,144 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
       await ctx.close();
     }
   });
+
+  test('Batch 3 Migrated Ops Sub-Tabs & 8/8 Drawer Quick Nav: smoke, overflow, and WCAG 2.1 AA', async () => {
+    test.skip(
+      BASELINE_AUDIT_MODE,
+      'Strict migrated Ops sub-tab smoke and a11y assertions run outside baseline audit mode',
+    );
+
+    const migratedSubTabs = [
+      {
+        id: 'proactive',
+        hash: '#/ops/execution?subTab=proactive',
+        tabName: /Proactive & Attention/,
+        headingText: 'Bounded Fixed-UTC Proactive Missions',
+      },
+      {
+        id: 'compute',
+        hash: '#/ops/execution?subTab=compute',
+        tabName: /Compute Pools & GPU Leases/,
+        headingText: 'Heterogeneous Compute Pools, Worker Nodes & GPU Leases',
+      },
+      {
+        id: 'attention',
+        hash: '#/ops/governance?subTab=attention',
+        tabName: /注意力收件箱与静默策略/,
+        headingText: 'Founder Attention Inbox',
+      },
+      {
+        id: 'distillation',
+        hash: '#/ops/evolution?subTab=distillation',
+        tabName: /Model Distillation & Lineage/,
+        headingText: 'Vertical Model Distillation Research',
+      },
+      {
+        id: 'routing',
+        hash: '#/ops/models?subTab=routing',
+        tabName: /Resource Optimization/,
+        headingText: 'Resource Optimization — Routing Weight Policies',
+      },
+    ] as const;
+
+    const desktopCtx = await createGuardedContext(browser, opcApp.origin, {
+      width: 1440,
+      height: 900,
+    });
+    const desktopErrors: string[] = [];
+    try {
+      await authenticateContext(desktopCtx, opcApp.origin, opcApp.founderToken);
+      const page = await desktopCtx.newPage();
+      page.on('pageerror', (err) => desktopErrors.push(err.message));
+
+      for (const item of migratedSubTabs) {
+        await page.goto(`${opcApp.origin}/${item.hash}`, { waitUntil: 'networkidle' });
+        await page.waitForTimeout(200);
+
+        const activeTab = page.getByRole('tab', { name: item.tabName });
+        await expect(activeTab).toBeVisible({ timeout: 15_000 });
+        await expect(activeTab).toHaveAttribute('aria-selected', 'true');
+        await expect(page.getByText(item.headingText).first()).toBeVisible({ timeout: 15_000 });
+
+        const dims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        expect(
+          dims.scrollWidth,
+          `Desktop overflow on ${item.hash}`,
+        ).toBeLessThanOrEqual(dims.clientWidth + 1);
+
+        const axeRes = await new AxeBuilder({ page: page as unknown as AxePageArg })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        const seriousOrCritical = axeRes.violations.filter(
+          (v) => v.impact === 'critical' || v.impact === 'serious',
+        );
+        expect(
+          seriousOrCritical,
+          `WCAG 2.1 AA violations on ${item.hash}: ${JSON.stringify(seriousOrCritical, null, 2)}`,
+        ).toEqual([]);
+      }
+      expect(desktopErrors).toEqual([]);
+    } finally {
+      await desktopCtx.close();
+    }
+
+    const mobileCtx = await createGuardedContext(browser, opcApp.origin, {
+      width: 390,
+      height: 844,
+    });
+    const mobileErrors: string[] = [];
+    try {
+      await authenticateContext(mobileCtx, opcApp.origin, opcApp.founderToken);
+      const page = await mobileCtx.newPage();
+      page.on('pageerror', (err) => mobileErrors.push(err.message));
+
+      // Verify mobile Workspace drawer covers all 8/8 Ops quick-entry categories (incl. memory & evolution)
+      // and clicking the two newly added entries actually navigates & dismisses the drawer
+      await page.goto(`${opcApp.origin}/#/home`, { waitUntil: 'networkidle' });
+      const menuBtn = page.getByRole('button', { name: '打开导航菜单' });
+      await expect(menuBtn).toBeVisible({ timeout: 10_000 });
+      await menuBtn.click();
+      const drawer = page.getByRole('dialog');
+      await expect(drawer).toBeVisible({ timeout: 5_000 });
+      const opsQuickLinks = drawer.getByRole('navigation', { name: 'AI 运维快捷入口' }).getByRole('link');
+      await expect(opsQuickLinks).toHaveCount(8);
+      const memoryQuickLink = drawer.getByRole('link', { name: '记忆与知识库' });
+      const evolutionQuickLink = drawer.getByRole('link', { name: '演进实验室' });
+      await expect(memoryQuickLink).toBeVisible();
+      await expect(evolutionQuickLink).toBeVisible();
+
+      await memoryQuickLink.click();
+      await expect(page).toHaveURL(/#\/ops\/memory$/, { timeout: 10_000 });
+      await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+      await page.goto(`${opcApp.origin}/#/home`, { waitUntil: 'networkidle' });
+      await expect(menuBtn).toBeVisible({ timeout: 10_000 });
+      await menuBtn.click();
+      await expect(drawer).toBeVisible({ timeout: 5_000 });
+      await drawer.getByRole('link', { name: '演进实验室' }).click();
+      await expect(page).toHaveURL(/#\/ops\/evolution$/, { timeout: 10_000 });
+      await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+      for (const item of migratedSubTabs) {
+        await page.goto(`${opcApp.origin}/${item.hash}`, { waitUntil: 'networkidle' });
+        await page.waitForTimeout(200);
+        await expect(page.getByText(item.headingText).first()).toBeVisible({ timeout: 15_000 });
+
+        const dims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        expect(
+          dims.scrollWidth,
+          `Mobile 390x844 overflow on ${item.hash}`,
+        ).toBeLessThanOrEqual(dims.clientWidth + 1);
+      }
+      expect(mobileErrors).toEqual([]);
+    } finally {
+      await mobileCtx.close();
+    }
+  });
 });

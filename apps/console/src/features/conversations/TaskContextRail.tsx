@@ -1,4 +1,4 @@
-import { useState, type RefObject } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import type {
   CancelTaskInDeskResponseDto,
   OpenClarificationDto,
@@ -25,13 +25,14 @@ import {
 import {
   computeRealTaskProgress,
   formatFriendlyUsd,
+  formatUnavailableDeliverableMessage,
   getStepStatusDisplay,
   getTaskStatusDisplay,
   isTerminalStatus,
+  mergeClarificationOptionDraft,
   sanitizeBlockedReasonForUser,
 } from '../../design-system/status/status-map';
 import {
-  formatUnavailableDeliverableMessage,
   mergeCancelExternalActions,
   type TaskNotice,
 } from './conversation-types';
@@ -145,6 +146,48 @@ export function TaskContextRail({
   const [cancelDialogOpen, setCancelDialogOpen] = useState<boolean>(false);
   const [cancelReason, setCancelReason] = useState<string>('');
   const [terminateDialogOpen, setTerminateDialogOpen] = useState<boolean>(false);
+  const [rejectConfirm, setRejectConfirm] = useState<{
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly stepId: string;
+    readonly stepTitle: string;
+    readonly resultId: string;
+  } | null>(null);
+  const [staleRejectNotice, setStaleRejectNotice] = useState<{
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setStaleRejectNotice((prev) => (prev !== null && prev.taskId !== activeTaskId ? null : prev));
+  }, [activeTaskId]);
+
+  useEffect(() => {
+    if (rejectConfirm === null) {
+      return;
+    }
+    if (activeTaskId !== rejectConfirm.taskId) {
+      setRejectConfirm(null);
+      return;
+    }
+    if (loadingActiveDeliverables) {
+      return;
+    }
+    const match = activeDeliverables?.steps.find((s) => s.stepId === rejectConfirm.stepId);
+    const isVerifying =
+      match !== undefined &&
+      (match.status.toUpperCase() === 'VERIFYING' || match.reviewStatus === 'PENDING_REVIEW');
+    const currentResultId = match?.resultId?.trim() ?? '';
+    if (!isVerifying || currentResultId !== rejectConfirm.resultId.trim()) {
+      setStaleRejectNotice({
+        taskId: rejectConfirm.taskId,
+        stepId: rejectConfirm.stepId,
+        text: `「${rejectConfirm.stepTitle}」的交付成果已刷新或状态已变更，原结果凭据已失效。请重新审阅最新成果后再确认标记失败。`,
+      });
+      setRejectConfirm(null);
+    }
+  }, [activeDeliverables?.steps, activeTaskId, loadingActiveDeliverables, rejectConfirm]);
 
   // Inbox mode: show helpful quick context & attention shortcuts
   if (activeTaskId === null) {
@@ -583,7 +626,12 @@ export function TaskContextRail({
                             type="button"
                             className="conv-chip"
                             disabled={!isGuardActive || isSubmitting}
-                            onClick={() => onSetClarificationDraft(clar.clarificationId, option)}
+                            onClick={() =>
+                              onSetClarificationDraft(
+                                clar.clarificationId,
+                                mergeClarificationOptionDraft(draftText, option, clar.options),
+                              )
+                            }
                           >
                             {option}
                           </button>
@@ -686,6 +734,12 @@ export function TaskContextRail({
             />
           )}
 
+          {staleRejectNotice !== null && staleRejectNotice.taskId === activeTaskId && (
+            <div className="conv-inline-alert conv-inline-alert--warning" role="alert">
+              {staleRejectNotice.text}
+            </div>
+          )}
+
           {loadingActiveDeliverables && activeDeliverables === null ? (
             <LoadingState compact label="正在加载执行阶段与成果…" />
           ) : activeDeliverables !== null && activeDeliverables.steps.length > 0 ? (
@@ -733,13 +787,19 @@ export function TaskContextRail({
                       <p className="conv-stage-summary">{step.summary.trim()}</p>
                     )}
 
-                    {step.blockedNextAction !== undefined &&
-                      step.blockedNextAction !== null &&
-                      step.blockedNextAction.trim().length > 0 && (
-                        <div className="conv-inline-alert conv-inline-alert--warning">
-                          {step.blockedNextAction.trim()}
+                    {(() => {
+                      const taskStepFallback = activeTask?.steps.find(
+                        (s) => s.stepId === step.stepId,
+                      );
+                      const stepBlockedNotice = sanitizeBlockedReasonForUser(
+                        step.blockedNextAction ?? taskStepFallback?.blockedReason ?? null,
+                      );
+                      return stepBlockedNotice !== null ? (
+                        <div className="conv-inline-alert conv-inline-alert--warning" role="alert">
+                          {stepBlockedNotice}
                         </div>
-                      )}
+                      ) : null;
+                    })()}
 
                     {/* Media deliverables for this step */}
                     {mediaItems.length > 0 && (
@@ -819,7 +879,18 @@ export function TaskContextRail({
                             variant="danger"
                             size="sm"
                             disabled={verifyDisabled}
-                            onClick={() => onVerifyStep(activeTaskId, step, 'FAIL')}
+                            onClick={() => {
+                              if (step.resultId !== null && step.resultId.trim().length > 0) {
+                                setStaleRejectNotice(null);
+                                setRejectConfirm({
+                                  taskId: activeTaskId,
+                                  taskTitle,
+                                  stepId: step.stepId,
+                                  stepTitle: step.title,
+                                  resultId: step.resultId,
+                                });
+                              }
+                            }}
                           >
                             标记失败
                           </Button>
@@ -861,6 +932,16 @@ export function TaskContextRail({
                       dStep.summary.trim().length > 0 && (
                         <p className="conv-stage-summary">{dStep.summary.trim()}</p>
                       )}
+                    {(() => {
+                      const fallbackNotice = sanitizeBlockedReasonForUser(
+                        dStep?.blockedNextAction ?? step.blockedReason ?? null,
+                      );
+                      return fallbackNotice !== null ? (
+                        <div className="conv-inline-alert conv-inline-alert--warning" role="alert">
+                          {fallbackNotice}
+                        </div>
+                      ) : null;
+                    })()}
                   </li>
                 );
               })}
@@ -953,6 +1034,59 @@ export function TaskContextRail({
         tone="danger"
         busy={isTaskMutating}
       />
+
+      {/* Step FAIL Reject ConfirmDialog strictly bound to step.resultId */}
+      <ConfirmDialog
+        open={rejectConfirm !== null}
+        onClose={() => setRejectConfirm(null)}
+        onConfirm={() => {
+          if (
+            rejectConfirm === null ||
+            loadingActiveDeliverables ||
+            verifyingStepId !== null ||
+            !isGuardActive
+          ) {
+            return;
+          }
+          const match = activeDeliverables?.steps.find((s) => s.stepId === rejectConfirm.stepId);
+          const isMatchVerifying =
+            match !== undefined &&
+            (match.status.toUpperCase() === 'VERIFYING' || match.reviewStatus === 'PENDING_REVIEW');
+          if (
+            activeTaskId !== rejectConfirm.taskId ||
+            !isMatchVerifying ||
+            match.resultId === null ||
+            match.resultId.trim() !== rejectConfirm.resultId.trim()
+          ) {
+            setStaleRejectNotice({
+              taskId: rejectConfirm.taskId,
+              stepId: rejectConfirm.stepId,
+              text: `「${rejectConfirm.stepTitle}」的交付成果已刷新或状态已变更，原结果凭据已失效。请重新审阅最新成果后再确认标记失败。`,
+            });
+            setRejectConfirm(null);
+            return;
+          }
+          setStaleRejectNotice(null);
+          setRejectConfirm(null);
+          onVerifyStep(rejectConfirm.taskId, match, 'FAIL');
+        }}
+        title="确认标记该步骤失败？"
+        description={
+          rejectConfirm !== null
+            ? `确认将「${rejectConfirm.taskTitle} / ${rejectConfirm.stepTitle}」（结果凭据 ${rejectConfirm.resultId.slice(0, 8)}）标记为验收失败（驳回）吗？提交后该步骤将进入失败状态。`
+            : ''
+        }
+        confirmLabel="确认标记失败"
+        cancelLabel="再检查一下"
+        tone="danger"
+        busy={verifyingStepId !== null || loadingActiveDeliverables}
+      >
+        {loadingActiveDeliverables ? (
+          <p className="conv-inline-hint" role="status">
+            正在刷新最新结果，请稍候...
+          </p>
+        ) : null}
+      </ConfirmDialog>
     </aside>
   );
 }

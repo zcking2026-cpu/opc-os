@@ -360,6 +360,77 @@ export function computeRealTaskProgress(task: Pick<TaskDto, 'steps'>): TaskProgr
   };
 }
 
+const KNOWN_BLOCKED_CODE_MESSAGES: Readonly<Record<string, string>> = {
+  FENCING_EPOCH_STALE: '上一次执行连接超时已安全中断，系统将自动重新续接执行。',
+  BUDGET_INSUFFICIENT: '当前预算余额不足或预算账户已暂停，请检查系统设置中的预算状态。',
+  BUDGET_EXCEEDED: '当前预算余额不足或预算账户已暂停，请检查系统设置中的预算状态。',
+  QUOTA_EXCEEDED: '当前工作空间并发或配额已达上限，请稍后重试或联系管理员调整配额限制。',
+  RATE_LIMIT_EXCEEDED: '当前请求触发了频控限制，系统将在稍后自动重试或请稍候再试。',
+  NO_FEASIBLE_PROFILE: '当前没有可用的 AI 模型满足本步骤要求，请联系管理员检查模型配置。',
+  ORCHESTRATION_PERMISSION_MISSING: '当前步骤缺少必要授权，需要管理员或具备相应权限的人员确认。',
+  FORBIDDEN: '当前步骤缺少必要授权，需要管理员或具备相应权限的人员确认。',
+  SEPARATION_OF_DUTIES: '当前步骤缺少必要授权，需要管理员或具备相应权限的人员确认。',
+  SEPARATION_OF_DUTIES_VIOLATION: '当前步骤缺少必要授权，需要管理员或具备相应权限的人员确认。',
+  UNAUTHORIZED: '当前会话凭据已失效或权限不足，请刷新页面或重新登录后再试。',
+  HALTED_LOOP: 'AI 在当前步骤尝试多次后已自动暂停，建议在任务详情中补充说明或调整要求后重试。',
+  HALTED_MAX_ITERATIONS:
+    'AI 在当前步骤尝试多次后已自动暂停，建议在任务详情中补充说明或调整要求后重试。',
+  COMPANY_STOPPED: '工作空间已触发紧急暂停，恢复运行后将继续执行。',
+  EXECUTION_FAILED:
+    '步骤执行过程中遇到内部或外部工具异常，暂未完成本次处理。请查看任务详情，可尝试重试或调整指令。',
+  TOOL_EXECUTION_FAILED:
+    '步骤执行过程中遇到内部或外部工具异常，暂未完成本次处理。请查看任务详情，可尝试重试或调整指令。',
+  INTERNAL_ERROR:
+    '步骤执行过程中遇到内部异常，已安全暂停。请查看任务详情，可尝试重试或调整指令。',
+  VALIDATION_ERROR: '步骤执行参数或上下文校验未通过，建议在任务详情中检查输入条件后重试。',
+  CONFLICT_CAS: '任务状态已发生更新，系统已安全中止本次变更，请刷新后重试。',
+  NOT_FOUND_OR_FORBIDDEN: '关联上下文暂不可访问或已变更，请刷新任务详情后核查。',
+  TIMEOUT: '步骤执行超时已安全中断，请稍后重试或在任务详情中调整要求。',
+  STEP_TIMEOUT: '步骤执行超时已安全中断，请稍后重试或在任务详情中调整要求。',
+};
+
+const GENERIC_WRAPPED_PRECHECK_USER_MESSAGE =
+  '步骤执行前置检查未通过，当前无法继续执行。请检查任务配置或联系管理员排查。';
+const GENERIC_WRAPPED_EXECUTION_USER_MESSAGE =
+  '步骤执行过程中遇到系统异常，已安全暂停。请刷新任务状态，或尝试重试与调整任务要求。';
+const GENERIC_UNRECOGNIZED_BLOCKER_USER_MESSAGE =
+  '当前步骤遇到执行或依赖异常，已安全暂停。请查看任务详情后尝试重试或调整要求。';
+
+const GENERIC_FALLBACK_CODES = new Set([
+  'EXECUTION_FAILED',
+  'INTERNAL_ERROR',
+  'VALIDATION_ERROR',
+  'UNKNOWN_ERROR',
+]);
+
+function mapKnownBlockedTokens(text: string): string | null {
+  if (/FENCING_EPOCH_STALE|SubmitStepOutcome|worker lease/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['FENCING_EPOCH_STALE']!;
+  }
+  if (/BUDGET_INSUFFICIENT|BUDGET_EXCEEDED|\benvelope\b/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['BUDGET_INSUFFICIENT']!;
+  }
+  if (/QUOTA_EXCEEDED|CONCURRENCY_LIMIT/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['QUOTA_EXCEEDED']!;
+  }
+  if (/NO_FEASIBLE_PROFILE/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['NO_FEASIBLE_PROFILE']!;
+  }
+  if (/ORCHESTRATION_PERMISSION_MISSING|SEPARATION_OF_DUTIES|FORBIDDEN/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['ORCHESTRATION_PERMISSION_MISSING']!;
+  }
+  if (/HALTED_LOOP|HALTED_MAX_ITERATIONS/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['HALTED_LOOP']!;
+  }
+  if (/COMPANY_STOPPED/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['COMPANY_STOPPED']!;
+  }
+  if (/EXECUTION_FAILED/i.test(text)) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['EXECUTION_FAILED']!;
+  }
+  return null;
+}
+
 /**
  * Redacts raw backend error strings into plain Chinese user-friendly explanations for User Workspace.
  */
@@ -371,26 +442,91 @@ export function sanitizeBlockedReasonForUser(reason: string | null | undefined):
   if (trimmed.length === 0) {
     return null;
   }
-  if (/FENCING_EPOCH_STALE|SubmitStepOutcome|worker lease/i.test(trimmed)) {
-    return '上一次执行连接超时已安全中断，系统将自动重新续接执行。';
+
+  // 1. Detect localized runtime-wrapped error strings such as:
+  //    "步骤执行出错（EXECUTION_FAILED）：<raw exception>"
+  //    "步骤执行前置检查失败（NO_FEASIBLE_PROFILE）：<raw exception>"
+  const wrappedMatch = trimmed.match(
+    /^(步骤执行出错|步骤执行前置检查失败|执行异常中断|执行前置阶段异常中断)\s*[（(]\s*([A-Z][A-Z0-9_]{2,})\s*[）)]\s*[：:]\s*(.*)$/s,
+  );
+  if (wrappedMatch !== null) {
+    const prefix = wrappedMatch[1]!;
+    const embeddedCode = wrappedMatch[2]!;
+    const innerRaw = wrappedMatch[3] ?? '';
+    const isPreflight =
+      prefix === '步骤执行前置检查失败' || prefix === '执行前置阶段异常中断';
+
+    if (!GENERIC_FALLBACK_CODES.has(embeddedCode)) {
+      const directMapped = KNOWN_BLOCKED_CODE_MESSAGES[embeddedCode];
+      if (directMapped !== undefined) {
+        return directMapped;
+      }
+      const innerSpecific = mapKnownBlockedTokens(innerRaw);
+      if (innerSpecific !== null) {
+        return innerSpecific;
+      }
+      return isPreflight
+        ? GENERIC_WRAPPED_PRECHECK_USER_MESSAGE
+        : GENERIC_WRAPPED_EXECUTION_USER_MESSAGE;
+    }
+
+    const innerSpecific = mapKnownBlockedTokens(innerRaw);
+    if (innerSpecific !== null) {
+      return innerSpecific;
+    }
+    return (
+      KNOWN_BLOCKED_CODE_MESSAGES[embeddedCode] ??
+      (isPreflight ? GENERIC_WRAPPED_PRECHECK_USER_MESSAGE : GENERIC_WRAPPED_EXECUTION_USER_MESSAGE)
+    );
   }
-  if (/BUDGET_INSUFFICIENT|BUDGET_EXCEEDED|envelope/i.test(trimmed)) {
-    return '当前预算余额不足或预算账户已暂停，请检查系统设置中的预算状态。';
+
+  // 2. Detect any other string embedding an uppercase error code inside parentheses
+  const embeddedCodeMatch = trimmed.match(/[（(]\s*([A-Z][A-Z0-9_]{2,})\s*[）)]/);
+  if (embeddedCodeMatch !== null) {
+    const code = embeddedCodeMatch[1]!;
+    const directMapped = KNOWN_BLOCKED_CODE_MESSAGES[code];
+    if (directMapped !== undefined) {
+      return directMapped;
+    }
+    const tokenMapped = mapKnownBlockedTokens(trimmed);
+    if (tokenMapped !== null) {
+      return tokenMapped;
+    }
+    return GENERIC_UNRECOGNIZED_BLOCKER_USER_MESSAGE;
   }
-  if (/NO_FEASIBLE_PROFILE|model/i.test(trimmed)) {
-    return '当前没有可用的 AI 模型满足本步骤要求，请联系管理员检查模型配置。';
+
+  // 3. Detect known backend codes / keywords in unwrapped strings
+  const knownMapped = mapKnownBlockedTokens(trimmed);
+  if (knownMapped !== null) {
+    return knownMapped;
   }
-  if (/ORCHESTRATION_PERMISSION_MISSING|FORBIDDEN|SEPARATION_OF_DUTIES/i.test(trimmed)) {
-    return '当前步骤缺少必要授权，需要管理员或具备相应权限的人员确认。';
+  if (
+    /\bmodel\b/i.test(trimmed) &&
+    !/\b(?:TypeError|ReferenceError|SyntaxError|RangeError|Error)\s*:/i.test(trimmed)
+  ) {
+    return KNOWN_BLOCKED_CODE_MESSAGES['NO_FEASIBLE_PROFILE']!;
   }
-  if (/HALTED_LOOP|HALTED_MAX_ITERATIONS/i.test(trimmed)) {
-    return 'AI 在当前步骤尝试多次后已自动暂停，建议在任务详情中补充说明或调整要求后重试。';
+
+  // 4. Remove leading raw uppercase error codes like "SOME_CODE: ..."
+  const stripped = trimmed.replace(/^[A-Z][A-Z0-9_]{2,}:\s*/, '').trim();
+  if (stripped.length === 0) {
+    return GENERIC_UNRECOGNIZED_BLOCKER_USER_MESSAGE;
   }
-  if (/COMPANY_STOPPED/i.test(trimmed)) {
-    return '工作空间已触发紧急暂停，恢复运行后将继续执行。';
+
+  // 5. Never leak raw non-Chinese runtime exceptions or stack traces
+  if (!hasChineseText(stripped)) {
+    return GENERIC_UNRECOGNIZED_BLOCKER_USER_MESSAGE;
   }
-  // Remove leading raw uppercase error codes like "SOME_CODE: ..."
-  return trimmed.replace(/^[A-Z][A-Z0-9_]{3,}:\s*/, '');
+  if (
+    /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|OpcError|ECONNREFUSED|ETIMEDOUT|SQLSTATE)\b/.test(
+      stripped,
+    ) ||
+    /\bat\s+[^\s]+\s*\([^)]*:\d+:\d+\)/.test(stripped)
+  ) {
+    return GENERIC_UNRECOGNIZED_BLOCKER_USER_MESSAGE;
+  }
+
+  return stripped;
 }
 
 export function formatFriendlyUsd(formattedOrMicroUsd: string | null | undefined): string {
@@ -503,4 +639,57 @@ export function buildTaskFingerprint(task: TaskDto | undefined): string {
     )
     .join('|');
   return `${task.taskId}:${task.status}:${task.version}:${task.planVersion ?? 1}:${task.paused ? '1' : '0'}:${stepDigest}`;
+}
+
+/**
+ * Formats deliverable unavailability codes into consistent, user-friendly Chinese guidance.
+ */
+export function formatUnavailableDeliverableMessage(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'unverified_provenance':
+      return '该成果暂未通过可信来源校验，当前不展示正文内容。';
+    case 'artifact_store_unconfigured':
+      return '制品存储服务暂未配置，正文文档暂不可在线预览，请查看上方成果摘要或交付附件。';
+    case 'artifact_unreadable':
+      return '制品内容当前暂时无法读取，请稍后刷新重试或查看上方成果摘要。';
+    case 'artifact_missing':
+    case 'read_failed':
+      return '成果正文暂时无法读取，请稍后刷新查看。';
+    case 'no_artifact':
+      return '该步骤未生成附加正文，请查看上方成果摘要或交付附件。';
+    default:
+      return '成果正文暂不可预览，请参考摘要或稍后刷新。';
+  }
+}
+
+/**
+ * Merges a clicked clarification quick-option chip into an existing draft reply:
+ * - Replaces an empty draft or a draft that matches another quick option exactly.
+ * - Avoids duplicating an option already present as a line in the draft.
+ * - Appends on a new line when preserving custom typed user context.
+ */
+export function mergeClarificationOptionDraft(
+  currentDraft: string | undefined,
+  option: string,
+  allOptions: readonly string[] = [],
+): string {
+  const trimmedOption = option.trim();
+  if (trimmedOption.length === 0) {
+    return currentDraft ?? '';
+  }
+  const trimmedCurrent = (currentDraft ?? '').trim();
+  if (trimmedCurrent.length === 0) {
+    return trimmedOption;
+  }
+  const normalizedOptions = allOptions
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (normalizedOptions.includes(trimmedCurrent)) {
+    return trimmedOption;
+  }
+  const existingLines = trimmedCurrent.split(/\r?\n/).map((line) => line.trim());
+  if (existingLines.includes(trimmedOption)) {
+    return trimmedCurrent;
+  }
+  return `${trimmedCurrent}\n${trimmedOption}`;
 }

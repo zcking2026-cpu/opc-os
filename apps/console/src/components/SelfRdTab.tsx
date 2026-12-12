@@ -22,6 +22,7 @@ import {
   parsePositiveSafeIntInput,
   splitCsvInput,
 } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface SelfRdTabProps {
   readonly findings: readonly SelfDiagnosisFindingDto[];
@@ -199,6 +200,12 @@ export function SelfRdTab(props: SelfRdTabProps) {
   const [markReconciledByRollout, setMarkReconciledByRollout] = useState<Record<string, boolean>>(
     {},
   );
+  const [pendingRollbackConfirm, setPendingRollbackConfirm] = useState<{
+    readonly rolloutId: string;
+    readonly reason: string;
+    readonly reconcileRefs: readonly string[];
+    readonly markIrreversibleReconciled: boolean;
+  } | null>(null);
 
   const handleRunDiagnosis = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
@@ -265,7 +272,7 @@ export function SelfRdTab(props: SelfRdTabProps) {
     });
   };
 
-  const handleManualRollbackClick = async (rolloutId: string): Promise<void> => {
+  const handleManualRollbackClick = (rolloutId: string): void => {
     const rawReason = rollbackReasonsByRollout[rolloutId] ?? '';
     const trimmedReason = rawReason.trim();
     if (trimmedReason.length === 0) {
@@ -278,25 +285,39 @@ export function SelfRdTab(props: SelfRdTabProps) {
     const reconcileRefs = splitCsvInput(rawRefs);
     const markIrreversibleReconciled = markReconciledByRollout[rolloutId] ?? false;
 
-    const ok = await onExecuteManualRollback(rolloutId, {
+    setPendingRollbackConfirm({
+      rolloutId,
       reason: trimmedReason,
-      ...(reconcileRefs.length > 0 ? { reconcileRefs } : {}),
-      ...(markIrreversibleReconciled ? { markIrreversibleReconciled: true } : {}),
+      reconcileRefs,
+      markIrreversibleReconciled,
+    });
+  };
+
+  const executeConfirmedManualRollback = async (target: {
+    readonly rolloutId: string;
+    readonly reason: string;
+    readonly reconcileRefs: readonly string[];
+    readonly markIrreversibleReconciled: boolean;
+  }): Promise<void> => {
+    const ok = await onExecuteManualRollback(target.rolloutId, {
+      reason: target.reason,
+      ...(target.reconcileRefs.length > 0 ? { reconcileRefs: target.reconcileRefs } : {}),
+      ...(target.markIrreversibleReconciled ? { markIrreversibleReconciled: true } : {}),
     });
     if (ok) {
       setRollbackReasonsByRollout((prev) => {
         const next = { ...prev };
-        delete next[rolloutId];
+        delete next[target.rolloutId];
         return next;
       });
       setReconcileRefsByRollout((prev) => {
         const next = { ...prev };
-        delete next[rolloutId];
+        delete next[target.rolloutId];
         return next;
       });
       setMarkReconciledByRollout((prev) => {
         const next = { ...prev };
-        delete next[rolloutId];
+        delete next[target.rolloutId];
         return next;
       });
     }
@@ -766,7 +787,7 @@ export function SelfRdTab(props: SelfRdTabProps) {
                               type="button"
                               className="btn btn-sm btn-danger"
                               disabled={emergencyRollbackDisabled}
-                              onClick={() => void handleManualRollbackClick(r.rolloutId)}
+                              onClick={() => handleManualRollbackClick(r.rolloutId)}
                             >
                               Manual Rollback
                             </button>
@@ -913,6 +934,33 @@ export function SelfRdTab(props: SelfRdTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingRollbackConfirm !== null}
+        onClose={() => setPendingRollbackConfirm(null)}
+        onConfirm={() => {
+          if (pendingRollbackConfirm === null) {
+            return;
+          }
+          const target = pendingRollbackConfirm;
+          setPendingRollbackConfirm(null);
+          void executeConfirmedManualRollback(target);
+        }}
+        title="确认执行灰度手动回滚（Manual Rollback）？"
+        description={
+          pendingRollbackConfirm !== null
+            ? `即将对灰度实例 ${pendingRollbackConfirm.rolloutId.slice(0, 8)} 执行手动回滚并围栏当前 Canary 纪元（终止不可复活，原因：${pendingRollbackConfirm.reason}${
+                pendingRollbackConfirm.markIrreversibleReconciled
+                  ? '；已勾选 markIrreversibleReconciled'
+                  : ''
+              }）。`
+            : ''
+        }
+        confirmLabel="确认执行回滚"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

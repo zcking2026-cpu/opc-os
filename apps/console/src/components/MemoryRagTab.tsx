@@ -11,6 +11,7 @@ import {
   type RevokeMemoryResponseDto,
 } from '../api';
 import { parseOptionalUuidInput, parsePositiveSafeIntInput } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface MemoryRagTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -98,6 +99,20 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
   const [revokeMode, setRevokeMode] = useState<'source' | 'memory'>('source');
   const [revokeTarget, setRevokeTarget] = useState<string>('');
   const [revokeReason, setRevokeReason] = useState<string>('');
+  const [pendingRevokeConfirm, setPendingRevokeConfirm] = useState<
+    | {
+        readonly origin: 'form';
+        readonly input: { readonly memoryId?: string; readonly sourceRef?: string; readonly reason: string };
+        readonly displayLabel: string;
+      }
+    | {
+        readonly origin: 'row';
+        readonly memoryId: string;
+        readonly title: string;
+        readonly reason: string;
+      }
+    | null
+  >(null);
 
   const openConflicts = conflicts.filter((c) => c.status === 'OPEN');
 
@@ -158,7 +173,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     });
   };
 
-  const handleRevokeSubmit = async (e: FormEvent): Promise<void> => {
+  const handleRevokeSubmit = (e: FormEvent): void => {
     e.preventDefault();
     if (ordinaryMutationDisabled) {
       return;
@@ -175,25 +190,42 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         );
         return;
       }
-      const ok = await onRevokeMemoryOrSource({
-        memoryId: parsedUuid.value,
-        reason: revokeReason.trim(),
+      setPendingRevokeConfirm({
+        origin: 'form',
+        input: {
+          memoryId: parsedUuid.value,
+          reason: revokeReason.trim(),
+        },
+        displayLabel: `记忆条目 ${parsedUuid.value.slice(0, 8)}`,
       });
+      return;
+    }
+
+    setPendingRevokeConfirm({
+      origin: 'form',
+      input: {
+        sourceRef: revokeTarget.trim(),
+        reason: revokeReason.trim(),
+      },
+      displayLabel: `数据源 ${revokeTarget.trim()}`,
+    });
+  };
+
+  const executeConfirmedRevoke = async (
+    target: NonNullable<typeof pendingRevokeConfirm>,
+  ): Promise<void> => {
+    if (target.origin === 'form') {
+      const ok = await onRevokeMemoryOrSource(target.input);
       if (ok) {
         setRevokeTarget('');
         setRevokeReason('');
       }
       return;
     }
-
-    const ok = await onRevokeMemoryOrSource({
-      sourceRef: revokeTarget.trim(),
-      reason: revokeReason.trim(),
+    await onRevokeMemoryOrSource({
+      memoryId: target.memoryId,
+      reason: target.reason,
     });
-    if (ok) {
-      setRevokeTarget('');
-      setRevokeReason('');
-    }
   };
 
   return (
@@ -495,7 +527,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
           <form
             className="inline-form"
             style={{ borderTop: 'none', paddingTop: 0 }}
-            onSubmit={(e) => void handleRevokeSubmit(e)}
+            onSubmit={handleRevokeSubmit}
           >
             <label className="field" style={{ flex: '0 1 180px', minWidth: 'min(100%, 160px)' }}>
               <span>Target Type</span>
@@ -723,8 +755,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                                 className="btn btn-sm btn-danger"
                                 disabled={ordinaryMutationDisabled}
                                 onClick={() =>
-                                  void onRevokeMemoryOrSource({
+                                  setPendingRevokeConfirm({
+                                    origin: 'row',
                                     memoryId: memory.memoryId,
+                                    title: memory.title,
                                     reason: 'Revoked via Founder Console v1.3',
                                   })
                                 }
@@ -742,6 +776,31 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingRevokeConfirm !== null}
+        onClose={() => setPendingRevokeConfirm(null)}
+        onConfirm={() => {
+          if (pendingRevokeConfirm === null) {
+            return;
+          }
+          const target = pendingRevokeConfirm;
+          setPendingRevokeConfirm(null);
+          void executeConfirmedRevoke(target);
+        }}
+        title="确认撤销并使记忆条目失效（Revoke & Tombstone）？"
+        description={
+          pendingRevokeConfirm === null
+            ? ''
+            : pendingRevokeConfirm.origin === 'form'
+              ? `即将撤销「${pendingRevokeConfirm.displayLabel}」（原因：${pendingRevokeConfirm.input.reason}）。系统将执行软删除标记并沿反向引用链隔离所有受影响的知识条目与衍生能力（不可逆操作）。`
+              : `即将撤销记忆条目「${pendingRevokeConfirm.title}」（${pendingRevokeConfirm.memoryId.slice(0, 8)}）。撤销后将打上失效墓碑并沿反向引用链隔离相关衍生能力。`
+        }
+        confirmLabel="确认撤销"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

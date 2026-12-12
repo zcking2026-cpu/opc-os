@@ -56,9 +56,11 @@ import {
   computeRealTaskProgress,
   formatFriendlyUsd,
   formatRelativeTime,
+  formatUnavailableDeliverableMessage,
   getStepStatusDisplay,
   getTaskStatusDisplay,
   isTerminalStatus,
+  mergeClarificationOptionDraft,
   sanitizeBlockedReasonForUser,
 } from '../../design-system/status/status-map';
 import { inferMediaDeliverableKind } from '../deliverables/deliverable-helpers';
@@ -274,20 +276,6 @@ function detectTextDeliverableKind(text: string, title: string): DeliverableFile
     return 'code';
   }
   return 'markdown';
-}
-
-function formatUnavailableDeliverableMessage(reason: string): string {
-  switch (reason) {
-    case 'unverified_provenance':
-      return '该成果尚未完成可信来源核验，暂不展示正文内容。';
-    case 'artifact_missing':
-    case 'read_failed':
-      return '成果正文暂时无法读取，请稍后点击刷新查看。';
-    case 'no_artifact':
-      return '本阶段未附带独立正文文档，请查看成果摘要或交付附件。';
-    default:
-      return '成果正文暂不可预览，请参考摘要或稍后刷新。';
-  }
 }
 
 function mapSourceKind(kind: DeliverableSourceDto['kind']): {
@@ -775,10 +763,46 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
   // Per-step verification state
   const [verifyingStepId, setVerifyingStepId] = useState<string | null>(null);
+  const [rejectConfirm, setRejectConfirm] = useState<{
+    readonly stepId: string;
+    readonly stepTitle: string;
+    readonly resultId: string;
+  } | null>(null);
   const [verifyNotesByStep, setVerifyNotesByStep] = useState<Readonly<Record<string, string>>>({});
   const [verifyNoticeByStep, setVerifyNoticeByStep] = useState<
     Readonly<Record<string, TaskNoticeState>>
   >({});
+
+  const currentTargetKey = resolvedTaskId.length > 0 ? `${sessionGen}::${resolvedTaskId}` : '';
+  const isRevalidating =
+    revalidatingTask || Boolean(revalidatingDeliverablesByTask[resolvedTaskId]);
+  const hasLoadedOnce =
+    currentTargetKey.length > 0 && hasLoadedOnceForKey === currentTargetKey;
+
+  useEffect(() => {
+    if (rejectConfirm === null || isRevalidating) {
+      return;
+    }
+    const match = deliverables?.steps.find((s) => s.stepId === rejectConfirm.stepId);
+    const isVerifying =
+      match !== undefined &&
+      (match.status.toUpperCase() === 'VERIFYING' || match.reviewStatus === 'PENDING_REVIEW');
+    const currentResultId = match?.resultId?.trim() ?? '';
+    if (!isVerifying || currentResultId !== rejectConfirm.resultId.trim()) {
+      const staleText = `步骤「${rejectConfirm.stepTitle}」的交付成果已刷新或状态已变更，原结果凭据已失效。请重新审阅最新成果后再确认驳回。`;
+      setVerifyNoticeByStep((prev) => ({
+        ...prev,
+        [rejectConfirm.stepId]: {
+          tone: 'warning',
+          text: staleText,
+        },
+      }));
+      if (!isVerifying) {
+        setTaskNotice({ tone: 'warning', text: staleText });
+      }
+      setRejectConfirm(null);
+    }
+  }, [deliverables?.steps, isRevalidating, rejectConfirm]);
 
   // Clarification reply & file upload state
   const [clarDraftById, setClarDraftById] = useState<Readonly<Record<string, string>>>({});
@@ -803,12 +827,6 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const mutationAbortRef = useRef<AbortController | null>(null);
   const timelineSectionRef = useRef<HTMLElement | null>(null);
   const firstVerifyingStepRef = useRef<HTMLLIElement | null>(null);
-
-  const currentTargetKey = resolvedTaskId.length > 0 ? `${sessionGen}::${resolvedTaskId}` : '';
-  const isRevalidating =
-    revalidatingTask || Boolean(revalidatingDeliverablesByTask[resolvedTaskId]);
-  const hasLoadedOnce =
-    currentTargetKey.length > 0 && hasLoadedOnceForKey === currentTargetKey;
 
   const beginTaskReload = useCallback((targetKey: string): (() => void) => {
     if (activeTaskLoadCountRef.current.key !== targetKey) {
@@ -851,6 +869,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     setCancelReason('');
     setCancelReceipt(null);
     setVerifyingStepId(null);
+    setRejectConfirm(null);
     setVerifyNotesByStep({});
     setVerifyNoticeByStep({});
     setClarDraftById({});
@@ -2422,7 +2441,15 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                       variant="danger"
                       size="sm"
                       disabled={verifyButtonsDisabled}
-                      onClick={() => void handleVerifyStep(step, 'FAIL')}
+                      onClick={() => {
+                        if (step.resultId !== null && step.resultId.trim().length > 0) {
+                          setRejectConfirm({
+                            stepId: step.stepId,
+                            stepTitle: step.title,
+                            resultId: step.resultId,
+                          });
+                        }
+                      }}
                     >
                       驳回
                     </Button>
@@ -3159,13 +3186,14 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                                 className="td-option-chip"
                                 disabled={clarDisabled}
                                 onClick={() => {
-                                  setClarDraftById((prev) => {
-                                    const current = (prev[clarId] ?? '').trim();
-                                    return {
-                                      ...prev,
-                                      [clarId]: current.length > 0 ? `${current}\n${opt}` : opt,
-                                    };
-                                  });
+                                  setClarDraftById((prev) => ({
+                                    ...prev,
+                                    [clarId]: mergeClarificationOptionDraft(
+                                      prev[clarId],
+                                      opt,
+                                      clar.options,
+                                    ),
+                                  }));
                                 }}
                               >
                                 {opt}
@@ -3553,6 +3581,65 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           placeholder="可说明取消原因，例如业务目标调整或已改为人工处理…"
           onChange={(event) => setCancelReason(event.target.value)}
         />
+      </ConfirmDialog>
+
+      {/* ── Reject Step FAIL Confirmation Dialog strictly bound to step.resultId ── */}
+      <ConfirmDialog
+        open={rejectConfirm !== null}
+        onClose={() => setRejectConfirm(null)}
+        onConfirm={() => {
+          if (
+            rejectConfirm === null ||
+            isRevalidating ||
+            verifyingStepId !== null ||
+            mutationsDisabledByGuard ||
+            taskActionBusy ||
+            token.trim().length === 0
+          ) {
+            return;
+          }
+          const match = deliverables?.steps.find((s) => s.stepId === rejectConfirm.stepId);
+          const isMatchVerifying =
+            match !== undefined &&
+            (match.status.toUpperCase() === 'VERIFYING' || match.reviewStatus === 'PENDING_REVIEW');
+          if (
+            !isMatchVerifying ||
+            match.resultId === null ||
+            match.resultId.trim() !== rejectConfirm.resultId.trim()
+          ) {
+            const staleText = `步骤「${rejectConfirm.stepTitle}」的交付成果已刷新或状态已变更，原结果凭据已失效。请重新审阅最新成果后再确认驳回。`;
+            setVerifyNoticeByStep((prev) => ({
+              ...prev,
+              [rejectConfirm.stepId]: {
+                tone: 'warning',
+                text: staleText,
+              },
+            }));
+            if (!isMatchVerifying) {
+              setTaskNotice({ tone: 'warning', text: staleText });
+            }
+            setRejectConfirm(null);
+            return;
+          }
+          setRejectConfirm(null);
+          void handleVerifyStep(match, 'FAIL');
+        }}
+        title="确认驳回该阶段成果？"
+        description={
+          rejectConfirm !== null
+            ? `确认将「${task?.title ?? resolvedTaskId} / ${rejectConfirm.stepTitle}」（结果凭据 ${rejectConfirm.resultId.slice(0, 8)}）标记为验收未通过（驳回）吗？提交后该步骤将进入失败状态。`
+            : ''
+        }
+        confirmLabel="确认驳回"
+        cancelLabel="再检查一下"
+        tone="danger"
+        busy={verifyingStepId !== null || isRevalidating}
+      >
+        {isRevalidating ? (
+          <p className="td-muted-note" role="status">
+            正在刷新最新结果，请稍候...
+          </p>
+        ) : null}
       </ConfirmDialog>
 
       {/* ── Deliverable Preview Drawer ── */}

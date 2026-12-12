@@ -10,6 +10,7 @@ import {
   type TaskDto,
 } from '../api';
 import { useWorkspaceData } from '../app/providers/WorkspaceDataProvider';
+import { ConfirmDialog } from '../design-system/components';
 import {
   parseJsonTraceCallsInput,
   parseOptionalNonNegSafeIntInput,
@@ -134,6 +135,13 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
   const [gcPolicyAllowed, setGcPolicyAllowed] = useState<boolean>(true);
   const [gcDeleteFenced, setGcDeleteFenced] = useState<boolean>(true);
   const [gcHeldIdsCsv, setGcHeldIdsCsv] = useState<string>('');
+  const [pendingDrillConfirm, setPendingDrillConfirm] = useState<{
+    readonly backupSnapshotId: string;
+    readonly externalAnchorEpoch: number;
+    readonly reconciliationInventoryRef: string;
+    readonly approvalRef?: string;
+    readonly fenceOldSite: boolean;
+  } | null>(null);
 
   const resolvedBackupId =
     drillBackupId.length > 0 && backups.some((b) => b.snapshotId === drillBackupId)
@@ -214,7 +222,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
     });
   };
 
-  const handleDrillSubmit = async (e: FormEvent): Promise<void> => {
+  const handleDrillSubmit = (e: FormEvent): void => {
     e.preventDefault();
     const parsedBackup = parseOptionalUuidInput(resolvedBackupId, 'backupSnapshotId');
     if (!parsedBackup.ok || parsedBackup.value === undefined) {
@@ -236,7 +244,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
       return;
     }
 
-    await onExecuteDrill({
+    setPendingDrillConfirm({
       backupSnapshotId: parsedBackup.value,
       externalAnchorEpoch: parsedAnchor.value,
       reconciliationInventoryRef: drillInventoryRef.trim(),
@@ -513,7 +521,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
           <form
             className="inline-form"
             style={{ borderTop: 'none', paddingTop: 0 }}
-            onSubmit={(e) => void handleDrillSubmit(e)}
+            onSubmit={handleDrillSubmit}
           >
             <label className="field field-wide">
               <span>Backup Snapshot</span>
@@ -789,6 +797,37 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDrillConfirm !== null}
+        onClose={() => setPendingDrillConfirm(null)}
+        onConfirm={() => {
+          if (pendingDrillConfirm === null) {
+            return;
+          }
+          const target = pendingDrillConfirm;
+          setPendingDrillConfirm(null);
+          void onExecuteDrill(target);
+        }}
+        title={
+          pendingDrillConfirm?.fenceOldSite
+            ? '确认执行灾难恢复演练并永久隔离旧站点？'
+            : '确认执行灾难恢复演练（DR Drill）？'
+        }
+        description={
+          pendingDrillConfirm !== null
+            ? `${
+                pendingDrillConfirm.fenceOldSite
+                  ? '高风险警告：已勾选 Fence Old Site，演练将永久吊销旧站点租约与智能体凭证以防止脑裂（不可逆）。'
+                  : '即将基于所选快照执行灾难恢复演练并推进恢复纪元。'
+              } 快照：${pendingDrillConfirm.backupSnapshotId.slice(0, 8)} · 外部锚点纪元：${pendingDrillConfirm.externalAnchorEpoch} · 清单引用：${pendingDrillConfirm.reconciliationInventoryRef}`
+            : ''
+        }
+        confirmLabel="确认执行 DR Drill"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }
