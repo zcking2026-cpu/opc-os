@@ -1,6 +1,6 @@
 {
   "schema_version": "opc.governance.m0_status_index.v1",
-  "index_updated_at_utc": "2026-12-11T15:26:00Z",
+  "index_updated_at_utc": "2026-12-11T16:30:45Z",
   "repository": "https://github.com/zcking2026-cpu/opc-os",
   "branch": "feat/v4-realignment-stage0-m0",
   "stage_verdict": {
@@ -12,49 +12,73 @@
     "no_average_score_offsetting": true
   },
   "pre_change_verified_baseline": {
-    "commit_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
-    "short_sha": "5399b58",
-    "commit_subject": "docs(m0): formalize Q-13 PostgreSQL sole workflow state authority decision and ADR-0016",
+    "commit_sha": "ea4f41cf984951fc819d69298840758a92841b36",
+    "short_sha": "ea4f41c",
+    "commit_subject": "docs(compliance): close M1-G07 BLK-C01 via Founder Path B Q-15 amendment, human NVD PDF & 5/5 sign-offs",
     "remote_ci": {
       "workflow_path": ".github/workflows/ci.yml",
-      "run_id": 48782585199,
-      "run_number": 20,
-      "run_url": "https://github.com/zcking2026-cpu/opc-os/actions/runs/48782585199",
+      "run_id": 48815056521,
+      "run_number": 22,
+      "run_url": "https://github.com/zcking2026-cpu/opc-os/actions/runs/48815056521",
       "event": "push",
       "app_id": 15368,
       "app_slug": "github-actions",
-      "started_at_utc": "2026-12-11T12:27:48Z",
-      "completed_at_utc": "2026-12-11T12:36:23Z",
-      "wall_clock_seconds": 515,
+      "started_at_utc": "2026-12-11T15:34:22Z",
+      "completed_at_utc": "2026-12-11T15:48:20Z",
+      "wall_clock_seconds": 838,
       "checks_passed": 9,
       "checks_total": 9,
       "conclusion": "success",
       "ai_ux_live_auto_triggered": false,
-      "workflow_runs_for_sha": 1,
+      "workflow_runs_for_sha": 2,
       "jobs": [
-        { "name": "console", "id": 149974593866, "duration_seconds": 24, "conclusion": "success" },
-        { "name": "migrations", "id": 149974594277, "duration_seconds": 29, "conclusion": "success" },
-        { "name": "docker-sandbox", "id": 149974594380, "duration_seconds": 32, "conclusion": "success" },
-        { "name": "unit", "id": 149974594355, "duration_seconds": 34, "conclusion": "success" },
-        { "name": "typecheck", "id": 149974594550, "duration_seconds": 54, "conclusion": "success" },
-        { "name": "e2e", "id": 149974594595, "duration_seconds": 113, "conclusion": "success" },
-        { "name": "ui-e2e", "id": 149974594304, "duration_seconds": 210, "conclusion": "success" },
-        { "name": "pg-integration (m1-to-m7-suites)", "id": 149974594468, "duration_seconds": 387, "conclusion": "success" },
-        { "name": "pg-integration (core-governance-and-batch5)", "id": 149974594571, "duration_seconds": 512, "conclusion": "success" }
+        { "name": "console", "id": 150088402612, "duration_seconds": 27, "conclusion": "success" },
+        { "name": "docker-sandbox", "id": 150088403139, "duration_seconds": 28, "conclusion": "success" },
+        { "name": "unit", "id": 150088403091, "duration_seconds": 29, "conclusion": "success" },
+        { "name": "migrations", "id": 150088403189, "duration_seconds": 29, "conclusion": "success" },
+        { "name": "typecheck", "id": 150088403374, "duration_seconds": 38, "conclusion": "success" },
+        { "name": "e2e", "id": 150088402956, "duration_seconds": 138, "conclusion": "success" },
+        { "name": "pg-integration (m1-to-m7-suites)", "id": 150088403133, "duration_seconds": 393, "conclusion": "success" },
+        { "name": "pg-integration (core-governance-and-batch5)", "id": 150088403088, "duration_seconds": 471, "conclusion": "success" },
+        { "name": "ui-e2e", "id": 150088403162, "duration_seconds": 836, "conclusion": "success" }
       ]
+    },
+    "pr1_pull_request_ci_canary_flake": {
+      "workflow_path": ".github/workflows/ci.yml",
+      "run_id": 48824332452,
+      "run_number": 23,
+      "run_url": "https://github.com/zcking2026-cpu/opc-os/actions/runs/48824332452",
+      "event": "pull_request",
+      "head_sha": "ea4f41cf984951fc819d69298840758a92841b36",
+      "app_id": 15368,
+      "app_slug": "github-actions",
+      "started_at_utc": "2026-12-11T16:23:07Z",
+      "completed_at_utc": "2026-12-11T16:30:45Z",
+      "wall_clock_seconds": 458,
+      "checks_passed": 8,
+      "checks_total": 9,
+      "conclusion": "failure",
+      "ai_ux_live_auto_triggered": false,
+      "failed_job": {
+        "name": "pg-integration (core-governance-and-batch5)",
+        "id": 150121331395,
+        "duration_seconds": 455,
+        "conclusion": "failure",
+        "root_cause_note": "Transient canary timing race on PR #1 pull_request run; currently under PR #1 hardening remediation."
+      }
     },
     "tracked_test_file_counts_on_baseline": {
       "packages_unit_test_ts": 31,
-      "tests_unit_ts": 8,
+      "tests_unit_ts": 9,
       "tests_integration_ts": 61,
       "tests_e2e_ts": 7,
       "tests_browser_spec_ts": 3,
-      "total_tracked_test_and_spec_files": 110,
+      "total_tracked_test_and_spec_files": 111,
       "default_ci_live_model_e2e": 0
     },
     "historical_ci_runs_preserved": [
       { "sha": "27c21694efa93bb82fa2ea79d7cfd1b44a346960", "run_id": 48803358247, "result": "9/9 PASS", "label": "M0 Closure Prep, Status Index & CrossVerify Adjudication (499s, unit 40/561)" },
-      { "sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3", "run_id": 48782585199, "result": "9/9 PASS", "label": "Q-13 Formalization & ADR-0016" },
+      { "sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3", "run_id": 48782585199, "result": "9/9 PASS", "label": "Q-13 Formalization & ADR-0016 (515s, unit 39/555)" },
       { "sha": "448acd882204df3bcd516f614f8df94e4c185716", "run_id": 48729671396, "result": "9/9 PASS", "label": "Phase 2.1 Q-04 Path 2" },
       { "sha": "d0708d4925ba6457a24fa105f7e4b40ce9657f93", "run_id": 48703203354, "result": "9/9 PASS", "label": "Phase 2 BLK-E04 Live Codex Probe" },
       { "sha": "17d787d7d0e9c210f4a8e4fc88d0a6507943949c", "run_id": 48604707357, "result": "9/9 PASS", "label": "Phase 1 BLK-E02/E03/E04b" },
@@ -65,9 +89,10 @@
     ]
   },
   "m0_closure_prep_layer": {
-    "layered_on_verified_baseline_sha": "5399b5818213b43e1b1e7113b97a2f2adc5028a3",
-    "scope": "Governance re-audit, machine-readable M0 status index + unit test, BLK-C01 five-source pre-review archive (pending human Founder/Legal sign-off), M1-G08 Branch Protection live verification & admin playbook update, M0 Final Acceptance Package, M1-M15 Execution Roadmap Baseline, and CrossVerify six-role cross-review adjudication.",
-    "zero_production_code_or_migration_mutations": true,
+    "layered_on_verified_baseline_sha": "ea4f41cf984951fc819d69298840758a92841b36",
+    "scope": "Post-ea4f41c PR #1 hardening & full governance synchronization: M1-G07 / BLK-C01 CLOSED on 2026-12-11T15:26:00Z via Founder Path B written Q-15 intake amendment, human browser NVD PDF capture, IETF IPMC TLP 5.0 CURRENT_CONFIRMED determination & 5/5 source sign-offs (verified_whitelist_count = 5, expiry 2027-06-01T00:00:00Z, github-releases-ghsa strictly GHSA-only, automated_ingestion_blocked = true); promoted ea4f41c / Push CI Run #48815056521 (9/9 PASS) as verified baseline while transparently recording PR #1 pull_request Run #48824332452 (8/9 canary timing race under remediation); M1-G08 Branch Protection remains sole pre-M1 hard blocker (NOT_ACTIVE).",
+    "zero_production_code_or_migration_mutations": false,
+    "zero_migration_mutations": true,
     "new_deliverables": [
       "docs/governance/M0_STATUS_INDEX.json",
       "tests/unit/m0-governance-status-index.test.ts",
@@ -244,7 +269,7 @@
         "status": "CLOSED",
         "hard_blocker_now": false,
         "owner_bucket": "Bucket 2 (Engineering)",
-        "summary": "Latest remote CI Run #48803358247 on 27c2169 (499s, unit 40/561) and prior Run #48782585199 on 5399b58 both verified 9/9 Checks completed/success (app_id: 15368, ai-ux-live.yml zero auto-trigger)."
+        "summary": "Latest push CI Run #48815056521 on ea4f41c (2026-12-11T15:34:22Z-15:48:20Z, 838s, unit 40/561, 111 tracked test files) verified 9/9 Checks completed/success (app_id: 15368, ai-ux-live.yml zero auto-trigger); PR #1 pull_request Run #48824332452 (2026-12-11T16:23:07Z-16:30:45Z, 458s) hit 8/9 due to a pg-integration (core-governance-and-batch5) canary timing race currently under PR #1 remediation. Historical 9/9 PASS runs preserved: 27c2169 (#48803358247, 499s) and 5399b58 (#48782585199, 515s)."
       },
       {
         "gate_id": "M1-G10",

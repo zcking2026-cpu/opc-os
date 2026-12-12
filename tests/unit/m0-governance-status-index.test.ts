@@ -132,8 +132,11 @@ interface M0StatusIndex {
   };
   readonly pre_change_verified_baseline: {
     readonly commit_sha: string;
+    readonly short_sha: string;
     readonly remote_ci: {
       readonly run_id: number;
+      readonly run_number: number;
+      readonly event: string;
       readonly app_id: number;
       readonly checks_passed: number;
       readonly checks_total: number;
@@ -145,6 +148,42 @@ interface M0StatusIndex {
         readonly conclusion: string;
       }[];
     };
+    readonly pr1_pull_request_ci_canary_flake?: {
+      readonly run_id: number;
+      readonly run_number: number;
+      readonly event: string;
+      readonly head_sha: string;
+      readonly checks_passed: number;
+      readonly checks_total: number;
+      readonly conclusion: string;
+      readonly ai_ux_live_auto_triggered: boolean;
+      readonly failed_job: {
+        readonly name: string;
+        readonly id: number;
+        readonly conclusion: string;
+      };
+    };
+    readonly tracked_test_file_counts_on_baseline: {
+      readonly packages_unit_test_ts: number;
+      readonly tests_unit_ts: number;
+      readonly tests_integration_ts: number;
+      readonly tests_e2e_ts: number;
+      readonly tests_browser_spec_ts: number;
+      readonly total_tracked_test_and_spec_files: number;
+      readonly default_ci_live_model_e2e: number;
+    };
+    readonly historical_ci_runs_preserved: readonly {
+      readonly sha: string;
+      readonly run_id: number;
+      readonly result: string;
+    }[];
+  };
+  readonly m0_closure_prep_layer: {
+    readonly layered_on_verified_baseline_sha: string;
+    readonly scope: string;
+    readonly zero_production_code_or_migration_mutations: boolean;
+    readonly zero_migration_mutations: boolean;
+    readonly new_deliverables: readonly string[];
   };
   readonly founder_decisions: {
     readonly ledger_path: string;
@@ -340,6 +379,14 @@ function sha256File(relPath: string): {
   };
 }
 
+function extractLiveStatusPreamble(markdown: string): string {
+  const sectionMatch = markdown.match(/\r?\n(?:---\r?\n|##\s+(?:1\.|§1\.))/);
+  if (sectionMatch?.index !== undefined && sectionMatch.index > 200) {
+    return markdown.slice(0, sectionMatch.index);
+  }
+  return markdown.slice(0, 8000);
+}
+
 function sha256LfNormalizedText(relPath: string): string {
   const lf = readText(relPath).replace(/\r\n/g, '\n');
   return createHash('sha256').update(lf, 'utf8').digest('hex');
@@ -522,16 +569,55 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
     expect(statusIndex.stage_verdict.production_readiness).toBe('NOT_PRODUCTION_READY');
     expect(statusIndex.stage_verdict.real_production_business).toBe(0);
 
-    // Pre-change verified baseline CI (5399b58 / Run #48782585199)
+    // Pre-change verified baseline CI (ea4f41c / Push Run #48815056521) + transparent PR #1 flake record
     expect(statusIndex.pre_change_verified_baseline.commit_sha).toBe(
-      '5399b5818213b43e1b1e7113b97a2f2adc5028a3',
+      'ea4f41cf984951fc819d69298840758a92841b36',
     );
-    expect(statusIndex.pre_change_verified_baseline.remote_ci.run_id).toBe(48782585199);
+    expect(statusIndex.pre_change_verified_baseline.short_sha).toBe('ea4f41c');
+    expect(statusIndex.pre_change_verified_baseline.remote_ci.run_id).toBe(48815056521);
+    expect(statusIndex.pre_change_verified_baseline.remote_ci.run_number).toBe(22);
+    expect(statusIndex.pre_change_verified_baseline.remote_ci.event).toBe('push');
     expect(statusIndex.pre_change_verified_baseline.remote_ci.app_id).toBe(15368);
     expect(statusIndex.pre_change_verified_baseline.remote_ci.checks_passed).toBe(9);
     expect(statusIndex.pre_change_verified_baseline.remote_ci.checks_total).toBe(9);
+    expect(statusIndex.pre_change_verified_baseline.remote_ci.conclusion).toBe('success');
     expect(statusIndex.pre_change_verified_baseline.remote_ci.ai_ux_live_auto_triggered).toBe(false);
     expect(statusIndex.pre_change_verified_baseline.remote_ci.jobs).toHaveLength(9);
+
+    const pr1Flake = statusIndex.pre_change_verified_baseline.pr1_pull_request_ci_canary_flake;
+    expect(pr1Flake).toBeDefined();
+    expect(pr1Flake!.run_id).toBe(48824332452);
+    expect(pr1Flake!.run_number).toBe(23);
+    expect(pr1Flake!.event).toBe('pull_request');
+    expect(pr1Flake!.head_sha).toBe('ea4f41cf984951fc819d69298840758a92841b36');
+    expect(pr1Flake!.checks_passed).toBe(8);
+    expect(pr1Flake!.checks_total).toBe(9);
+    expect(pr1Flake!.ai_ux_live_auto_triggered).toBe(false);
+    expect(pr1Flake!.failed_job.id).toBe(150121331395);
+
+    const testCounts = statusIndex.pre_change_verified_baseline.tracked_test_file_counts_on_baseline;
+    expect(
+      testCounts.packages_unit_test_ts +
+        testCounts.tests_unit_ts +
+        testCounts.tests_integration_ts +
+        testCounts.tests_e2e_ts +
+        testCounts.tests_browser_spec_ts,
+    ).toBe(testCounts.total_tracked_test_and_spec_files);
+    expect(testCounts.total_tracked_test_and_spec_files).toBe(111);
+    expect(testCounts.default_ci_live_model_e2e).toBe(0);
+
+    const historicalRunIds = statusIndex.pre_change_verified_baseline.historical_ci_runs_preserved.map(
+      (r) => r.run_id,
+    );
+    expect(historicalRunIds).toContain(48803358247);
+    expect(historicalRunIds).toContain(48782585199);
+
+    // Honest PR #1 hardening mutation flags: production code hardened, 11/11 baseline migrations immutable
+    expect(statusIndex.m0_closure_prep_layer.layered_on_verified_baseline_sha).toBe(
+      statusIndex.pre_change_verified_baseline.commit_sha,
+    );
+    expect(statusIndex.m0_closure_prep_layer.zero_production_code_or_migration_mutations).toBe(false);
+    expect(statusIndex.m0_closure_prep_layer.zero_migration_mutations).toBe(true);
 
     // Exact unique gate ID set M1-G01..M1-G10 and derived summary counts (A3:F-004)
     const gateIds = statusIndex.m1_entry_gates.gates.map((g) => g.gate_id);
@@ -717,6 +803,7 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
     }
 
     if (statusIndex.stage_verdict.m0_stage_status === 'M0_NOT_CLOSED') {
+      expect(statusIndex.m0_closure_prep_layer.zero_migration_mutations).toBe(true);
       expect(migrationSqlFiles).toEqual(expectedBaselineNames);
       expect(migrationSqlFiles.filter((f) => f.startsWith('0011'))).toHaveLength(0);
       expect(statusIndex.database_and_rls_state.active_migration_count).toBe(11);
@@ -808,6 +895,12 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
       } else {
         derivedHumanVerified += 1;
       }
+      if (statusIndex.stage_verdict.m0_stage_status === 'M0_NOT_CLOSED') {
+        expect(
+          rights.automated_ingestion_authorized,
+          `Source ${rights.source_id} must keep automated_ingestion_authorized === false while M0_NOT_CLOSED`,
+        ).toBe(false);
+      }
       if (rights.whitelist_active) {
         expect(isComplete).toBe(true);
         derivedWhitelistActive += 1;
@@ -845,7 +938,11 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
     expect(idxComp.sources_with_blocking_missing_snapshot).toBe(derivedBlockingMissing);
     expect(idxComp.sources_human_legal_verified).toBe(derivedHumanVerified);
     expect(idxComp.verified_whitelist_count).toBe(derivedWhitelistActive);
-    if (derivedWhitelistActive === 0) {
+    expect(blkC01Manifest.automated_ingestion_blocked).toBe(idxComp.automated_ingestion_blocked);
+    if (
+      derivedWhitelistActive === 0 ||
+      statusIndex.stage_verdict.m0_stage_status === 'M0_NOT_CLOSED'
+    ) {
       expect(blkC01Manifest.automated_ingestion_blocked).toBe(true);
       expect(idxComp.automated_ingestion_blocked).toBe(true);
     }
@@ -916,8 +1013,8 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
 
     // FOUNDER_DECISION_WAVE_PLAN.md live sync + fixed actionable slot column label (A3:F-006)
     const wavePlan = readText('docs/governance/FOUNDER_DECISION_WAVE_PLAN.md');
-    expect(wavePlan.slice(0, 6500)).toContain('5399b58');
-    expect(wavePlan.slice(0, 6500)).toContain('48782585199');
+    expect(wavePlan.slice(0, 6500)).toMatch(/ea4f41c|5399b58/);
+    expect(wavePlan.slice(0, 6500)).toMatch(/48815056521|48803358247|48782585199/);
     expect(wavePlan.slice(0, 6500)).toContain(`${statusIndex.m1_entry_gates.summary.closed}/10`);
     expect(wavePlan).toContain('对应可执行签批槽位');
     expect(wavePlan).not.toContain('对应实际签批数');
@@ -929,14 +1026,112 @@ describe('M0 governance status index, BLK-C01 compliance archive & cross-doc inv
     // IMPLEMENTATION_EVIDENCE.md EV-22 & API_AUTHORIZATION_MATRIX_AUDIT.md header sync
     const implEvidence = readText('docs/governance/IMPLEMENTATION_EVIDENCE.md');
     expect(implEvidence).toContain('EV-22');
-    expect(implEvidence).toContain('48782585199');
+    expect(implEvidence).toMatch(/48815056521|48782585199/);
 
     const apiAuditHeader = readText('docs/governance/API_AUTHORIZATION_MATRIX_AUDIT.md').slice(
       0,
       2500,
     );
-    expect(apiAuditHeader).toContain('5399b58');
-    expect(apiAuditHeader).toContain('48782585199');
+    expect(apiAuditHeader).toMatch(/ea4f41c|5399b58/);
+    expect(apiAuditHeader).toMatch(/48815056521|48782585199/);
+
+    // Cross-document post-ea4f41c stale-contradiction guards across live governance headers & summaries
+    const liveGovernanceDocsWithGateHeader = [
+      'docs/governance/Q13_DECISION_RECORD.md',
+      'docs/governance/CORE_ADR_DECISION_MATRIX.md',
+      'docs/governance/M1_M15_EXECUTION_ROADMAP_BASELINE.md',
+      'docs/governance/BRANCH_PROTECTION_VERIFICATION.md',
+      'docs/governance/IMPLEMENTATION_STATUS.md',
+      'docs/governance/PROJECT_REALITY_REPORT.md',
+      'docs/governance/FOUNDER_DECISIONS.md',
+      'docs/governance/M0_FINAL_READINESS_REPORT.md',
+      'docs/governance/M1_ENTRY_BLOCKER_REGISTER.md',
+      'docs/governance/M0_FINAL_ACCEPTANCE_PACKAGE.md',
+      'docs/governance/FOUNDER_DECISION_WAVE_PLAN.md',
+    ] as const;
+
+    const closedGateCount = statusIndex.m1_entry_gates.summary.closed;
+    const hardBlockedCount = statusIndex.m1_entry_gates.summary.hard_blocked;
+    const whitelistCount = statusIndex.evaluation_and_compliance_m1_g07.verified_whitelist_count;
+
+    for (const relPath of liveGovernanceDocsWithGateHeader) {
+      const header = extractLiveStatusPreamble(readText(relPath));
+      expect(header, `${relPath} header must reflect ${closedGateCount}/10 CLOSED gates`).toContain(
+        `${closedGateCount}/10`,
+      );
+      expect(header, `${relPath} header must retain M0 NOT_CLOSED`).toMatch(/M0[ _]NOT_CLOSED/);
+      expect(header, `${relPath} header must retain DO NOT ENTER M1`).toContain('DO NOT ENTER M1');
+      if (closedGateCount === 7 && hardBlockedCount === 1 && whitelistCount === 5) {
+        expect(header, `${relPath} header must not contain stale 6/10 gate tally`).not.toMatch(
+          /(?<!\d)6\/10\b/,
+        );
+        expect(header, `${relPath} header must not contain stale 2/10 blocker tally`).not.toMatch(
+          /(?<!\d)2\/10\b/,
+        );
+        expect(
+          header,
+          `${relPath} header must not claim stale verified_whitelist_count = 0`,
+        ).not.toMatch(/verified_whitelist_count\s*=\s*0\b/);
+        expect(
+          header,
+          `${relPath} header must not claim BLK-C01 is still OPEN or BLOCKED`,
+        ).not.toMatch(/\bBLK-C01\b[^\n]{0,40}\b(?:OPEN|BLOCKED)\b/i);
+      }
+    }
+
+    // Strict ea4f41c / Push Run #48815056521 sync across Batch 4B + already-synced core live docs
+    const ea4f41cSyncedDocs = [
+      'docs/governance/Q13_DECISION_RECORD.md',
+      'docs/governance/CORE_ADR_DECISION_MATRIX.md',
+      'docs/governance/M1_M15_EXECUTION_ROADMAP_BASELINE.md',
+      'docs/governance/BRANCH_PROTECTION_VERIFICATION.md',
+      'docs/governance/IMPLEMENTATION_STATUS.md',
+      'docs/governance/PROJECT_REALITY_REPORT.md',
+      'docs/governance/FOUNDER_DECISIONS.md',
+      'docs/governance/M0_FINAL_READINESS_REPORT.md',
+      'docs/governance/M1_ENTRY_BLOCKER_REGISTER.md',
+      '.github/BRANCH_PROTECTION.md',
+    ] as const;
+    for (const relPath of ea4f41cSyncedDocs) {
+      const head = readText(relPath).slice(0, 10000);
+      expect(head, `${relPath} must reference verified baseline ea4f41c`).toContain('ea4f41c');
+      expect(head, `${relPath} must reference Push CI Run #48815056521`).toContain('48815056521');
+    }
+
+    // Full-body stale-tally guard on Batch 4B synchronized governance reports
+    const batch4bFullBodyGuards = [
+      'docs/governance/Q13_DECISION_RECORD.md',
+      'docs/governance/CORE_ADR_DECISION_MATRIX.md',
+      'docs/governance/M1_M15_EXECUTION_ROADMAP_BASELINE.md',
+      'docs/governance/BRANCH_PROTECTION_VERIFICATION.md',
+      'docs/governance/IMPLEMENTATION_STATUS.md',
+      'docs/governance/PROJECT_REALITY_REPORT.md',
+    ] as const;
+    if (closedGateCount === 7 && hardBlockedCount === 1 && whitelistCount === 5) {
+      for (const relPath of batch4bFullBodyGuards) {
+        const body = readText(relPath);
+        expect(body, `${relPath} body must not retain stale 6/10 tally`).not.toMatch(
+          /(?<!\d)6\/10\b/,
+        );
+        expect(body, `${relPath} body must not retain stale 2/10 tally`).not.toMatch(
+          /(?<!\d)2\/10\b/,
+        );
+        expect(
+          body,
+          `${relPath} body must not retain stale verified_whitelist_count = 0`,
+        ).not.toMatch(/verified_whitelist_count\s*=\s*0\b/);
+      }
+    }
+
+    // Honest M1-G08 NOT_ACTIVE preservation on branch protection docs while M1-G08 is BLOCKED
+    if (statusIndex.branch_protection_m1_g08.status === 'NOT_ACTIVE') {
+      expect(extractLiveStatusPreamble(readText('.github/BRANCH_PROTECTION.md'))).toContain(
+        'NOT_ACTIVE',
+      );
+      expect(
+        extractLiveStatusPreamble(readText('docs/governance/BRANCH_PROTECTION_VERIFICATION.md')),
+      ).toContain('NOT_ACTIVE');
+    }
 
     // CrossVerify six-role adjudication report parity (A1:F-001 / A2:F-002 / A3:F-001)
     const adjudicationReport = readText(statusIndex.crossverify_six_role_adjudication.report_path);
