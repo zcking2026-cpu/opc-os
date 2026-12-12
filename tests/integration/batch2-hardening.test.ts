@@ -1556,11 +1556,11 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
 
       // F-003: Live lock holder keeps fence exclusive well beyond lockLeaseMs via heartbeat + PID liveness
       const shortLeaseAnchorA = new FileExternalEpochAnchor(anchorDir, {
-        lockLeaseMs: 120,
+        lockLeaseMs: 300,
         lockAcquireTimeoutMs: 5_000,
       });
       const shortLeaseAnchorB = new FileExternalEpochAnchor(anchorDir, {
-        lockLeaseMs: 120,
+        lockLeaseMs: 300,
         lockAcquireTimeoutMs: 5_000,
       });
       const fakeCid = randomUUID() as CompanyId;
@@ -1572,13 +1572,13 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
       const longHolder = shortLeaseAnchorA.withCompanyFence(fakeCid, async () => {
         order.push('holder_start');
         holderEntered();
-        // Hold > 3x past lockLeaseMs (120ms -> 380ms) while contender tries to advance authority
-        await new Promise((r) => setTimeout(r, 380));
+        // Hold well past lockLeaseMs (300ms -> 750ms) while contender tries to advance authority
+        await new Promise((r) => setTimeout(r, 750));
         order.push('holder_end');
         return 'ok';
       });
       await enteredPromise;
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 100));
       const contender = shortLeaseAnchorB.advanceAnchorEpoch(fakeCid, 5).then((ep) => {
         order.push('contender_advanced');
         return ep;
@@ -1597,7 +1597,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           token: 'dead-holder-token',
           pid: 999_999_999,
           host: hostname(),
-          leaseMs: 120,
+          leaseMs: 300,
           acquiredAtIso: new Date(Date.now() - 60_000).toISOString(),
         }),
         'utf8',
@@ -1610,13 +1610,13 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
       await Promise.all(
         Array.from({ length: 4 }, (_, idx) => {
           const inst = new FileExternalEpochAnchor(anchorDir, {
-            lockLeaseMs: 120,
+            lockLeaseMs: 300,
             lockAcquireTimeoutMs: 5_000,
           });
           return inst.withCompanyFence(deadLockCid, async () => {
             activeHolders += 1;
             maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
-            await new Promise((r) => setTimeout(r, 25 + idx * 5));
+            await new Promise((r) => setTimeout(r, 40 + idx * 10));
             activeHolders -= 1;
           });
         }),

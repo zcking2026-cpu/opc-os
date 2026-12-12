@@ -385,7 +385,7 @@ describe('UX-011: PG16-backed GET /api/approvals/history API', () => {
         prepExhausted.result.approvalId!,
       );
       // Wait briefly so commitAction updated_at is strictly later than ApproveAction audit created_at
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 120));
       const committed = await commitAction(bus, {
         companyId: coA.companyId,
         actorPrincipalId: workerA.result.principalId,
@@ -798,7 +798,7 @@ describe('UX-011: PG16-backed GET /api/approvals/history API', () => {
       );
       const taskA2Version = Number(taskA2VersionRow.rows[0]?.version ?? taskA2Ready.result.version);
 
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 120));
       await cancelTaskSafe(bus, {
         companyId: coA.companyId,
         actorPrincipalId: coA.founderPrincipalId,

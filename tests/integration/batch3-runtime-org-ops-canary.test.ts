@@ -1011,13 +1011,15 @@ describe('Batch 3B: Background Runtime Concurrency & Aging, @opc/org TTL Sweeps,
         });
       }
 
-      // Mission #65 sorted LAST by (company_id, mission_id): slot due in ~1s with 30s grace window
+      // Mission #65 sorted LAST by (company_id, mission_id): schedule slot at dbNow65Sec + 3s with 30s grace window
+      // so publishInitiativePolicy + toggleInitiativeHead never cross the target slot second boundary.
       const dbNow65Row = (
         await pool.query<{ readonly epoch_sec: string }>(
           `SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::text AS epoch_sec`,
         )
       ).rows[0]!;
       const dbNow65Sec = Number.parseInt(dbNow65Row.epoch_sec, 10);
+      const slotSec = dbNow65Sec + 3;
       const mission65Id = toMissionId('ffffffff-ffff-4fff-8fff-ffffffffffff');
       const published65 = await publishInitiativePolicy(bus, {
         companyId: co.companyId,
@@ -1030,7 +1032,7 @@ describe('Batch 3B: Background Runtime Concurrency & Aging, @opc/org TTL Sweeps,
         approvalRef: 'approval:founder-proactive-policy',
         validFromIso,
         validUntilIso,
-        anchorAtIso: new Date((dbNow65Sec - 59) * 1000).toISOString(),
+        anchorAtIso: new Date((slotSec - 60) * 1000).toISOString(),
         intervalSeconds: 60,
         graceSeconds: 30,
         misfirePolicy: 'SKIP',
@@ -1040,7 +1042,7 @@ describe('Batch 3B: Background Runtime Concurrency & Aging, @opc/org TTL Sweeps,
         maxDepth: 2,
         activateRevision: true,
       });
-      await toggleInitiativeHead(bus, {
+      const toggled65 = await toggleInitiativeHead(bus, {
         companyId: co.companyId,
         actorPrincipalId: co.founderPrincipalId,
         idempotencyKey: 'b3b-proactive-enable-65',
@@ -1048,9 +1050,26 @@ describe('Batch 3B: Background Runtime Concurrency & Aging, @opc/org TTL Sweeps,
         expectedVersion: published65.result.head.version,
         enabled: true,
       });
+      expect(Math.floor(Date.parse(toggled65.result.scanWatermarkIso) / 1000)).toBeLessThan(
+        slotSec,
+      );
 
-      // Wait >1.2s so mission #65's slot crosses scan_watermark while remaining inside its 30s grace window
-      await new Promise((r) => setTimeout(r, 1_300));
+      // Poll PostgreSQL clock_timestamp() until mission #65's scheduled slot is due (well within its 30s grace window)
+      const waitSlotDeadlineMs = Date.now() + 10_000;
+      let dbNowMs = 0;
+      while (Date.now() < waitSlotDeadlineMs) {
+        const nowRow = (
+          await pool.query<{ readonly now_ms: string }>(
+            `SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::text AS now_ms`,
+          )
+        ).rows[0]!;
+        dbNowMs = Number(nowRow.now_ms);
+        if (Math.floor(dbNowMs / 1000) >= slotSec) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(Math.floor(dbNowMs / 1000)).toBeGreaterThanOrEqual(slotSec);
 
       const runtimeProactive = new OpcServerBackgroundRuntime({
         pool,

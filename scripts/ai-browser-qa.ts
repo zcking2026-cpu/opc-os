@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createKernelRuntimePort } from '../apps/server/src/app.js';
 import {
   HttpModelGateway,
@@ -255,12 +256,222 @@ export function toPortablePath(filePath: string): string {
   return filePath.replaceAll('\\', '/');
 }
 
+interface TmpDirPrefixEntry {
+  readonly prefix: string;
+  readonly isFileUrl: boolean;
+  readonly caseInsensitive: boolean;
+}
+
+function buildFileUrlPrefixesForPath(trimmedPath: string): readonly string[] {
+  const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(trimmedPath);
+  const isPosixAbs = trimmedPath.startsWith('/');
+  const urls = new Set<string>();
+
+  const addUrlWithDriveVariants = (rawHref: string): void => {
+    const noTrailingSlash = rawHref.replace(/\/+$/, '');
+    if (noTrailingSlash.length === 0) {
+      return;
+    }
+    urls.add(noTrailingSlash);
+    const driveMatch = noTrailingSlash.match(/^file:\/\/\/([A-Za-z])(:|%3[Aa])(\/.*)?$/);
+    if (driveMatch) {
+      const driveLetter = driveMatch[1]!;
+      const rest = driveMatch[3] ?? '';
+      const upper = driveLetter.toUpperCase();
+      const lower = driveLetter.toLowerCase();
+      urls.add(`file:///${upper}:${rest}`);
+      urls.add(`file:///${lower}:${rest}`);
+      urls.add(`file:///${upper}%3A${rest}`);
+      urls.add(`file:///${lower}%3a${rest}`);
+      urls.add(`file:///${upper}%3a${rest}`);
+      urls.add(`file:///${lower}%3A${rest}`);
+    }
+  };
+
+  if (isWindowsDrive) {
+    const portable = toPortablePath(trimmedPath);
+    if (process.platform === 'win32') {
+      try {
+        addUrlWithDriveVariants(pathToFileURL(trimmedPath).href);
+        addUrlWithDriveVariants(pathToFileURL(`${trimmedPath}\\`).href);
+      } catch {
+        // Fall through to portable URL construction
+      }
+    } else {
+      const drive = portable.slice(0, 2);
+      const restPath = portable.slice(2);
+      try {
+        const posixHref = pathToFileURL(restPath.startsWith('/') ? restPath : `/${restPath}`).href;
+        const encodedRest = posixHref.replace(/^file:\/\//, '');
+        addUrlWithDriveVariants(`file:///${drive}${encodedRest}`);
+      } catch {
+        // Fall through to portable URL construction
+      }
+    }
+    addUrlWithDriveVariants(`file:///${portable}`);
+  } else if (isPosixAbs) {
+    if (process.platform !== 'win32') {
+      try {
+        addUrlWithDriveVariants(pathToFileURL(trimmedPath).href);
+        addUrlWithDriveVariants(pathToFileURL(`${trimmedPath}/`).href);
+      } catch {
+        // Fall through to WHATWG URL encoding
+      }
+    } else {
+      try {
+        const u = new URL('file:///');
+        u.pathname = trimmedPath
+          .replaceAll('%', '%25')
+          .replaceAll('#', '%23')
+          .replaceAll('?', '%3F');
+        addUrlWithDriveVariants(u.href);
+      } catch {
+        // Ignore synthetic encoding errors
+      }
+    }
+    addUrlWithDriveVariants(`file://${trimmedPath}`);
+  } else {
+    try {
+      addUrlWithDriveVariants(pathToFileURL(trimmedPath).href);
+    } catch {
+      // Ignore synthetic path that cannot convert to file URL
+    }
+  }
+
+  return [...urls];
+}
+
+function collectTmpDirPrefixes(tmpRootOverride?: string): readonly TmpDirPrefixEntry[] {
+  const fileUrlEntries = new Map<string, TmpDirPrefixEntry>();
+  const pathEntries = new Map<string, TmpDirPrefixEntry>();
+
+  const registerEntry = (
+    target: Map<string, TmpDirPrefixEntry>,
+    prefix: string,
+    isFileUrl: boolean,
+    caseInsensitive: boolean,
+  ): void => {
+    const existing = target.get(prefix);
+    if (!existing) {
+      target.set(prefix, { prefix, isFileUrl, caseInsensitive });
+    } else if (caseInsensitive && !existing.caseInsensitive) {
+      target.set(prefix, { prefix, isFileUrl, caseInsensitive: true });
+    }
+  };
+
+  const addCandidate = (rawPath: string): void => {
+    const trimmed = rawPath.replace(/[\\/]+$/, '');
+    if (trimmed.length === 0 || /^[A-Za-z]:$/.test(trimmed)) {
+      return;
+    }
+    const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(trimmed);
+    const caseInsensitive = process.platform === 'win32' || isWindowsDrive;
+
+    for (const fileUrl of buildFileUrlPrefixesForPath(trimmed)) {
+      registerEntry(fileUrlEntries, fileUrl, true, caseInsensitive);
+    }
+
+    registerEntry(pathEntries, trimmed, false, caseInsensitive);
+    const portable = toPortablePath(trimmed);
+    if (portable.length > 0) {
+      registerEntry(pathEntries, portable, false, caseInsensitive);
+    }
+    if (trimmed.includes('\\')) {
+      registerEntry(pathEntries, trimmed.replaceAll('\\', '\\\\'), false, caseInsensitive);
+    }
+  };
+
+  const rawTmp = tmpRootOverride ?? tmpdir();
+  addCandidate(rawTmp);
+
+  const isNativePathStyle =
+    tmpRootOverride === undefined ||
+    (process.platform === 'win32' && /^[A-Za-z]:[\\/]/.test(rawTmp)) ||
+    (process.platform !== 'win32' && rawTmp.startsWith('/'));
+
+  if (isNativePathStyle) {
+    addCandidate(resolve(rawTmp));
+    try {
+      addCandidate(realpathSync(rawTmp));
+    } catch {
+      // Ignore when tmpdir cannot be realpath-resolved
+    }
+  }
+
+  const sortedUrls = [...fileUrlEntries.values()].sort(
+    (a, b) => b.prefix.length - a.prefix.length,
+  );
+  const sortedPaths = [...pathEntries.values()].sort((a, b) => b.prefix.length - a.prefix.length);
+  return [...sortedUrls, ...sortedPaths];
+}
+
+/**
+ * Replaces host `os.tmpdir()` path prefixes (including percent-encoded `file:///` URLs) with
+ * `<TMPDIR>` so serialized QA traces, summaries, and finding ledgers never leak local
+ * workstation temporary directories into committed evidence.
+ */
+export function sanitizeTmpDirPaths(text: string, tmpRootOverride?: string): string {
+  if (text.length === 0) {
+    return text;
+  }
+  const prefixes = collectTmpDirPrefixes(tmpRootOverride);
+  if (prefixes.length === 0) {
+    return text;
+  }
+  let sanitized = text;
+  for (const entry of prefixes) {
+    const flags = entry.caseInsensitive ? 'gi' : 'g';
+    if (entry.isFileUrl) {
+      const trailingSlashPattern = new RegExp(
+        `(^|[\\s"'(\\[=\`,;:])(${escapeRegExp(`${entry.prefix}/`)})(?=$|[\\s"')\\]\`,;:?&#])`,
+        flags,
+      );
+      sanitized = sanitized.replace(trailingSlashPattern, '$1<TMPDIR>');
+
+      const urlPattern = new RegExp(
+        `(^|[\\s"'(\\[=\`,;:])(${escapeRegExp(entry.prefix)})(?=[/\\\\?&#]|$|[\\s"')\\]\`,;:])`,
+        flags,
+      );
+      sanitized = sanitized.replace(urlPattern, '$1<TMPDIR>');
+    } else {
+      const pattern = new RegExp(
+        `(^|file:\\/\\/\\/?|[\\s"'(\\[=\`,;:])(${escapeRegExp(entry.prefix)})(?=[/\\\\]|$|[\\s"')\\]\`,;:])`,
+        flags,
+      );
+      sanitized = sanitized.replace(pattern, '$1<TMPDIR>');
+    }
+  }
+  return sanitized;
+}
+
+function sanitizeReportValue<T>(value: T): T {
+  if (typeof value === 'string') {
+    return sanitizeTmpDirPaths(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeReportValue(item)) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (entry !== undefined) {
+          out[key] = sanitizeReportValue(entry);
+        }
+      }
+      return out as T;
+    }
+  }
+  return value;
+}
+
 function toPortableReportPath(baseDir: string, filePath: string): string {
   const rel = relative(baseDir, filePath);
   if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) {
     return toPortablePath(rel);
   }
-  return toPortablePath(filePath);
+  return sanitizeTmpDirPaths(toPortablePath(filePath));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -5223,7 +5434,7 @@ export async function writeReviewedFindingsArtifacts(params: {
   const jsonPath = join(params.outputDir, 'ai-ux-reviewed-findings.json');
   const mdPath = join(params.outputDir, 'ai-ux-reviewed-findings.md');
 
-  await writeFile(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
+  await writeFile(jsonPath, JSON.stringify(sanitizeReportValue(payload), null, 2), 'utf8');
 
   const mdLines: string[] = [
     `# AI Browser UX Reviewed Findings Ledger (${params.scopeLabel})`,
@@ -5296,7 +5507,7 @@ export async function writeReviewedFindingsArtifacts(params: {
   }
   mdLines.push('');
 
-  await writeFile(mdPath, mdLines.join('\n'), 'utf8');
+  await writeFile(mdPath, sanitizeTmpDirPaths(mdLines.join('\n')), 'utf8');
   return { jsonPath, mdPath };
 }
 
@@ -6762,7 +6973,7 @@ export async function enforcePostHarnessMeteringOrPersistPartialEvidence(
   await writeFile(
     join(input.outputDir, 'ai-browser-qa-partial-trace.json'),
     JSON.stringify(
-      {
+      sanitizeReportValue({
         mode: input.mode,
         modelId: input.modelId,
         ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
@@ -6777,7 +6988,7 @@ export async function enforcePostHarnessMeteringOrPersistPartialEvidence(
           path: toPortableReportPath(input.outputDir, shot.path),
         })),
         toolCalls: input.recordedCalls,
-      },
+      }),
       null,
       2,
     ),
@@ -7365,7 +7576,7 @@ export async function runAiBrowserQaSession(
       await writeFile(
         join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
         JSON.stringify(
-          {
+          sanitizeReportValue({
             mode,
             modelId,
             ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
@@ -7379,7 +7590,7 @@ export async function runAiBrowserQaSession(
               path: toPortableReportPath(options.outputDir, shot.path),
             })),
             toolCalls: partialCalls,
-          },
+          }),
           null,
           2,
         ),
@@ -7416,7 +7627,7 @@ export async function runAiBrowserQaSession(
       await writeFile(
         join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
         JSON.stringify(
-          {
+          sanitizeReportValue({
             mode,
             modelId,
             ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
@@ -7429,7 +7640,7 @@ export async function runAiBrowserQaSession(
               path: toPortableReportPath(options.outputDir, shot.path),
             })),
             toolCalls: partialCalls,
-          },
+          }),
           null,
           2,
         ),
@@ -7601,7 +7812,7 @@ export async function runAiBrowserQaSession(
       await writeFile(
         join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
         JSON.stringify(
-          {
+          sanitizeReportValue({
             mode,
             modelId,
             ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
@@ -7620,7 +7831,7 @@ export async function runAiBrowserQaSession(
               path: toPortableReportPath(options.outputDir, shot.path),
             })),
             toolCalls: recordedCalls,
-          },
+          }),
           null,
           2,
         ),
@@ -7786,7 +7997,7 @@ export async function runAiBrowserQaSession(
 
     await writeFile(
       join(options.outputDir, 'ai-browser-qa-trace.json'),
-      JSON.stringify(portableTracePayload, null, 2),
+      JSON.stringify(sanitizeReportValue(portableTracePayload), null, 2),
       'utf8',
     );
 
@@ -7849,7 +8060,11 @@ export async function runAiBrowserQaSession(
           )),
       '',
     ];
-    await writeFile(join(options.outputDir, 'ai-browser-qa-trace.md'), mdLines.join('\n'), 'utf8');
+    await writeFile(
+      join(options.outputDir, 'ai-browser-qa-trace.md'),
+      sanitizeTmpDirPaths(mdLines.join('\n')),
+      'utf8',
+    );
 
     runResult = completedRunResult;
   } catch (sessionErr: unknown) {
@@ -8362,9 +8577,20 @@ export async function runAiBrowserQaSuite(
     findingReviewSummary,
   };
 
+  const portableSuitePayload = sanitizeReportValue({
+    ...suiteResult,
+    findings: suiteResult.findings.map((finding) => ({
+      ...finding,
+      screenshotPath:
+        finding.screenshotPath !== null
+          ? toPortableReportPath(options.outputDir, finding.screenshotPath)
+          : null,
+    })),
+  });
+
   await writeFile(
     join(options.outputDir, 'ai-ux-suite-summary.json'),
-    JSON.stringify(suiteResult, null, 2),
+    JSON.stringify(portableSuitePayload, null, 2),
     'utf8',
   );
 
@@ -8419,7 +8645,7 @@ export async function runAiBrowserQaSuite(
   ];
   await writeFile(
     join(options.outputDir, 'ai-ux-suite-summary.md'),
-    suiteMdLines.join('\n'),
+    sanitizeTmpDirPaths(suiteMdLines.join('\n')),
     'utf8',
   );
 

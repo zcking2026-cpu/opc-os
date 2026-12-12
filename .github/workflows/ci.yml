@@ -102,6 +102,9 @@ jobs:
       - name: Pre-pull Docker sandbox image (python:3.11-alpine)
         run: docker pull python:3.11-alpine
 
+      - name: Verify all integration test files are covered by CI shards
+        run: node scripts/verify-ci-integration-coverage.mjs
+
       - name: Run unit test suites (strict, zero passWithNoTests)
         run: pnpm test:unit
 
@@ -227,9 +230,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - core-governance-and-batch5
-          - m1-to-m7-suites
+        include:
+          - shard: core-governance-and-batch5
+            files: >-
+              tests/integration/db-harness.test.ts
+              tests/integration/m0-rls-isolation-prototype.test.ts
+              tests/integration/ft-01-to-09-fault-matrix.test.ts
+              tests/integration/founder-desk.test.ts
+              tests/integration/founder-threads-media.test.ts
+              tests/integration/orchestration-e2e.test.ts
+              tests/integration/batch1-hardening.test.ts
+              tests/integration/batch2-hardening.test.ts
+              tests/integration/batch2-tenant-mcp-hydration-reconcile.test.ts
+              tests/integration/batch3-auth-embedding-f001.test.ts
+              tests/integration/batch3-m5-hardening.test.ts
+              tests/integration/batch3-m6-hardening.test.ts
+              tests/integration/batch3-runtime-org-ops-canary.test.ts
+              tests/integration/batch4-canary-cost-hardening.test.ts
+              tests/integration/batch4-ci-firewall-hardening.test.ts
+              tests/integration/batch5-rls-migration-readiness.test.ts
+              tests/integration/batch5-api-auth-matrix.test.ts
+              tests/integration/approval-history-api.test.ts
+              tests/integration/batch5-multi-instance-fairness.test.ts
+              tests/integration/batch5-embedding-mcp-hardening.test.ts
+              tests/integration/batch5-deny-audit-security.test.ts
+          - shard: m1-to-m7-suites
+            files: >-
+              tests/integration/m1-*.test.ts
+              tests/integration/m2-*.test.ts
+              tests/integration/m3-*.test.ts
+              tests/integration/m4-*.test.ts
+              tests/integration/m5-*.test.ts
+              tests/integration/m6-*.test.ts
+              tests/integration/m7-*.test.ts
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -302,56 +335,18 @@ jobs:
         if: matrix.shard == 'core-governance-and-batch5'
         run: docker build --file docker/media-sandbox.Dockerfile --tag opc-media-sandbox:local .
 
-      - name: Run shard core-governance-and-batch5
-        if: matrix.shard == 'core-governance-and-batch5'
+      - name: Run integration shard (${{ matrix.shard }})
         shell: bash
         run: |
           set -euo pipefail
-          FILES=(
-            "tests/integration/db-harness.test.ts"
-            "tests/integration/m0-rls-isolation-prototype.test.ts"
-            "tests/integration/ft-01-to-09-fault-matrix.test.ts"
-            "tests/integration/founder-desk.test.ts"
-            "tests/integration/founder-threads-media.test.ts"
-            "tests/integration/orchestration-e2e.test.ts"
-            "tests/integration/batch1-hardening.test.ts"
-            "tests/integration/batch2-hardening.test.ts"
-            "tests/integration/batch2-tenant-mcp-hydration-reconcile.test.ts"
-            "tests/integration/batch3-auth-embedding-f001.test.ts"
-            "tests/integration/batch3-m5-hardening.test.ts"
-            "tests/integration/batch3-m6-hardening.test.ts"
-            "tests/integration/batch3-runtime-org-ops-canary.test.ts"
-            "tests/integration/batch4-canary-cost-hardening.test.ts"
-            "tests/integration/batch4-ci-firewall-hardening.test.ts"
-            "tests/integration/batch5-rls-migration-readiness.test.ts"
-            "tests/integration/batch5-api-auth-matrix.test.ts"
-            "tests/integration/approval-history-api.test.ts"
-            "tests/integration/batch5-multi-instance-fairness.test.ts"
-            "tests/integration/batch5-embedding-mcp-hardening.test.ts"
-            "tests/integration/batch5-deny-audit-security.test.ts"
-          )
-          for f in "${FILES[@]}"; do
+          shopt -s failglob
+          for f in ${{ matrix.files }}; do
             if [ ! -f "$f" ]; then
               echo "ERROR: Required integration test file missing: $f" >&2
               exit 1
             fi
           done
-          pnpm exec vitest run --fileParallelism=false "${FILES[@]}"
-
-      - name: Run shard m1-to-m7-suites
-        if: matrix.shard == 'm1-to-m7-suites'
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s failglob
-          pnpm exec vitest run --fileParallelism=false \
-            tests/integration/m1-*.test.ts \
-            tests/integration/m2-*.test.ts \
-            tests/integration/m3-*.test.ts \
-            tests/integration/m4-*.test.ts \
-            tests/integration/m5-*.test.ts \
-            tests/integration/m6-*.test.ts \
-            tests/integration/m7-*.test.ts
+          pnpm exec vitest run --fileParallelism=false ${{ matrix.files }}
 
   e2e:
     name: e2e

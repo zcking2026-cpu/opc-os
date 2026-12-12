@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
@@ -58,6 +59,7 @@ import {
   reviewQaFindingsIndependently,
   runAiBrowserQaSession,
   runAiBrowserQaSuite,
+  sanitizeTmpDirPaths,
   startEphemeralLoopbackMcpServer,
   toPortablePath,
   verifyObservedRouteMainContent,
@@ -5621,17 +5623,21 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
     ]);
 
+    const rawHostTmpArtifactPath = join(outDirUnresolved, 'leaked-trace-artifact.txt');
+    const fileUrlHostTmpArtifactPath = pathToFileURL(rawHostTmpArtifactPath).href;
     const sampleCalls: readonly RecordedMcpCallEntry[] = [
       {
         callId: 'call-shot-partial-1',
         toolName: 'mcp.qa_browser.browser_take_screenshot',
-        arguments: {},
+        arguments: {
+          outputFile: rawHostTmpArtifactPath,
+        },
         durationMs: 42,
         outerIsError: false,
         remoteIsError: false,
         rejectedByPolicy: false,
         thrownError: null,
-        outputText: '[image: image/png]',
+        outputText: `[image: image/png] saved=${rawHostTmpArtifactPath} url=${fileUrlHostTmpArtifactPath}`,
         capturedImageCount: 1,
       },
     ];
@@ -5687,7 +5693,8 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
 
       const unresolvedTracePath = join(outDirUnresolved, 'ai-browser-qa-partial-trace.json');
       expect(existsSync(unresolvedTracePath)).toBe(true);
-      const unresolvedTrace = JSON.parse(await readFile(unresolvedTracePath, 'utf8')) as {
+      const unresolvedTraceRaw = await readFile(unresolvedTracePath, 'utf8');
+      const unresolvedTrace = JSON.parse(unresolvedTraceRaw) as {
         readonly goalId: string;
         readonly spendMicroUsd: string;
         readonly billingUnresolved: boolean;
@@ -5709,6 +5716,22 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       ]);
       expect(unresolvedTrace.toolCalls).toHaveLength(1);
       expect(unresolvedTrace.toolCalls[0]?.callId).toBe('call-shot-partial-1');
+
+      // Persisted partial trace file must redact BOTH raw host tmpdir paths and file:/// tmpdir URLs (A3:F-003)
+      const normalizedHostTmp = tmpdir().replace(/[\\/]+$/, '');
+      const portableHostTmp = toPortablePath(normalizedHostTmp);
+      const fileUrlHostTmp = pathToFileURL(normalizedHostTmp).href.replace(/\/+$/, '');
+      expect(unresolvedTraceRaw).not.toContain(normalizedHostTmp);
+      expect(unresolvedTraceRaw).not.toContain(normalizedHostTmp.replaceAll('\\', '\\\\'));
+      expect(unresolvedTraceRaw).not.toContain(portableHostTmp);
+      expect(unresolvedTraceRaw).not.toContain(fileUrlHostTmp);
+      expect(unresolvedTraceRaw).not.toContain(fileUrlHostTmp.toLowerCase());
+      expect(unresolvedTrace.toolCalls[0]?.outputText).toContain('saved=<TMPDIR>');
+      expect(unresolvedTrace.toolCalls[0]?.outputText).toContain('url=<TMPDIR>/');
+      expect(unresolvedTrace.toolCalls[0]?.outputText).toContain('leaked-trace-artifact.txt');
+      expect(String(unresolvedTrace.toolCalls[0]?.arguments['outputFile'] ?? '')).toMatch(
+        /^<TMPDIR>[/\\].*leaked-trace-artifact\.txt$/,
+      );
 
       // 2. spendCapExceeded triggers post-harness -> flushes PNG & writes partial trace BEFORE throwing
       const spendCapShotPath = join(outDirSpendCap, 'ai-qa-screenshots', 'qa-shot-01-cap.png');
@@ -5785,6 +5808,49 @@ describe('AI Browser QA Security, Proxy & Live Metering Controls (Unit)', () => 
       await rm(outDirUnresolved, { recursive: true, force: true }).catch(() => undefined);
       await rm(outDirSpendCap, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  it('redacts raw and percent-encoded file:/// tmpdir URLs with spaces across Windows and POSIX roots while preserving relative screenshot paths (A3:F-003)', () => {
+    const winTmpRoot = 'C:\\Users\\Test User\\Temp';
+    const winSample = [
+      'raw=C:\\Users\\Test User\\Temp\\opc-qa-1\\trace.json',
+      'portable=C:/Users/Test User/Temp/opc-qa-1/trace.json',
+      'urlUpper=file:///C:/Users/Test%20User/Temp/opc-qa-1/trace.json',
+      'urlLower=file:///c:/Users/Test%20User/Temp/opc-qa-1/trace.json',
+      'urlDirSlash=file:///C:/Users/Test%20User/Temp/',
+      'urlDirBare=file:///C:/Users/Test%20User/Temp',
+      'sibling=file:///C:/Users/Test%20User/Temp-other/keep.json',
+      'rel=ai-qa-screenshots/qa-shot-01-partial.png',
+    ].join('\n');
+
+    const sanitizedWin = sanitizeTmpDirPaths(winSample, winTmpRoot);
+    expect(sanitizedWin).toContain('raw=<TMPDIR>\\opc-qa-1\\trace.json');
+    expect(sanitizedWin).toContain('portable=<TMPDIR>/opc-qa-1/trace.json');
+    expect(sanitizedWin).toContain('urlUpper=<TMPDIR>/opc-qa-1/trace.json');
+    expect(sanitizedWin).toContain('urlLower=<TMPDIR>/opc-qa-1/trace.json');
+    expect(sanitizedWin).toContain('urlDirSlash=<TMPDIR>');
+    expect(sanitizedWin).toContain('urlDirBare=<TMPDIR>');
+    expect(sanitizedWin).not.toContain('file:///C:/Users/Test%20User/Temp/');
+    expect(sanitizedWin).not.toContain('file:///c:/Users/Test%20User/Temp/');
+    expect(sanitizedWin).not.toContain('C:\\Users\\Test User\\Temp\\');
+    expect(sanitizedWin).toContain('sibling=file:///C:/Users/Test%20User/Temp-other/keep.json');
+    expect(sanitizedWin).toContain('rel=ai-qa-screenshots/qa-shot-01-partial.png');
+
+    const posixTmpRoot = '/var/folders/ab/My Temp Dir/T';
+    const posixSample = [
+      'raw=/var/folders/ab/My Temp Dir/T/opc-qa-2/trace.json',
+      'url=file:///var/folders/ab/My%20Temp%20Dir/T/opc-qa-2/trace.json',
+      'urlDir=file:///var/folders/ab/My%20Temp%20Dir/T/',
+      'rel=ai-qa-screenshots/qa-shot-02-partial.png',
+    ].join('\n');
+
+    const sanitizedPosix = sanitizeTmpDirPaths(posixSample, posixTmpRoot);
+    expect(sanitizedPosix).toContain('raw=<TMPDIR>/opc-qa-2/trace.json');
+    expect(sanitizedPosix).toContain('url=<TMPDIR>/opc-qa-2/trace.json');
+    expect(sanitizedPosix).toContain('urlDir=<TMPDIR>');
+    expect(sanitizedPosix).not.toContain('file:///var/folders/ab/My%20Temp%20Dir/T');
+    expect(sanitizedPosix).not.toContain('/var/folders/ab/My Temp Dir/T/');
+    expect(sanitizedPosix).toContain('rel=ai-qa-screenshots/qa-shot-02-partial.png');
   });
 
   it('rejects malformed trailing route segments & entity-omitting claims while preserving valid aliases and Ops subtabs (Part B Session 2 F-001)', () => {

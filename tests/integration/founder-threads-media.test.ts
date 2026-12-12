@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import { OpcServerBackgroundRuntime } from '../../apps/server/src/background-runtime.js';
 import {
@@ -310,6 +310,29 @@ describe('Phase A: Per-Task Persistent Threads, Multimodal Media Upload/Playback
         );
         expect(rangeRes.rawPayload.byteLength).toBe(16);
 
+        // Unsatisfiable & malformed Range headers return 416 with Content-Range: bytes */<totalSize>
+        const unsatisfiableRangeRes = await app.inject({
+          method: 'GET',
+          url: ticketBody.url,
+          headers: {
+            range: `bytes=${TINY_PNG_BYTES.byteLength + 10}-${TINY_PNG_BYTES.byteLength + 20}`,
+          },
+        });
+        expect(unsatisfiableRangeRes.statusCode).toBe(416);
+        expect(unsatisfiableRangeRes.headers['content-range']).toBe(
+          `bytes */${TINY_PNG_BYTES.byteLength}`,
+        );
+
+        const malformedRangeRes = await app.inject({
+          method: 'GET',
+          url: ticketBody.url,
+          headers: { range: 'bytes=abc-def' },
+        });
+        expect(malformedRangeRes.statusCode).toBe(416);
+        expect(malformedRangeRes.headers['content-range']).toBe(
+          `bytes */${TINY_PNG_BYTES.byteLength}`,
+        );
+
         // SVG content forces Content-Disposition: attachment
         const svgDownloadRes = await app.inject({
           method: 'GET',
@@ -365,7 +388,24 @@ describe('Phase A: Per-Task Persistent Threads, Multimodal Media Upload/Playback
           secondHuman.result.principalId,
         ]);
         const revokedTicketRes = await app.inject({ method: 'GET', url: charlieTicket.url });
-        expect([401, 403, 404]).toContain(revokedTicketRes.statusCode);
+        expect(revokedTicketRes.statusCode).toBe(401);
+
+        // Expired stream-ticket is rejected with 401 UNAUTHORIZED
+        const expiredTicketTargetMs = Date.now() + 6 * 60 * 1000;
+        const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(expiredTicketTargetMs);
+        let expiredTicketRes;
+        try {
+          expiredTicketRes = await app.inject({ method: 'GET', url: ticketBody.url });
+        } finally {
+          dateNowSpy.mockRestore();
+        }
+        expect(expiredTicketRes.statusCode).toBe(401);
+        expect(expiredTicketRes.json()).toMatchObject({
+          error: {
+            code: 'UNAUTHORIZED',
+            message: expect.stringMatching(/expired/i),
+          },
+        });
 
         // 7. Threaded multimodal chat -> passes image_url contentParts, persists turns, replays idempotently, rejects digest conflict
         const chatReqId = randomUUID();
