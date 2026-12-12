@@ -609,3 +609,131 @@ describe('SandboxedCodingRuntimeAdapter & ManagedMcpGateway revocation', () => {
     }
   });
 });
+
+describe('SandboxedCodingRuntimeAdapter fast stub-runner negative security guards', () => {
+  it('rejects host/bridge networkMode, OPC_MODEL_API_KEY in req.env, and non-allowlisted env keys, and leaks zero host process.env secrets into stub req.env', async () => {
+    const capturedRequests: Array<Parameters<SandboxRunnerPort['run']>[0]> = [];
+    const stubRunner: SandboxRunnerPort = {
+      run: vi.fn(async (req) => {
+        capturedRequests.push(req);
+        const taskJson = JSON.parse(String(req.inputFiles?.['task.json'] ?? '{}')) as {
+          readonly clientRequestKey?: string;
+        };
+        return {
+          runId: req.runId,
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          timedOut: false,
+          durationMs: 1,
+          outputs: {
+            'receipt.json': JSON.stringify({
+              status: 'completed',
+              clientRequestKey: taskJson.clientRequestKey ?? 'unknown',
+              summary: 'stub-ok',
+            }),
+          },
+        };
+      }),
+    };
+
+    const adapter = new SandboxedCodingRuntimeAdapter({
+      sandboxRunner: stubRunner,
+      // Explicitly include OPC_MODEL_API_KEY in allowedEnvKeys to prove the secret denylist
+      // overrides the allowlist rather than being masked by an allowlist rejection.
+      allowedEnvKeys: ['PUBLIC_FLAG', 'OPC_MODEL_API_KEY'],
+    });
+
+    // 1. Reject smuggled networkMode: 'host' and 'bridge' fail-closed before invoking runner
+    for (const badNetworkMode of ['host', 'bridge']) {
+      await expect(
+        adapter.runTask({
+          taskId: `net-${badNetworkMode}`,
+          workspacePath: '/workspace',
+          prompt: 'noop',
+          networkMode: badNetworkMode,
+        } as unknown as Parameters<SandboxedCodingRuntimeAdapter['runTask']>[0]),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'FORBIDDEN',
+        message: expect.stringMatching(/strictly enforces networkMode="none"/),
+      });
+    }
+
+    // 2. Reject OPC_MODEL_API_KEY via secret denylist even though it is present in allowedEnvKeys
+    await expect(
+      adapter.runTask({
+        taskId: 'blocked-opc-model-key',
+        workspacePath: '/workspace',
+        prompt: 'noop',
+        env: { OPC_MODEL_API_KEY: 'sk-must-never-pass' },
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'FORBIDDEN',
+      message: expect.stringMatching(
+        /^Refusing secret-like environment variable in coding sandbox: OPC_MODEL_API_KEY$/,
+      ),
+    });
+
+    // 3. Reject non-allowlisted key specifically via allowlist guard
+    await expect(
+      adapter.runTask({
+        taskId: 'blocked-non-allowlist-key',
+        workspacePath: '/workspace',
+        prompt: 'noop',
+        env: { PUBLIC_FLAG: 'ok', UNLISTED_VAR: 'nope' },
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'FORBIDDEN',
+      message: expect.stringMatching(
+        /^Environment variable "UNLISTED_VAR" is not permitted by coding sandbox allowlist$/,
+      ),
+    });
+
+    expect(stubRunner.run).not.toHaveBeenCalled();
+
+    // 4. Prove zero host process.env secrets leak into stub req.env
+    const canaryKeys = [
+      'OPENAI_API_KEY',
+      'OPC_MODEL_API_KEY',
+      'DATABASE_URL',
+      'OPC_API_TOKEN',
+      'AWS_SECRET_ACCESS_KEY',
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const key of canaryKeys) {
+      saved.set(key, process.env[key]);
+      process.env[key] = `host-canary-${key}`;
+    }
+
+    try {
+      const res = await adapter.runTask({
+        taskId: 'clean-stub-env',
+        workspacePath: '/workspace',
+        prompt: 'allowlisted env only',
+        env: { PUBLIC_FLAG: 'safe-123' },
+        metadata: { client_request_key: 'stub-clean-key-1' },
+      });
+      expect(res.status).toBe('completed');
+      expect(capturedRequests).toHaveLength(1);
+      const sentReq = capturedRequests[0]!;
+      expect(sentReq.networkMode).toBe('none');
+      expect(sentReq.env).toEqual({ PUBLIC_FLAG: 'safe-123' });
+      const serializedEnv = JSON.stringify(sentReq.env ?? {});
+      for (const secretKey of canaryKeys) {
+        expect(sentReq.env?.[secretKey]).toBeUndefined();
+        expect(serializedEnv).not.toContain(`host-canary-${secretKey}`);
+      }
+    } finally {
+      for (const [key, prev] of saved.entries()) {
+        if (prev === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = prev;
+        }
+      }
+    }
+  });
+});

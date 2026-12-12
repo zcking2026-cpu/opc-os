@@ -9,6 +9,8 @@ dist/
 # Test & coverage
 coverage/
 .vitest/
+test-results/
+playwright-report/
 
 # Environment & local secrets
 .env
@@ -23,3 +25,7 @@ Thumbs.db
 
 # SDD scratch artifacts
 .superpowers/
+
+# Local runtime artifacts & managed browser profiles
+.opc-artifacts/
+.opc-browser-profiles/

@@ -23,6 +23,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -465,25 +466,6 @@ function reviveInventoryHealthReport(
       ),
     },
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 interface ParsedAssetRef {
@@ -2596,6 +2578,15 @@ export async function transitionTechDebtItem(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'tech_debt_item',
+          targetId: validTechDebtId,
+          metadata: {
+            action: 'transition_tech_debt_item',
+            techDebtId: validTechDebtId,
+            nextStatus,
+          },
+        },
         payload: {
           action: 'transition_tech_debt_item',
           techDebtId: validTechDebtId,
@@ -3240,6 +3231,15 @@ export async function executeControlledAssetRetirement(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'asset_retirement_record',
+          targetId: requestedRetirementId ?? parsedRef.normalizedRef,
+          metadata: {
+            action: 'execute_controlled_asset_retirement',
+            assetRef: parsedRef.normalizedRef,
+            assetKind,
+          },
+        },
         payload: {
           action: 'execute_controlled_asset_retirement',
           retirementId: requestedRetirementId,
@@ -3540,6 +3540,16 @@ export async function restorePriorAssetVersion(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'asset_retirement_record',
+          targetId: requestedRetirementId ?? parsedAssetRef.normalizedRef,
+          metadata: {
+            action: 'restore_prior_asset_version',
+            assetRef: parsedAssetRef.normalizedRef,
+            priorRef: parsedPriorRef.normalizedRef,
+            approvedReplacementReleaseRef: normalizedReplacement,
+          },
+        },
         payload: {
           action: 'restore_prior_asset_version',
           retirementId: requestedRetirementId,

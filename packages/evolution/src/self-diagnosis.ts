@@ -22,6 +22,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -920,25 +921,6 @@ async function collectNestedCompanyContext(
       nestedCompanyIds,
     },
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 // ============================================================================
@@ -2848,6 +2830,14 @@ export async function registerSystemScopeBaseline(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'system_scope_baseline',
+          targetId: scopeRef,
+          metadata: {
+            action: 'register_system_scope_baseline',
+            scopeRef,
+          },
+        },
         payload: {
           action: 'register_system_scope_baseline',
           scopeRef,

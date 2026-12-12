@@ -85,6 +85,9 @@ export interface TaskStepDto {
   readonly assignedPrincipalId: string | null;
   readonly envelopeId: string | null;
   readonly version: number;
+  readonly planVersion?: number;
+  readonly inActivePlan?: boolean;
+  readonly blockedReason?: string | null;
 }
 
 export interface TaskDto {
@@ -94,13 +97,32 @@ export interface TaskDto {
   readonly createdByPrincipalId: string;
   readonly title: string;
   readonly goal: string;
+  readonly acceptanceCriteria?: readonly string[];
   readonly status: string;
   readonly priority: number;
   readonly version: number;
+  readonly planVersion?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+  readonly blockedReason?: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
   readonly steps: readonly TaskStepDto[];
+}
+
+export interface TaskDetailDto extends TaskDto {
+  readonly acceptanceCriteria: readonly string[];
+}
+
+export interface RecentTaskDto {
+  readonly taskId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly priority: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly completedAt: string | null;
 }
 
 export interface OverviewDto {
@@ -125,7 +147,48 @@ export interface OverviewDto {
     readonly envelopes: readonly EnvelopeDto[];
   };
   readonly tasks: readonly TaskDto[];
+  readonly recentTasks?: readonly RecentTaskDto[];
   readonly pendingApprovalsCount: number;
+}
+
+export interface ConfiguredModelCatalogItemDto {
+  readonly modelId: string;
+  readonly displayName: string;
+  readonly providerId: string;
+  readonly maxContextTokens: number;
+  readonly maxOutputTokens: number;
+  readonly supportsStreaming: boolean;
+  readonly supportsToolCalls: boolean;
+  readonly supportsJsonMode: boolean;
+  readonly inputMicroUsdPerMillion: string;
+  readonly outputMicroUsdPerMillion: string;
+  readonly supportedTiers: readonly string[];
+  readonly qualityScore: number;
+  readonly expectedLatencyMs: number;
+  readonly expectedModelCostMicroUsd: string;
+  readonly isDefault: boolean;
+}
+
+export interface ModelCatalogDto {
+  readonly configured: boolean;
+  readonly providerId: string | null;
+  readonly defaultModelId: string | null;
+  readonly models: readonly ConfiguredModelCatalogItemDto[];
+}
+
+export interface ApprovalBusinessPreviewFieldDto {
+  readonly label: string;
+  readonly value: string;
+  readonly multiline?: boolean;
+}
+
+export interface ApprovalBusinessPreviewDto {
+  readonly kind: 'file_diff' | 'email' | 'publish' | 'payment' | 'generic';
+  readonly title: string;
+  readonly summary: string;
+  readonly fields: readonly ApprovalBusinessPreviewFieldDto[];
+  readonly incomplete?: boolean;
+  readonly missingTerms?: readonly string[];
 }
 
 export interface PendingApprovalDto {
@@ -146,6 +209,600 @@ export interface PendingApprovalDto {
   readonly status: 'PENDING';
   readonly expiresAt: string;
   readonly createdAt: string;
+  readonly businessSummary?: string;
+  readonly businessPreview?: ApprovalBusinessPreviewDto | null;
+  readonly reviewRef?: string;
+}
+
+export type ApprovalHistoryCategory = 'action' | 'verification' | 'clarification';
+
+export interface ApprovalHistoryItemDto {
+  readonly id: string;
+  readonly category: ApprovalHistoryCategory;
+  readonly taskId: string;
+  readonly taskTitle: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly decisionOutcome:
+    | 'APPROVED'
+    | 'REVOKED'
+    | 'EXPIRED_UNAPPROVED'
+    | 'PASS'
+    | 'RETRY'
+    | 'FAIL'
+    | 'ANSWERED'
+    | 'CANCELLED'
+    | 'EXPIRED';
+  readonly effectiveLifecycleStatus: string;
+  readonly actorPrincipalId: string | null;
+  readonly actorName: string | null;
+  readonly decidedAt: string | null;
+  readonly recordedAt: string;
+  readonly notes: string | null;
+  readonly approvedAt?: string | null;
+  readonly approverName?: string | null;
+  readonly estimatedCostMicroUsd?: string | null;
+  readonly capabilityRef?: string | null;
+  readonly targetRef?: string | null;
+}
+
+export interface ApprovalHistoryResponseDto {
+  readonly items: readonly ApprovalHistoryItemDto[];
+  readonly counts: {
+    readonly action: number;
+    readonly verification: number;
+    readonly clarification: number;
+    readonly total: number;
+  };
+}
+
+export interface SessionIdentityDto {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly principalName: string;
+  readonly kind: 'human' | 'agent' | 'service';
+  readonly canUseFounderDesk: boolean;
+}
+
+export type StepReviewStatus =
+  | 'NONE'
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'NEEDS_REWORK'
+  | 'FAILED';
+
+export interface MediaAttachmentPublicDto {
+  readonly attachmentId: string;
+  readonly filename: string;
+  readonly mediaKind: 'image' | 'video' | 'audio' | 'document' | 'other';
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly direction: 'input' | 'output';
+  readonly summary: string | null;
+  readonly threadId: string | null;
+  readonly taskId: string | null;
+  readonly stepId: string | null;
+  readonly createdAtIso: string;
+}
+
+export interface OpenClarificationDto {
+  readonly clarificationId: string;
+  readonly taskId: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly planVersion: number;
+  readonly question: string;
+  readonly rationale: string;
+  readonly options: readonly string[];
+  readonly requiredMaterials: readonly string[];
+  readonly resumeHint: string;
+  readonly createdAtIso: string;
+}
+
+export interface DeliverableSourceDto {
+  readonly kind: 'attachment' | 'memory' | 'execution_rag' | 'upstream_step';
+  readonly id: string;
+  readonly title: string;
+  readonly sourceRef?: string | null;
+  readonly version?: number | null;
+  readonly timestampIso?: string | null;
+  readonly excerptSummary?: string | null;
+}
+
+export interface AcceptanceCheckDto {
+  readonly criterion: string;
+  readonly status: 'AUTO_PASSED' | 'NEEDS_USER_REVIEW' | 'FAILED';
+  readonly detail: string;
+}
+
+export interface StepDiagnosticsDrawerDto {
+  readonly executorRole: string | null;
+  readonly selectionReason: string;
+  readonly strategySummary: string | null;
+  readonly ragStatus: string | null;
+  readonly stepId: string;
+  readonly epoch: number;
+  readonly artifactId: string | null;
+}
+
+export interface TaskStatusNarrativeDto {
+  readonly completedSummary: string;
+  readonly blockedSummary: string | null;
+  readonly nextSummary: string;
+}
+
+export interface SupersededStepSummaryDto {
+  readonly stepId: string;
+  readonly title: string;
+  readonly planVersion: number;
+  readonly status: string;
+}
+
+export interface TaskDeliverableStepUserDto {
+  readonly stepId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly reviewStatus: StepReviewStatus;
+  readonly resultId: string | null;
+  readonly canRetry: boolean;
+  readonly retriesExhausted: boolean;
+  readonly summary: string | null;
+  readonly deliverableText: string | null;
+  readonly deliverableTruncated: boolean;
+  readonly deliverableUnavailableReason: string | null;
+  readonly submittedAtIso: string | null;
+  readonly verifiedAtIso?: string | null;
+  readonly verificationVerdict?: string | null;
+  readonly verificationNotes?: string | null;
+  readonly mediaDeliverables?: readonly MediaAttachmentPublicDto[];
+  readonly planVersion?: number;
+  readonly blockedCode?: string | null;
+  readonly blockedNextAction?: string | null;
+  readonly actualCostUsdFormatted?: string | null;
+  readonly sources?: readonly DeliverableSourceDto[];
+  readonly acceptanceChecks?: readonly AcceptanceCheckDto[];
+  readonly limitations?: readonly string[];
+  readonly diagnostics?: StepDiagnosticsDrawerDto | null;
+}
+
+export interface TaskDeliverablesUserDto {
+  readonly audience: 'user';
+  readonly taskId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly status: string;
+  readonly version: number;
+  readonly businessStatus: string;
+  readonly waitingReason: string | null;
+  readonly canCompleteTask: boolean;
+  readonly hasFailedSteps: boolean;
+  readonly steps: readonly TaskDeliverableStepUserDto[];
+  readonly inputAttachments?: readonly MediaAttachmentPublicDto[];
+  readonly planVersion?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+  readonly blockedReason?: string | null;
+  readonly actualCostUsdFormatted?: string | null;
+  readonly statusNarrative?: TaskStatusNarrativeDto | null;
+  readonly openClarifications?: readonly OpenClarificationDto[];
+  readonly supersededSteps?: readonly SupersededStepSummaryDto[];
+}
+
+export interface StepModelUsageDto {
+  readonly modelName: string;
+  readonly inputTokens: string;
+  readonly outputTokens: string;
+  readonly costMicroUsd: string;
+}
+
+export interface TaskDeliverableStepOpsDto extends TaskDeliverableStepUserDto {
+  readonly stepKey: string;
+  readonly executionTier: string;
+  readonly epoch: number;
+  readonly retryCount: number;
+  readonly maxRetries: number;
+  readonly verdict: string | null;
+  readonly artifactId: string | null;
+  readonly contentHash: string | null;
+  readonly storageRef: string | null;
+  readonly byteLength: string | null;
+  readonly usageByModel: readonly StepModelUsageDto[];
+}
+
+export interface TaskDeliverablesOpsDto
+  extends Omit<TaskDeliverablesUserDto, 'audience' | 'steps'> {
+  readonly audience: 'ops';
+  readonly totalCostMicroUsd: string;
+  readonly steps: readonly TaskDeliverableStepOpsDto[];
+}
+
+export type ProposalIntensity = 'light' | 'standard' | 'deep';
+
+export interface FounderProposalStepInput {
+  readonly title: string;
+  readonly intensity?: ProposalIntensity;
+  readonly dependsOnStepIndexes?: readonly number[];
+}
+
+export interface NormalizeFounderProposalInput {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName?: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly FounderProposalStepInput[];
+}
+
+export interface NormalizedFounderProposalStepDto {
+  readonly stepKey: string;
+  readonly title: string;
+  readonly intensity: ProposalIntensity;
+  readonly executionTier: 'T1' | 'T2' | 'T3';
+  readonly dependsOnStepIndexes: readonly number[];
+  readonly dependsOnStepKeys: readonly string[];
+}
+
+export interface NormalizedFounderProposalDto {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName: string | null;
+  readonly orgId: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly NormalizedFounderProposalStepDto[];
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+}
+
+export interface FounderDeskChatMessageDto {
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+}
+
+export interface FounderDeskReferencedTaskDto {
+  readonly taskId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly summary: string | null;
+  readonly reviewStatus: string;
+}
+
+export interface PublicProposalStepDto {
+  readonly title: string;
+  readonly intensity: ProposalIntensity;
+  readonly dependsOnStepIndexes: readonly number[];
+}
+
+export interface PublicProposalDto {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly PublicProposalStepDto[];
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+}
+
+export interface PublicDispatchSnapshotDto {
+  readonly dispatchRef: string;
+  readonly proposalId: string;
+  readonly phase: 'PREPARED' | 'CREATED' | 'BOUND' | 'DISPATCHED' | 'FAILED';
+  readonly taskId: string | null;
+  readonly taskThreadId: string | null;
+  readonly taskStatus: string | null;
+  readonly taskBusinessStatus: string | null;
+  readonly publicProposal: PublicProposalDto;
+  readonly attachmentIds: readonly string[];
+  readonly lastPublicError: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface FounderThreadSummaryDto {
+  readonly threadId: string;
+  readonly kind: 'inbox' | 'task';
+  readonly taskId: string | null;
+  readonly title: string;
+  readonly messageCount: number;
+  readonly attachmentCount: number;
+  readonly lastMessagePreview: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface FounderTaskThreadItemDto {
+  readonly taskId: string;
+  readonly threadId: string | null;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly needsReview: boolean;
+  readonly messageCount: number;
+  readonly attachmentCount: number;
+  readonly lastMessagePreview: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface ListFounderThreadsResponseDto {
+  readonly inboxThread: FounderThreadSummaryDto;
+  readonly taskThreads: readonly FounderTaskThreadItemDto[];
+  readonly totalTasks: number;
+  readonly hasMore: boolean;
+}
+
+export type FounderDeskChatMode =
+  | 'clarify'
+  | 'proposal'
+  | 'status_answer'
+  | 'qa'
+  | 'plan_revision'
+  | 'clarification_answered'
+  | 'approval_guidance'
+  | 'task_control';
+
+export interface PlanRevisionAddStepDto {
+  readonly title: string;
+  readonly intensity?: ProposalIntensity;
+  readonly dependsOnStepIndexes?: readonly number[];
+  readonly dimensions?: readonly string[];
+}
+
+export interface PlanRevisionProposalDto {
+  readonly revisionId?: string;
+  readonly targetTaskId?: string;
+  readonly baseTaskVersion?: number;
+  readonly basePlanVersion?: number;
+  readonly summary: string;
+  readonly impactSummary: string;
+  readonly newGoal?: string | null;
+  readonly newAcceptanceCriteria?: readonly string[];
+  readonly reuseStepKeys: readonly string[];
+  readonly cancelStepKeys: readonly string[];
+  readonly supersedeStepKeys?: readonly string[];
+  readonly addSteps: readonly PlanRevisionAddStepDto[];
+  readonly willInvalidateApprovals?: boolean;
+  readonly addedDimensions?: readonly string[];
+}
+
+export interface CapabilityBlockerDto {
+  readonly capability: string;
+  readonly reason: string;
+  readonly alternative?: string;
+  readonly alternatives?: readonly string[];
+}
+
+export interface TaskControlSuggestionDto {
+  readonly action: 'pause' | 'resume' | 'cancel';
+  readonly reason: string;
+}
+
+export interface FounderThreadMessageDto {
+  readonly messageId: string;
+  readonly seqNo: number;
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+  readonly createdAtIso: string;
+  readonly mode?: FounderDeskChatMode;
+  readonly followUpQuestions?: readonly string[];
+  readonly proposalId?: string;
+  readonly proposal?: PublicProposalDto;
+  readonly dispatch?: PublicDispatchSnapshotDto;
+  readonly seeded?: boolean;
+  readonly referencedTasks?: readonly FounderDeskReferencedTaskDto[];
+  readonly degraded?: boolean;
+  readonly focusTaskId?: string;
+  readonly focusStepId?: string;
+  readonly focusStepTitle?: string;
+  readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+  readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
+  readonly clarificationAnsweredId?: string | null;
+  readonly attachments: readonly MediaAttachmentPublicDto[];
+}
+
+export interface ThreadMessagesResponseDto {
+  readonly thread: FounderThreadSummaryDto;
+  readonly taskStatus: string | null;
+  readonly taskBusinessStatus: string | null;
+  readonly messages: readonly FounderThreadMessageDto[];
+  readonly threadAttachments: readonly MediaAttachmentPublicDto[];
+}
+
+export interface MediaStreamTicketDto {
+  readonly ticket: string;
+  readonly url: string;
+  readonly downloadUrl: string;
+  readonly expiresAtIso: string;
+}
+
+export interface DispatchProposalInThreadInput {
+  readonly sourceMessageId: string;
+  readonly proposalId: string;
+  readonly draft: PublicProposalDto;
+  readonly attachmentIds?: readonly string[];
+}
+
+export interface DispatchProposalInThreadResponseDto {
+  readonly dispatch: PublicDispatchSnapshotDto;
+  readonly taskId: string;
+  readonly taskThreadId: string;
+  readonly taskStatus: string;
+  readonly taskVersion: number;
+}
+
+export interface SendFounderDeskChatInput {
+  readonly requestId: string;
+  readonly messages: readonly FounderDeskChatMessageDto[];
+  readonly preferredIntensity?: ProposalIntensity | undefined;
+  readonly focusTaskId?: string | undefined;
+  readonly focusStepId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly attachmentIds?: readonly string[] | undefined;
+  readonly answerClarificationId?: string | undefined;
+}
+
+export interface FounderDeskChatResponseDto {
+  readonly requestId: string;
+  readonly mode: FounderDeskChatMode;
+  readonly reply: string;
+  readonly followUpQuestions: readonly string[];
+  readonly proposal: NormalizedFounderProposalDto | null;
+  readonly referencedTasks: readonly FounderDeskReferencedTaskDto[];
+  readonly degraded: boolean;
+  readonly degradedReason: string | null;
+  readonly threadId?: string;
+  readonly userMessageId?: string;
+  readonly assistantMessageId?: string;
+  readonly userAttachments?: readonly MediaAttachmentPublicDto[];
+  readonly publicProposal?: PublicProposalDto | null;
+  readonly proposalId?: string;
+  readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+  readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
+  readonly clarificationAnsweredId?: string | null;
+}
+
+export interface ReplanTaskInDeskInput {
+  readonly revisionId?: string;
+  readonly expectedVersion: number;
+  readonly expectedPlanVersion: number;
+  readonly changeSummary: string;
+  readonly newGoal?: string | null;
+  readonly newAcceptanceCriteria?: readonly string[];
+  readonly reuseStepKeys?: readonly string[];
+  readonly cancelStepKeys?: readonly string[];
+  readonly supersedeStepKeys?: readonly string[];
+  readonly addSteps?: readonly PlanRevisionAddStepDto[];
+  readonly invalidateAllPendingApprovals?: boolean;
+  readonly idempotencyKey?: string;
+}
+
+export interface ReplanTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly planVersion: number;
+  readonly status?: string;
+  readonly reusedStepKeys?: readonly string[];
+  readonly cancelledStepKeys?: readonly string[];
+  readonly addedStepKeys?: readonly string[];
+  readonly invalidatedApprovalIds?: readonly string[];
+  readonly summary?: string;
+}
+
+export interface PauseTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly reason?: string;
+  readonly idempotencyKey?: string;
+}
+
+export interface PauseTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+}
+
+export interface ResumeTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly idempotencyKey?: string;
+}
+
+export interface ResumeTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly paused?: boolean;
+}
+
+export type CancelExternalActionItemDto =
+  | string
+  | {
+      readonly actionIntentId?: string;
+      readonly capabilityRef?: string;
+      readonly targetRef?: string;
+      readonly status?: string;
+      readonly summary?: string;
+    };
+
+export interface CancelTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly reason?: string;
+  readonly idempotencyKey?: string;
+}
+
+export interface CancelTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly status?: string;
+  readonly cancelledStepKeys?: readonly string[];
+  readonly alreadyCompletedStepKeys?: readonly string[];
+  readonly confirmedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly committedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly unresolvedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly invalidatedApprovalIds?: readonly string[];
+}
+
+export interface AnswerClarificationInput {
+  readonly answerText: string;
+  readonly attachmentIds?: readonly string[];
+  readonly idempotencyKey?: string;
+}
+
+export interface AnswerClarificationResponseDto {
+  readonly clarificationId: string;
+  readonly taskId?: string;
+  readonly stepId?: string;
+  readonly status?: string;
+  readonly resumed?: boolean;
+}
+
+export interface CreateTaskStepPayload {
+  readonly stepKey: string;
+  readonly title?: string;
+  readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+  readonly capabilityRef?: string;
+  readonly input?: Record<string, unknown>;
+  readonly dependsOnStepKeys?: readonly string[];
+}
+
+export type CreateTaskApiInput =
+  | {
+      readonly title: string;
+      readonly goal: string;
+      readonly stepKey: string;
+      readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+      readonly capabilityRef?: string;
+      readonly input?: Record<string, unknown>;
+      readonly acceptanceCriteria?: readonly string[];
+      readonly orgId?: string | null;
+      readonly requireStrictT0?: boolean;
+      readonly idempotencyKey?: string;
+    }
+  | {
+      readonly title: string;
+      readonly goal: string;
+      readonly acceptanceCriteria?: readonly string[];
+      readonly orgId?: string | null;
+      readonly requireStrictT0?: boolean;
+      readonly idempotencyKey?: string;
+      readonly steps: readonly CreateTaskStepPayload[];
+    };
+
+export interface CreateTaskResponseDto {
+  readonly taskId: string;
+  readonly version: number;
+  readonly status: string;
+}
+
+export interface TransitionTaskResponseDto {
+  readonly taskId: string;
+  readonly status: string;
+  readonly version: number;
 }
 
 export interface OutboxEventDto {
@@ -425,6 +1082,16 @@ export async function fetchOverview(token: string, signal?: AbortSignal): Promis
   });
 }
 
+export async function fetchModelCatalog(
+  token: string,
+  signal?: AbortSignal,
+): Promise<ModelCatalogDto> {
+  return await requestJson<ModelCatalogDto>('/api/models', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
 export async function fetchPendingApprovals(
   token: string,
   signal?: AbortSignal,
@@ -438,6 +1105,33 @@ export async function fetchPendingApprovals(
     },
   );
   return data.approvals;
+}
+
+export async function fetchApprovalHistoryApi(
+  token: string,
+  opts?: {
+    readonly category?: 'all' | ApprovalHistoryCategory;
+    readonly limit?: number;
+    readonly taskId?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ApprovalHistoryResponseDto> {
+  const params = new URLSearchParams();
+  if (opts?.category !== undefined) {
+    params.set('category', opts.category);
+  }
+  if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+    params.set('limit', String(Math.max(1, Math.trunc(opts.limit))));
+  }
+  if (opts?.taskId !== undefined && opts.taskId.trim().length > 0) {
+    params.set('taskId', opts.taskId.trim());
+  }
+  const query = params.toString();
+  const path = query.length > 0 ? `/api/approvals/history?${query}` : '/api/approvals/history';
+  return await requestJson<ApprovalHistoryResponseDto>(path, token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
 }
 
 export function parseSseFrames(rawText: string): OutboxEventDto[] {
@@ -498,6 +1192,600 @@ export async function fetchRecentEvents(
   return parseSseFrames(text);
 }
 
+/**
+ * Maps technical API/network errors to calm, redacted Chinese business messages
+ * for User View (never exposing raw error codes, stack traces, or JSON details).
+ */
+export function formatUserFacingError(err: unknown): string {
+  if (err instanceof OpcApiError) {
+    if (err.status === 401 || err.code === 'UNAUTHORIZED') {
+      return '登录凭据已失效或未授权，请重新连接。';
+    }
+    if (err.status === 403 || err.code === 'FORBIDDEN') {
+      return '当前账号暂无执行该操作的权限。';
+    }
+    if (
+      err.status === 404 ||
+      err.code === 'NOT_FOUND' ||
+      err.code === 'NOT_FOUND_OR_FORBIDDEN'
+    ) {
+      return '未找到对应内容，可能已更新或无权查看。';
+    }
+    if (err.code === 'COMPANY_STOPPED') {
+      return '公司当前处于暂停状态，恢复运行后可继续操作。';
+    }
+    if (err.code === 'CONFLICT_CAS') {
+      return '最新状态已发生变化，请刷新后查看最新内容再操作。';
+    }
+    if (err.code === 'IDEMPOTENCY_CONFLICT') {
+      return '该操作已提交或存在状态冲突，请刷新后核对最新进度。';
+    }
+    if (err.code === 'INVALID_STATE_TRANSITION') {
+      return '当前任务状态暂不支持该操作，请刷新后查看最新进展。';
+    }
+    if (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE' || err.code === 'FILE_TOO_LARGE') {
+      return '上传文件超出大小限制，请压缩或精简后再试。';
+    }
+    if (err.status === 415 || err.code === 'UNSUPPORTED_MEDIA_TYPE') {
+      return '暂不支持该文件格式，请更换为常见图片、音视频或文档格式。';
+    }
+    if (err.status === 400 || err.code === 'VALIDATION_ERROR') {
+      return '填写的内容格式不完整或存在冲突，请检查后重试。';
+    }
+    if (
+      err.status === 429 ||
+      err.code === 'QUOTA_EXCEEDED' ||
+      err.code === 'RESOURCE_BUSY' ||
+      err.code === 'BUDGET_EXCEEDED'
+    ) {
+      return '当前处理资源较繁忙或额度不足，请稍后再试。';
+    }
+    return '服务暂时繁忙或处理未完成，请稍后重试。';
+  }
+  return '网络连接波动或请求未能完成，请稍后重试。';
+}
+
+export async function fetchSessionIdentity(
+  token: string,
+  signal?: AbortSignal,
+): Promise<SessionIdentityDto> {
+  return await requestJson<SessionIdentityDto>('/api/session', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchTaskDetail(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDetailDto> {
+  return await requestJson<TaskDetailDto>(`/api/tasks/${encodeURIComponent(taskId)}`, token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchTaskDeliverablesUser(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDeliverablesUserDto> {
+  return await requestJson<TaskDeliverablesUserDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/deliverables?audience=user`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function fetchTaskDeliverablesOps(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDeliverablesOpsDto> {
+  return await requestJson<TaskDeliverablesOpsDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/deliverables?audience=ops`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function normalizeFounderProposalApi(
+  token: string,
+  input: NormalizeFounderProposalInput,
+  signal?: AbortSignal,
+): Promise<NormalizedFounderProposalDto> {
+  const data = await requestJson<{ readonly proposal: NormalizedFounderProposalDto }>(
+    '/api/founder-desk/normalize-proposal',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.proposal;
+}
+
+export async function sendFounderDeskChatApi(
+  token: string,
+  input: SendFounderDeskChatInput,
+  signal?: AbortSignal,
+): Promise<FounderDeskChatResponseDto> {
+  return await requestJson<FounderDeskChatResponseDto>('/api/founder-desk/chat', token, {
+    method: 'POST',
+    ...(signal !== undefined ? { signal } : {}),
+    body: JSON.stringify({
+      requestId: input.requestId,
+      messages: input.messages,
+      ...(input.preferredIntensity !== undefined
+        ? { preferredIntensity: input.preferredIntensity }
+        : {}),
+      ...(input.focusTaskId !== undefined && input.focusTaskId.trim().length > 0
+        ? { focusTaskId: input.focusTaskId.trim() }
+        : {}),
+      ...(input.focusStepId !== undefined && input.focusStepId.trim().length > 0
+        ? { focusStepId: input.focusStepId.trim() }
+        : {}),
+      ...(input.threadId !== undefined && input.threadId.trim().length > 0
+        ? { threadId: input.threadId.trim() }
+        : {}),
+      ...(input.attachmentIds !== undefined && input.attachmentIds.length > 0
+        ? { attachmentIds: input.attachmentIds }
+        : {}),
+      ...(input.answerClarificationId !== undefined && input.answerClarificationId.trim().length > 0
+        ? { answerClarificationId: input.answerClarificationId.trim() }
+        : {}),
+    }),
+  });
+}
+
+export async function listFounderThreadsApi(
+  token: string,
+  options?: {
+    readonly q?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ListFounderThreadsResponseDto> {
+  const params = new URLSearchParams();
+  if (options?.q !== undefined && options.q.trim().length > 0) {
+    params.set('q', options.q.trim());
+  }
+  params.set('limit', String(options?.limit ?? 50));
+  params.set('offset', String(options?.offset ?? 0));
+  return await requestJson<ListFounderThreadsResponseDto>(
+    `/api/founder-desk/threads?${params.toString()}`,
+    token,
+    {
+      method: 'GET',
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    },
+  );
+}
+
+export async function createOrOpenFounderThreadApi(
+  token: string,
+  input:
+    | { readonly kind: 'inbox'; readonly archivePrevious?: boolean }
+    | { readonly kind: 'task'; readonly taskId: string },
+  signal?: AbortSignal,
+): Promise<FounderThreadSummaryDto> {
+  const body =
+    input.kind === 'inbox'
+      ? {
+          kind: 'inbox',
+          ...(input.archivePrevious !== undefined
+            ? { archivePrevious: input.archivePrevious }
+            : {}),
+        }
+      : {
+          kind: 'task',
+          taskId: input.taskId,
+        };
+  const data = await requestJson<{ readonly thread: FounderThreadSummaryDto }>(
+    '/api/founder-desk/threads',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(body),
+    },
+  );
+  return data.thread;
+}
+
+export async function fetchThreadMessagesApi(
+  token: string,
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ThreadMessagesResponseDto> {
+  return await requestJson<ThreadMessagesResponseDto>(
+    `/api/founder-desk/threads/${encodeURIComponent(threadId)}/messages`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+function createAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+interface UploadProgressEventLike {
+  readonly lengthComputable: boolean;
+  readonly loaded: number;
+  readonly total: number;
+}
+
+interface XmlHttpRequestLike {
+  readonly status: number;
+  readonly statusText: string;
+  readonly responseText: string;
+  readonly upload: {
+    onprogress: ((evt: UploadProgressEventLike) => void) | null;
+  };
+  onabort: (() => void) | null;
+  onerror: (() => void) | null;
+  onload: (() => void) | null;
+  open(method: string, url: string, async?: boolean): void;
+  setRequestHeader(name: string, value: string): void;
+  send(body: Blob): void;
+  abort(): void;
+}
+
+type XmlHttpRequestCtor = new () => XmlHttpRequestLike;
+
+export function uploadFounderAttachmentApi(
+  token: string,
+  file: File,
+  options?: {
+    readonly threadId?: string;
+    readonly taskId?: string;
+    readonly onProgress?: (pct: number) => void;
+    readonly signal?: AbortSignal;
+  },
+): Promise<MediaAttachmentPublicDto> {
+  const XhrCtor = (globalThis as { readonly XMLHttpRequest?: XmlHttpRequestCtor }).XMLHttpRequest;
+  if (XhrCtor === undefined) {
+    return (async (): Promise<MediaAttachmentPublicDto> => {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-OPC-Filename': encodeURIComponent(file.name || 'attachment'),
+        'X-OPC-Mime-Type': file.type || 'application/octet-stream',
+      };
+      if (options?.threadId !== undefined && options.threadId.trim().length > 0) {
+        headers['X-OPC-Thread-Id'] = options.threadId.trim();
+      }
+      if (options?.taskId !== undefined && options.taskId.trim().length > 0) {
+        headers['X-OPC-Task-Id'] = options.taskId.trim();
+      }
+      const res = await fetch('/api/founder-desk/attachments', {
+        method: 'POST',
+        headers,
+        body: file,
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        let code = `HTTP_${res.status}`;
+        let message = `Request failed (${res.status})`;
+        let details: unknown;
+        try {
+          const parsed = JSON.parse(text) as ApiErrorBody;
+          if (parsed.error?.code) code = parsed.error.code;
+          if (parsed.error?.message) message = parsed.error.message;
+          details = parsed.error?.details;
+        } catch {
+          // keep fallback
+        }
+        throw new OpcApiError(res.status, code, message, details);
+      }
+      options?.onProgress?.(100);
+      const parsed = JSON.parse(text) as { readonly attachment?: MediaAttachmentPublicDto };
+      if (parsed.attachment === undefined) {
+        throw new Error('Invalid attachment upload response');
+      }
+      return parsed.attachment;
+    })();
+  }
+
+  return new Promise<MediaAttachmentPublicDto>((resolve, reject) => {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      reject(createAbortError('Upload aborted'));
+      return;
+    }
+
+    const xhr = new XhrCtor();
+    let settled = false;
+
+    const cleanup = (): void => {
+      if (signal !== undefined) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finishResolve = (value: MediaAttachmentPublicDto): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const finishReject = (err: unknown): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = (): void => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort exceptions
+      }
+      finishReject(createAbortError('Upload aborted'));
+    };
+
+    if (signal !== undefined) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.open('POST', '/api/founder-desk/attachments', true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-OPC-Filename', encodeURIComponent(file.name || 'attachment'));
+    xhr.setRequestHeader('X-OPC-Mime-Type', file.type || 'application/octet-stream');
+    if (options?.threadId !== undefined && options.threadId.trim().length > 0) {
+      xhr.setRequestHeader('X-OPC-Thread-Id', options.threadId.trim());
+    }
+    if (options?.taskId !== undefined && options.taskId.trim().length > 0) {
+      xhr.setRequestHeader('X-OPC-Task-Id', options.taskId.trim());
+    }
+
+    xhr.upload.onprogress = (evt: UploadProgressEventLike): void => {
+      if (evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(100, Math.max(0, Math.round((evt.loaded / evt.total) * 100)));
+        options?.onProgress?.(pct);
+      }
+    };
+
+    xhr.onabort = (): void => {
+      finishReject(createAbortError('Upload aborted'));
+    };
+
+    xhr.onerror = (): void => {
+      finishReject(new Error('Network error while uploading attachment'));
+    };
+
+    xhr.onload = (): void => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        options?.onProgress?.(100);
+        try {
+          const parsed = JSON.parse(xhr.responseText) as {
+            readonly attachment?: MediaAttachmentPublicDto;
+          };
+          if (parsed.attachment === undefined) {
+            finishReject(new Error('Invalid attachment upload response'));
+            return;
+          }
+          finishResolve(parsed.attachment);
+        } catch (parseErr: unknown) {
+          finishReject(parseErr);
+        }
+        return;
+      }
+
+      let code = `HTTP_${xhr.status}`;
+      let message = xhr.statusText || 'Upload failed';
+      let details: unknown;
+      try {
+        const parsed = JSON.parse(xhr.responseText) as ApiErrorBody;
+        if (parsed.error?.code !== undefined) {
+          code = parsed.error.code;
+        }
+        if (parsed.error?.message !== undefined) {
+          message = parsed.error.message;
+        }
+        if (parsed.error?.details !== undefined) {
+          details = parsed.error.details;
+        }
+      } catch {
+        // keep status text fallback
+      }
+      finishReject(new OpcApiError(xhr.status, code, message, details));
+    };
+
+    xhr.send(file);
+  });
+}
+
+export async function issueMediaStreamTicketApi(
+  token: string,
+  attachmentId: string,
+  signal?: AbortSignal,
+): Promise<MediaStreamTicketDto> {
+  return await requestJson<MediaStreamTicketDto>(
+    `/api/media/${encodeURIComponent(attachmentId)}/stream-ticket`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function dispatchProposalInThreadApi(
+  token: string,
+  threadId: string,
+  input: DispatchProposalInThreadInput,
+  signal?: AbortSignal,
+): Promise<DispatchProposalInThreadResponseDto> {
+  return await requestJson<DispatchProposalInThreadResponseDto>(
+    `/api/founder-desk/threads/${encodeURIComponent(threadId)}/dispatch-proposal`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        sourceMessageId: input.sourceMessageId,
+        proposalId: input.proposalId,
+        draft: input.draft,
+        ...(input.attachmentIds !== undefined && input.attachmentIds.length > 0
+          ? { attachmentIds: input.attachmentIds }
+          : {}),
+      }),
+    },
+  );
+}
+
+export async function replanTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: ReplanTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<ReplanTaskInDeskResponseDto> {
+  return await requestJson<ReplanTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/replan`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        ...(body.revisionId !== undefined && body.revisionId.trim().length > 0
+          ? { revisionId: body.revisionId.trim() }
+          : {}),
+        expectedVersion: body.expectedVersion,
+        expectedPlanVersion: body.expectedPlanVersion,
+        changeSummary: body.changeSummary,
+        ...(body.newGoal !== undefined && body.newGoal !== null
+          ? { newGoal: body.newGoal }
+          : {}),
+        ...(body.newAcceptanceCriteria !== undefined
+          ? { newAcceptanceCriteria: body.newAcceptanceCriteria }
+          : {}),
+        ...(body.reuseStepKeys !== undefined ? { reuseStepKeys: body.reuseStepKeys } : {}),
+        ...(body.cancelStepKeys !== undefined ? { cancelStepKeys: body.cancelStepKeys } : {}),
+        ...(body.supersedeStepKeys !== undefined
+          ? { supersedeStepKeys: body.supersedeStepKeys }
+          : {}),
+        ...(body.addSteps !== undefined ? { addSteps: body.addSteps } : {}),
+        ...(body.invalidateAllPendingApprovals !== undefined
+          ? { invalidateAllPendingApprovals: body.invalidateAllPendingApprovals }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function pauseTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: PauseTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<PauseTaskInDeskResponseDto> {
+  return await requestJson<PauseTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/pause`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        ...(body.reason !== undefined && body.reason.trim().length > 0
+          ? { reason: body.reason.trim() }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function resumeTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: ResumeTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<ResumeTaskInDeskResponseDto> {
+  return await requestJson<ResumeTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/resume`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function cancelTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: CancelTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<CancelTaskInDeskResponseDto> {
+  return await requestJson<CancelTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/cancel`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        ...(body.reason !== undefined && body.reason.trim().length > 0
+          ? { reason: body.reason.trim() }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function answerClarificationApi(
+  token: string,
+  clarificationId: string,
+  body: AnswerClarificationInput,
+  signal?: AbortSignal,
+): Promise<AnswerClarificationResponseDto> {
+  return await requestJson<AnswerClarificationResponseDto>(
+    `/api/founder-desk/clarifications/${encodeURIComponent(clarificationId)}/answer`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        answerText: body.answerText,
+        ...(body.attachmentIds !== undefined && body.attachmentIds.length > 0
+          ? { attachmentIds: body.attachmentIds }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
 export async function approvePendingAction(
   token: string,
   approvalId: string,
@@ -510,6 +1798,29 @@ export async function approvePendingAction(
       expectedParamsHash,
       ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
       idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function approvePendingActionByReviewRef(
+  token: string,
+  approvalId: string,
+  reviewRef: string,
+  options?: {
+    readonly reason?: string;
+    readonly idempotencyKey?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<void> {
+  await requestJson(`/api/approvals/${encodeURIComponent(approvalId)}/approve`, token, {
+    method: 'POST',
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    body: JSON.stringify({
+      reviewRef,
+      ...(options?.reason !== undefined && options.reason.trim().length > 0
+        ? { reason: options.reason.trim() }
+        : {}),
+      idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
     }),
   });
 }
@@ -533,8 +1844,33 @@ export async function updateQuotaPolicy(
   });
 }
 
-export async function stopCompanyApi(token: string, reason?: string): Promise<void> {
-  await requestJson('/api/company/stop', token, {
+export interface StopCompanyResponseDto {
+  readonly companyId: string;
+  readonly stopped: boolean;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly reason?: string | null | undefined;
+  readonly commandId?: string | undefined;
+  readonly replayed?: boolean | undefined;
+}
+
+export interface RearmCompanyResponseDto {
+  readonly companyId: string;
+  readonly stopped: boolean;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly approvalRef?: string | undefined;
+  readonly reconciliationInventoryRef?: string | null | undefined;
+  readonly reason?: string | null | undefined;
+  readonly commandId?: string | undefined;
+  readonly replayed?: boolean | undefined;
+}
+
+export async function stopCompanyApi(
+  token: string,
+  reason?: string,
+): Promise<StopCompanyResponseDto> {
+  return await requestJson<StopCompanyResponseDto>('/api/company/stop', token, {
     method: 'POST',
     body: JSON.stringify({
       ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
@@ -552,8 +1888,8 @@ export async function rearmCompanyApi(
     readonly reconciliationInventoryRef?: string;
     readonly reason?: string;
   },
-): Promise<void> {
-  await requestJson('/api/company/rearm', token, {
+): Promise<RearmCompanyResponseDto> {
+  return await requestJson<RearmCompanyResponseDto>('/api/company/rearm', token, {
     method: 'POST',
     body: JSON.stringify({
       expectedStopEpoch,
@@ -575,26 +1911,46 @@ export async function rearmCompanyApi(
 
 export async function createTaskApi(
   token: string,
-  input: {
-    readonly title: string;
-    readonly goal: string;
-    readonly stepKey: string;
-    readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
-  },
-): Promise<void> {
-  await requestJson('/api/tasks', token, {
+  input: CreateTaskApiInput,
+  signal?: AbortSignal,
+): Promise<CreateTaskResponseDto> {
+  const steps: readonly CreateTaskStepPayload[] =
+    'steps' in input
+      ? input.steps
+      : [
+          {
+            stepKey: input.stepKey,
+            title: input.title,
+            executionTier: input.executionTier,
+            ...(input.capabilityRef !== undefined ? { capabilityRef: input.capabilityRef } : {}),
+            ...(input.input !== undefined ? { input: input.input } : {}),
+          },
+        ];
+
+  return await requestJson<CreateTaskResponseDto>('/api/tasks', token, {
     method: 'POST',
+    ...(signal !== undefined ? { signal } : {}),
     body: JSON.stringify({
       title: input.title,
       goal: input.goal,
-      idempotencyKey: newIdempotencyKey(),
-      steps: [
-        {
-          stepKey: input.stepKey,
-          title: input.title,
-          executionTier: input.executionTier,
-        },
-      ],
+      ...(input.acceptanceCriteria !== undefined
+        ? { acceptanceCriteria: input.acceptanceCriteria }
+        : {}),
+      ...(input.orgId !== undefined && input.orgId !== null ? { orgId: input.orgId } : {}),
+      ...(input.requireStrictT0 === true ? { requireStrictT0: true } : {}),
+      idempotencyKey: input.idempotencyKey ?? newIdempotencyKey(),
+      steps: steps.map((step) => ({
+        stepKey: step.stepKey,
+        ...(step.title !== undefined ? { title: step.title } : {}),
+        executionTier: step.executionTier,
+        ...(step.capabilityRef !== undefined && step.capabilityRef.trim().length > 0
+          ? { capabilityRef: step.capabilityRef.trim() }
+          : {}),
+        ...(step.input !== undefined ? { input: step.input } : {}),
+        ...(step.dependsOnStepKeys !== undefined && step.dependsOnStepKeys.length > 0
+          ? { dependsOnStepKeys: step.dependsOnStepKeys }
+          : {}),
+      })),
     }),
   });
 }
@@ -604,15 +1960,28 @@ export async function transitionTaskApi(
   taskId: string,
   targetStatus: string,
   expectedVersion: number,
-): Promise<void> {
-  await requestJson(`/api/tasks/${encodeURIComponent(taskId)}/transition`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      targetStatus,
-      expectedVersion,
-      idempotencyKey: newIdempotencyKey(),
-    }),
-  });
+  options?: {
+    readonly idempotencyKey?: string;
+    readonly reason?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<TransitionTaskResponseDto> {
+  return await requestJson<TransitionTaskResponseDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/transition`,
+    token,
+    {
+      method: 'POST',
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      body: JSON.stringify({
+        targetStatus,
+        expectedVersion,
+        ...(options?.reason !== undefined && options.reason.trim().length > 0
+          ? { reason: options.reason.trim() }
+          : {}),
+        idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
 }
 
 export async function verifyStepApi(
@@ -620,13 +1989,26 @@ export async function verifyStepApi(
   stepId: string,
   verdict: 'PASS' | 'RETRY' | 'FAIL',
   evidenceRef: string,
+  options?: {
+    readonly expectedResultId?: string;
+    readonly idempotencyKey?: string;
+    readonly notes?: string;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<void> {
   await requestJson(`/api/steps/${encodeURIComponent(stepId)}/verify`, token, {
     method: 'POST',
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     body: JSON.stringify({
       verdict,
       evidenceRef,
-      idempotencyKey: newIdempotencyKey(),
+      ...(options?.expectedResultId !== undefined
+        ? { expectedResultId: options.expectedResultId }
+        : {}),
+      ...(options?.notes !== undefined && options.notes.trim().length > 0
+        ? { notes: options.notes.trim() }
+        : {}),
+      idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
     }),
   });
 }
@@ -4098,14 +5480,14 @@ export async function runCalibrationApi(
   input: {
     readonly profileKey: string;
     readonly domain: string;
-    readonly providerVersionTag: string;
-    readonly sampleSize: number;
-    readonly observedPasses: number;
-    readonly unknownCount: number;
+    readonly providerAccountId: string;
     readonly proposedWeightBps: number;
-    readonly candidateNetGainBps: number;
-    readonly versionDriftDetected: boolean;
-    readonly explorationCostMicroUsd?: string;
+    readonly providerVersionTag?: string;
+    readonly sampleSize?: number;
+    readonly observedPasses?: number;
+    readonly unknownCount?: number;
+    readonly candidateNetGainBps?: number;
+    readonly versionDriftDetected?: boolean;
   },
 ): Promise<unknown> {
   return await requestJson(
@@ -4114,7 +5496,22 @@ export async function runCalibrationApi(
     {
       method: 'POST',
       body: JSON.stringify({
-        ...input,
+        profileKey: input.profileKey,
+        domain: input.domain,
+        providerAccountId: input.providerAccountId,
+        proposedWeightBps: input.proposedWeightBps,
+        ...(input.providerVersionTag !== undefined
+          ? { providerVersionTag: input.providerVersionTag }
+          : {}),
+        ...(input.sampleSize !== undefined ? { sampleSize: input.sampleSize } : {}),
+        ...(input.observedPasses !== undefined ? { observedPasses: input.observedPasses } : {}),
+        ...(input.unknownCount !== undefined ? { unknownCount: input.unknownCount } : {}),
+        ...(input.candidateNetGainBps !== undefined
+          ? { candidateNetGainBps: input.candidateNetGainBps }
+          : {}),
+        ...(input.versionDriftDetected !== undefined
+          ? { versionDriftDetected: input.versionDriftDetected }
+          : {}),
         idempotencyKey: newIdempotencyKey(),
       }),
     },
@@ -4906,6 +6303,159 @@ export async function executeManualSystemRollbackApi(
         ...input,
         idempotencyKey: newIdempotencyKey(),
       }),
+    },
+  );
+}
+
+// --- External MCP Connectors & Managed Browser DTOs & APIs ---
+
+export interface ExternalMcpToolSummaryDto {
+  readonly name: string;
+  readonly remoteName: string;
+  readonly description: string;
+  readonly riskTier: 'T0' | 'T1' | 'T2' | 'T3';
+  readonly sideEffect: 'read' | 'write';
+}
+
+export interface ExternalMcpServerDto {
+  readonly serverId: string;
+  readonly displayName: string;
+  readonly transport: 'stdio' | 'http';
+  readonly preset: 'playwright-browser' | null;
+  readonly status: 'disconnected' | 'connecting' | 'connected' | 'error';
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly profileDir?: string;
+  readonly toolCount: number;
+  readonly tools: readonly ExternalMcpToolSummaryDto[];
+  readonly lastError: string | null;
+  readonly connectedAtIso: string | null;
+}
+
+export interface ExternalMcpServersResponseDto {
+  readonly servers: readonly ExternalMcpServerDto[];
+  readonly totalExternalTools: number;
+  readonly browserProfilesBaseDir: string;
+}
+
+export type ConnectExternalMcpServerInput =
+  | {
+      readonly preset: 'playwright-browser';
+      readonly serverId?: string;
+      readonly displayName?: string;
+      readonly profileName?: string;
+      readonly browser?: 'chrome' | 'msedge';
+    }
+  | {
+      readonly transport: 'stdio';
+      readonly serverId: string;
+      readonly displayName?: string;
+      readonly command: string;
+      readonly args?: readonly string[];
+    }
+  | {
+      readonly transport: 'http';
+      readonly serverId: string;
+      readonly displayName?: string;
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    };
+
+export interface DisconnectExternalMcpServerResponseDto {
+  readonly serverId: string;
+  readonly disconnected: boolean;
+  readonly removedToolsCount: number;
+}
+
+export interface OpenBrowserMcpLoginResponseDto {
+  readonly serverId: string;
+  readonly url: string;
+  readonly toolName: string;
+  readonly message: string;
+}
+
+export async function fetchExternalMcpServers(
+  token: string,
+  signal?: AbortSignal,
+): Promise<ExternalMcpServersResponseDto> {
+  return await requestJson<ExternalMcpServersResponseDto>('/api/mcp/servers', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function connectExternalMcpServerApi(
+  token: string,
+  input: ConnectExternalMcpServerInput,
+  signal?: AbortSignal,
+): Promise<ExternalMcpServerDto> {
+  const data = await requestJson<{ readonly server: ExternalMcpServerDto }>(
+    '/api/mcp/servers',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.server;
+}
+
+export async function disconnectExternalMcpServerApi(
+  token: string,
+  serverId: string,
+  signal?: AbortSignal,
+): Promise<DisconnectExternalMcpServerResponseDto> {
+  return await requestJson<DisconnectExternalMcpServerResponseDto>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/disconnect`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+export interface ReconnectExternalMcpServerInput {
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly url?: string;
+}
+
+export async function reconnectExternalMcpServerApi(
+  token: string,
+  serverId: string,
+  input: ReconnectExternalMcpServerInput = {},
+  signal?: AbortSignal,
+): Promise<ExternalMcpServerDto> {
+  const data = await requestJson<{ readonly server: ExternalMcpServerDto }>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/reconnect`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.server;
+}
+
+export async function openBrowserMcpLoginApi(
+  token: string,
+  serverId: string,
+  url: string,
+  signal?: AbortSignal,
+): Promise<OpenBrowserMcpLoginResponseDto> {
+  return await requestJson<OpenBrowserMcpLoginResponseDto>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/open-login`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({ url }),
     },
   );
 }

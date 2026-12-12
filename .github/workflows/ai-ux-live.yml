@@ -1,0 +1,276 @@
+# Manual / Pre-Release Advisory Workflow (Section XII)
+#
+# Policy:
+# - Strictly manual (`workflow_dispatch` ONLY) — NEVER triggered on `push` or `pull_request`,
+#   keeping default PR/push CI at $0 external model spend.
+# - Explicitly advisory-only — NEVER wire this workflow into required branch protection checks
+#   or production release gates. Model output never gates production release.
+name: AI Browser UX Exploration (Live Advisory)
+
+on:
+  workflow_dispatch:
+    inputs:
+      goal:
+        description: 'AI Browser UX exploration goal set (core=A-G 16-route contract, deep=H-K deep ops/business flows, all=A-K, or single goal A-K)'
+        required: true
+        type: choice
+        default: 'core'
+        options:
+          - 'core'
+          - 'deep'
+          - 'all'
+          - 'A'
+          - 'B'
+          - 'C'
+          - 'D'
+          - 'E'
+          - 'F'
+          - 'G'
+          - 'H'
+          - 'I'
+          - 'J'
+          - 'K'
+      model:
+        description: 'Live multimodal model ID from the configured Magpie catalog'
+        required: true
+        type: string
+        default: 'codex/gpt-6.2-sol'
+      max_budget_micro_usd:
+        description: 'Optional invocation-wide live model spend cap in micro-USD (leave blank to inherit CLI defaults: 500000 = $0.50 single-goal / 2000000 = $2.00 multi-goal; explicit override must be a positive integer <= 15000000, e.g. 12000000 for full 7-goal runs)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ai-ux-live-exploration:
+    name: ai-ux-live-exploration (${{ inputs.goal }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    continue-on-error: false
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+    steps:
+      - name: Fail-fast live QA credentials & configuration guard
+        shell: bash
+        env:
+          LIVE_BASE_URL: ${{ vars.OPC_LIVE_QA_BASE_URL || secrets.OPC_LIVE_QA_BASE_URL }}
+          LIVE_API_KEY: ${{ secrets.OPC_LIVE_QA_API_KEY }}
+          LIVE_MODEL: ${{ inputs.model }}
+          LIVE_MAX_BUDGET: ${{ inputs.max_budget_micro_usd }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          if [ -z "${LIVE_BASE_URL// }" ]; then
+            echo "::error::Missing live QA model endpoint URL. Configure repository/environment variable OPC_LIVE_QA_BASE_URL (or secret OPC_LIVE_QA_BASE_URL) pointing to your Magpie/model gateway (e.g. https://your-gateway.internal/v1). Refusing to fall back to any public endpoint." >&2
+            MISSING=1
+          elif [[ ! "$LIVE_BASE_URL" =~ ^https?:// ]]; then
+            echo "::error::Invalid OPC_LIVE_QA_BASE_URL format (must start with http:// or https://)." >&2
+            MISSING=1
+          fi
+          if [ -z "${LIVE_API_KEY// }" ]; then
+            echo "::error::Missing live QA API key. Configure repository/environment secret OPC_LIVE_QA_API_KEY before dispatching this workflow." >&2
+            MISSING=1
+          fi
+          TRIMMED_MAX_BUDGET="${LIVE_MAX_BUDGET#"${LIVE_MAX_BUDGET%%[![:space:]]*}"}"
+          TRIMMED_MAX_BUDGET="${TRIMMED_MAX_BUDGET%"${TRIMMED_MAX_BUDGET##*[![:space:]]}"}"
+          if [ -n "$TRIMMED_MAX_BUDGET" ]; then
+            if [[ ! "$TRIMMED_MAX_BUDGET" =~ ^[1-9][0-9]*$ ]] || (( ${#TRIMMED_MAX_BUDGET} > 8 || 10#$TRIMMED_MAX_BUDGET > 15000000 )); then
+              echo "::error::Invalid max_budget_micro_usd input (leave blank for CLI defaults, or pass a positive integer <= 15000000 in micro-USD, e.g. 2000000 or 12000000 for full 7-goal runs)." >&2
+              MISSING=1
+            fi
+          fi
+          if [ -z "${LIVE_MODEL// }" ]; then
+            echo "::error::Invalid model input (must be a non-empty Magpie catalog model ID, e.g. codex/gpt-6.2-sol)." >&2
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+          BUDGET_DESC="${TRIMMED_MAX_BUDGET:-cli-default (500000 single-goal / 2000000 multi-goal)}"
+          echo "Live QA credentials and budget guard passed (model=${LIVE_MODEL}, max_budget_micro_usd=${BUDGET_DESC})."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache Playwright Chromium binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium & system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Configure Ubuntu 24.04 AppArmor userns profile for Playwright Chromium sandbox
+        run: |
+          CHROME_BIN="$(node --input-type=module -e "import { chromium } from '@playwright/test'; console.log(chromium.executablePath());")"
+          test -x "$CHROME_BIN"
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo tee /etc/apparmor.d/playwright-chromium >/dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile playwright-chromium "$CHROME_BIN" flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chromium>
+          }
+
+          profile playwright-chrome-headless-shell /home/*/.cache/ms-playwright/**/chrome-headless-shell flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chrome-headless-shell>
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium
+          fi
+          "$CHROME_BIN" --headless --dump-dom about:blank >/dev/null
+
+      - name: Typecheck backend and build/verify Founder Console bundle
+        run: pnpm typecheck && pnpm verify:console
+
+      - name: Wait for PostgreSQL 16 readiness
+        id: pg_ready
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Run Live AI Browser UX Exploration (Advisory)
+        shell: bash
+        env:
+          OPC_AI_QA_LIVE: '1'
+          OPC_MODEL_BASE_URL: ${{ vars.OPC_LIVE_QA_BASE_URL || secrets.OPC_LIVE_QA_BASE_URL }}
+          OPC_MODEL_API_KEY: ${{ secrets.OPC_LIVE_QA_API_KEY }}
+          OPC_AI_QA_GOAL: ${{ inputs.goal }}
+          OPC_AI_QA_MODEL: ${{ inputs.model }}
+          LIVE_MAX_BUDGET_INPUT: ${{ inputs.max_budget_micro_usd }}
+        run: |
+          set -euo pipefail
+          CLI_ARGS=(
+            --live
+            "--goal=${OPC_AI_QA_GOAL}"
+            "--model=${OPC_AI_QA_MODEL}"
+            --output-dir=test-results/ai-ux-live
+          )
+          TRIMMED_MAX_BUDGET="${LIVE_MAX_BUDGET_INPUT#"${LIVE_MAX_BUDGET_INPUT%%[![:space:]]*}"}"
+          TRIMMED_MAX_BUDGET="${TRIMMED_MAX_BUDGET%"${TRIMMED_MAX_BUDGET##*[![:space:]]}"}"
+          if [ -n "$TRIMMED_MAX_BUDGET" ]; then
+            CLI_ARGS+=("--max-budget-micro-usd=${TRIMMED_MAX_BUDGET}")
+          fi
+          pnpm exec tsx scripts/ai-browser-qa.ts "${CLI_ARGS[@]}"
+
+      - name: Capture deterministic Playwright core-journey traces
+        if: always() && steps.pg_ready.outcome == 'success'
+        continue-on-error: true
+        env:
+          OPC_AI_QA_LIVE: '0'
+          npm_config_offline: 'true'
+        run: pnpm exec playwright test tests/browser/journeys-core.spec.ts --trace=on
+
+      - name: Upload live AI UX exploration & Playwright trace artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-ux-live-${{ inputs.goal }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            test-results/ai-ux-live/**
+            test-results/playwright-artifacts/**
+            test-results/playwright-report/**
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Publish Advisory UX Summary to GitHub Step Summary
+        if: always()
+        shell: bash
+        env:
+          LIVE_GOAL: ${{ inputs.goal }}
+          LIVE_MODEL: ${{ inputs.model }}
+          LIVE_MAX_BUDGET: ${{ inputs.max_budget_micro_usd }}
+        run: |
+          set -euo pipefail
+          TRIMMED_MAX_BUDGET="${LIVE_MAX_BUDGET#"${LIVE_MAX_BUDGET%%[![:space:]]*}"}"
+          TRIMMED_MAX_BUDGET="${TRIMMED_MAX_BUDGET%"${TRIMMED_MAX_BUDGET##*[![:space:]]}"}"
+          if [ -n "$TRIMMED_MAX_BUDGET" ]; then
+            BUDGET_DISPLAY="${TRIMMED_MAX_BUDGET}"
+          elif [ "$LIVE_GOAL" = "core" ] || [ "$LIVE_GOAL" = "deep" ] || [ "$LIVE_GOAL" = "all" ]; then
+            BUDGET_DISPLAY="2000000 (CLI default for multi-goal)"
+          else
+            BUDGET_DISPLAY="500000 (CLI default for single-goal)"
+          fi
+          {
+            echo "## Advisory UX Report — Model output never gates production release"
+            echo ""
+            echo "> **Policy Notice:** This workflow is manual/pre-release advisory only (\`workflow_dispatch\`). AI-generated UX findings and advisory run outcomes never gate production releases or required branch protection."
+            echo ""
+            echo "- **Goal Selection**: \`${LIVE_GOAL}\`"
+            echo "- **Model ID**: \`${LIVE_MODEL}\`"
+            echo "- **Invocation Spend Cap (micro-USD)**: \`${BUDGET_DISPLAY}\`"
+            echo ""
+            if [ -f "test-results/ai-ux-live/ai-ux-suite-summary.md" ]; then
+              cat "test-results/ai-ux-live/ai-ux-suite-summary.md"
+            elif [ -f "test-results/ai-ux-live/ai-browser-qa-trace.md" ]; then
+              cat "test-results/ai-ux-live/ai-browser-qa-trace.md"
+            else
+              echo "_No suite summary markdown was produced (the live run may have stopped before summary emission; inspect the uploaded artifact bundle for partial traces and logs)._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

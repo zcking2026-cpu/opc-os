@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   EPISTEMIC_TYPES_LIST,
   MEMORY_KINDS_LIST,
@@ -11,6 +11,7 @@ import {
   type RevokeMemoryResponseDto,
 } from '../api';
 import { parseOptionalUuidInput, parsePositiveSafeIntInput } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface MemoryRagTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -19,6 +20,7 @@ export interface MemoryRagTabProps {
   readonly ragResult: QueryHybridRagResponseDto | null;
   readonly lastRevocation: RevokeMemoryResponseDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onProposeMemory: (input: {
     readonly orgId?: string | null;
@@ -62,6 +64,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     ragResult,
     lastRevocation,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onProposeMemory,
     onVerifyMemory,
@@ -70,6 +73,8 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     onRunHybridRag,
     onRevokeMemoryOrSource,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // Propose Memory form state (never cleared on error!)
   const [scopeRef, setScopeRef] = useState<string>('company:shared');
@@ -82,6 +87,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
   const [contentText, setContentText] = useState<string>('');
   const [sourceRef, setSourceRef] = useState<string>('source://console/manual');
   const [selectedOrgId, setSelectedOrgId] = useState<string>('');
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bilingual Hybrid RAG search state
   const [ragQuery, setRagQuery] = useState<string>('');
@@ -93,11 +99,28 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
   const [revokeMode, setRevokeMode] = useState<'source' | 'memory'>('source');
   const [revokeTarget, setRevokeTarget] = useState<string>('');
   const [revokeReason, setRevokeReason] = useState<string>('');
+  const [pendingRevokeConfirm, setPendingRevokeConfirm] = useState<
+    | {
+        readonly origin: 'form';
+        readonly input: { readonly memoryId?: string; readonly sourceRef?: string; readonly reason: string };
+        readonly displayLabel: string;
+      }
+    | {
+        readonly origin: 'row';
+        readonly memoryId: string;
+        readonly title: string;
+        readonly reason: string;
+      }
+    | null
+  >(null);
 
   const openConflicts = conflicts.filter((c) => c.status === 'OPEN');
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (
       scopeRef.trim().length === 0 ||
       purpose.trim().length === 0 ||
@@ -150,8 +173,11 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     });
   };
 
-  const handleRevokeSubmit = async (e: FormEvent): Promise<void> => {
+  const handleRevokeSubmit = (e: FormEvent): void => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (revokeTarget.trim().length === 0 || revokeReason.trim().length === 0) {
       onValidationError('Revocation target and reason are required.');
       return;
@@ -164,25 +190,42 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         );
         return;
       }
-      const ok = await onRevokeMemoryOrSource({
-        memoryId: parsedUuid.value,
-        reason: revokeReason.trim(),
+      setPendingRevokeConfirm({
+        origin: 'form',
+        input: {
+          memoryId: parsedUuid.value,
+          reason: revokeReason.trim(),
+        },
+        displayLabel: `记忆条目 ${parsedUuid.value.slice(0, 8)}`,
       });
+      return;
+    }
+
+    setPendingRevokeConfirm({
+      origin: 'form',
+      input: {
+        sourceRef: revokeTarget.trim(),
+        reason: revokeReason.trim(),
+      },
+      displayLabel: `数据源 ${revokeTarget.trim()}`,
+    });
+  };
+
+  const executeConfirmedRevoke = async (
+    target: NonNullable<typeof pendingRevokeConfirm>,
+  ): Promise<void> => {
+    if (target.origin === 'form') {
+      const ok = await onRevokeMemoryOrSource(target.input);
       if (ok) {
         setRevokeTarget('');
         setRevokeReason('');
       }
       return;
     }
-
-    const ok = await onRevokeMemoryOrSource({
-      sourceRef: revokeTarget.trim(),
-      reason: revokeReason.trim(),
+    await onRevokeMemoryOrSource({
+      memoryId: target.memoryId,
+      reason: target.reason,
     });
-    if (ok) {
-      setRevokeTarget('');
-      setRevokeReason('');
-    }
   };
 
   return (
@@ -198,9 +241,13 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
           style={{ borderTop: 'none', paddingTop: 0 }}
           onSubmit={(e) => void handleProposeSubmit(e)}
         >
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Kind (10)</span>
-            <select value={kind} onChange={(e) => setKind(e.target.value as MemoryKindDto)}>
+            <select
+              style={{ width: '100%' }}
+              value={kind}
+              onChange={(e) => setKind(e.target.value as MemoryKindDto)}
+            >
               {MEMORY_KINDS_LIST.map((k) => (
                 <option key={k} value={k}>
                   {k}
@@ -208,9 +255,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Epistemic Type</span>
             <select
+              style={{ width: '100%' }}
               value={epistemicType}
               onChange={(e) => setEpistemicType(e.target.value as EpistemicTypeDto)}
             >
@@ -221,9 +269,13 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>Org Scope (Opt)</span>
-            <select value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
+            <select
+              style={{ width: '100%' }}
+              value={selectedOrgId}
+              onChange={(e) => setSelectedOrgId(e.target.value)}
+            >
               <option value="">Actor Default</option>
               {(orgTree?.nodes ?? []).map((n) => (
                 <option key={n.id} value={n.id}>
@@ -232,46 +284,103 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               ))}
             </select>
           </label>
-          <label className="field field-wide">
-            <span>scopeRef</span>
-            <input
-              type="text"
-              value={scopeRef}
-              onChange={(e) => setScopeRef(e.target.value)}
-              placeholder="company:shared or org:engineering"
-            />
-          </label>
-          <label className="field">
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+              flex: '1 1 280px',
+              minWidth: 'min(100%, 280px)',
+            }}
+          >
+            <label className="field field-wide" style={{ width: '100%' }}>
+              <span>scopeRef</span>
+              <input
+                type="text"
+                style={{ width: '100%' }}
+                value={scopeRef}
+                onChange={(e) => setScopeRef(e.target.value)}
+                placeholder="company:shared or org:engineering"
+              />
+            </label>
+            <span
+              data-testid="memory-scope-hint"
+              style={{ fontSize: '11px', color: 'var(--ds-text-secondary, #475569)' }}
+            >
+              记忆作用域，例如 company / team / project
+            </span>
+          </div>
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>factKey (Opt)</span>
             <input
               type="text"
+              style={{ width: '100%' }}
               value={factKey}
               onChange={(e) => setFactKey(e.target.value)}
               placeholder="news.policy"
             />
           </label>
-          <label className="field">
+          <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
             <span>purpose</span>
-            <input type="text" value={purpose} onChange={(e) => setPurpose(e.target.value)} />
-          </label>
-          <label className="field">
-            <span>rightsRef</span>
-            <input type="text" value={rightsRef} onChange={(e) => setRightsRef(e.target.value)} />
-          </label>
-          <label className="field field-wide">
-            <span>sourceRef</span>
-            <input type="text" value={sourceRef} onChange={(e) => setSourceRef(e.target.value)} />
-          </label>
-          <label className="field field-wide">
-            <span>Title (EN / 中文)</span>
             <input
               type="text"
+              style={{ width: '100%' }}
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+            />
+          </label>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+              flex: '1 1 240px',
+              minWidth: 'min(100%, 220px)',
+            }}
+          >
+            <label className="field" style={{ width: '100%' }}>
+              <span>rightsRef</span>
+              <input
+                type="text"
+                style={{ width: '100%' }}
+                value={rightsRef}
+                onChange={(e) => setRightsRef(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="memory-rights-hint"
+              style={{ fontSize: '11px', color: 'var(--ds-text-secondary, #475569)' }}
+            >
+              访问权限范围，例如 internal / public
+            </span>
+          </div>
+          <label
+            className="field field-wide"
+            style={{ flex: '1 1 280px', minWidth: 'min(100%, 280px)' }}
+          >
+            <span>sourceRef</span>
+            <input
+              type="text"
+              style={{ width: '100%' }}
+              value={sourceRef}
+              onChange={(e) => setSourceRef(e.target.value)}
+            />
+          </label>
+          <label
+            className="field field-wide"
+            style={{ flex: '1 1 280px', minWidth: 'min(100%, 280px)' }}
+          >
+            <span>Title (EN / 中文)</span>
+            <input
+              ref={titleInputRef}
+              type="text"
+              style={{ width: '100%' }}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="RISC-V Compiler / 新闻去重策略"
             />
           </label>
-          <label className="field" style={{ flex: 1, minWidth: '280px' }}>
+          <label className="field" style={{ flex: '2 1 320px', minWidth: 'min(100%, 280px)' }}>
             <span>Content (EN / 中文)</span>
             <input
               type="text"
@@ -281,7 +390,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               placeholder="Verified fact content..."
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Propose Memory
           </button>
         </form>
@@ -303,7 +412,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
             style={{ borderTop: 'none', paddingTop: 0, marginBottom: '12px' }}
             onSubmit={(e) => void handleRagSubmit(e)}
           >
-            <label className="field" style={{ flex: 1, minWidth: '220px' }}>
+            <label className="field" style={{ flex: '1 1 280px', minWidth: 'min(100%, 220px)' }}>
               <span>Query (EN / 中文)</span>
               <input
                 type="text"
@@ -313,19 +422,21 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder="RISC-V vector compiler / 新闻去重"
               />
             </label>
-            <label className="field">
+            <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
               <span>Scope (Opt)</span>
               <input
                 type="text"
+                style={{ width: '100%' }}
                 value={ragScope}
                 onChange={(e) => setRagScope(e.target.value)}
                 placeholder="any"
               />
             </label>
-            <label className="field">
+            <label className="field" style={{ flex: '1 1 220px', minWidth: 'min(100%, 220px)' }}>
               <span>Purpose (Opt)</span>
               <input
                 type="text"
+                style={{ width: '100%' }}
                 value={ragPurpose}
                 onChange={(e) => setRagPurpose(e.target.value)}
                 placeholder="any"
@@ -402,17 +513,26 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         <section className="panel">
           <div className="section-header">
             <h2 className="section-title">Two-Phase Source / Memory Revocation</h2>
-            <span className="pill pill-crimson">Tombstone + Reverse Lineage</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span className="pill pill-crimson">Tombstone + Reverse Lineage</span>
+              <span
+                data-testid="memory-tombstone-hint"
+                style={{ fontSize: '12px', color: 'var(--ds-text-secondary, #475569)' }}
+              >
+                软删除并追溯引用链
+              </span>
+            </div>
           </div>
 
           <form
             className="inline-form"
             style={{ borderTop: 'none', paddingTop: 0 }}
-            onSubmit={(e) => void handleRevokeSubmit(e)}
+            onSubmit={handleRevokeSubmit}
           >
-            <label className="field">
+            <label className="field" style={{ flex: '0 1 180px', minWidth: 'min(100%, 160px)' }}>
               <span>Target Type</span>
               <select
+                style={{ width: '100%' }}
                 value={revokeMode}
                 onChange={(e) => setRevokeMode(e.target.value as 'source' | 'memory')}
               >
@@ -420,7 +540,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 <option value="memory">memoryId</option>
               </select>
             </label>
-            <label className="field field-wide" style={{ flex: 1 }}>
+            <label
+              className="field field-wide"
+              style={{ flex: '1 1 240px', minWidth: 'min(100%, 220px)' }}
+            >
               <span>{revokeMode === 'source' ? 'sourceRef' : 'memoryId (UUID)'}</span>
               <input
                 type="text"
@@ -430,7 +553,10 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder={revokeMode === 'source' ? 'source://eng/bench' : 'UUID...'}
               />
             </label>
-            <label className="field field-wide" style={{ flex: 1 }}>
+            <label
+              className="field field-wide"
+              style={{ flex: '1 1 240px', minWidth: 'min(100%, 220px)' }}
+            >
               <span>Revocation Reason</span>
               <input
                 type="text"
@@ -440,7 +566,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder="retracted upstream source"
               />
             </label>
-            <button type="submit" className="btn btn-danger" disabled={busyAction}>
+            <button type="submit" className="btn btn-danger" disabled={ordinaryMutationDisabled}>
               Revoke &amp; Invalidate
             </button>
           </form>
@@ -490,7 +616,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                       <button
                         type="button"
                         className="btn btn-sm btn-emerald"
-                        disabled={busyAction}
+                        disabled={ordinaryMutationDisabled}
                         onClick={() =>
                           void onResolveConflict(conflict.conflictId, conflict.memoryIdA)
                         }
@@ -500,7 +626,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                       <button
                         type="button"
                         className="btn btn-sm btn-emerald"
-                        disabled={busyAction}
+                        disabled={ordinaryMutationDisabled}
                         onClick={() =>
                           void onResolveConflict(conflict.conflictId, conflict.memoryIdB)
                         }
@@ -527,7 +653,29 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
         </div>
 
         {memories.length === 0 ? (
-          <div className="empty-state">No authorized memories recorded yet.</div>
+          <div
+            className="empty-state"
+            data-testid="memory-catalog-empty-state"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+            }}
+          >
+            <span>暂无已授权记忆条目，可先在上方表单录入第一条结构化记忆。</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                titleInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                titleInputRef.current?.focus();
+              }}
+            >
+              去录入第一条记忆
+            </button>
+          </div>
         ) : (
           <div className="scroll-x">
             <table>
@@ -584,7 +732,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onVerifyMemory(memory.memoryId, 'PASS')}
                             >
                               Verify PASS
@@ -594,7 +742,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onPromoteMemory(memory.memoryId)}
                             >
                               Promote
@@ -605,10 +753,12 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-danger"
-                                disabled={busyAction}
+                                disabled={ordinaryMutationDisabled}
                                 onClick={() =>
-                                  void onRevokeMemoryOrSource({
+                                  setPendingRevokeConfirm({
+                                    origin: 'row',
                                     memoryId: memory.memoryId,
+                                    title: memory.title,
                                     reason: 'Revoked via Founder Console v1.3',
                                   })
                                 }
@@ -626,6 +776,31 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingRevokeConfirm !== null}
+        onClose={() => setPendingRevokeConfirm(null)}
+        onConfirm={() => {
+          if (pendingRevokeConfirm === null) {
+            return;
+          }
+          const target = pendingRevokeConfirm;
+          setPendingRevokeConfirm(null);
+          void executeConfirmedRevoke(target);
+        }}
+        title="确认撤销并使记忆条目失效（Revoke & Tombstone）？"
+        description={
+          pendingRevokeConfirm === null
+            ? ''
+            : pendingRevokeConfirm.origin === 'form'
+              ? `即将撤销「${pendingRevokeConfirm.displayLabel}」（原因：${pendingRevokeConfirm.input.reason}）。系统将执行软删除标记并沿反向引用链隔离所有受影响的知识条目与衍生能力（不可逆操作）。`
+              : `即将撤销记忆条目「${pendingRevokeConfirm.title}」（${pendingRevokeConfirm.memoryId.slice(0, 8)}）。撤销后将打上失效墓碑并沿反向引用链隔离相关衍生能力。`
+        }
+        confirmLabel="确认撤销"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

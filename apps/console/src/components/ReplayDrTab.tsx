@@ -4,9 +4,13 @@ import {
   type ArtifactGcPlanResultDto,
   type BackupSnapshotDto,
   type OfflineReplayDebugResultDto,
+  type RecentTaskDto,
   type RecoveryDrillDto,
   type ReplayTraceCallDto,
+  type TaskDto,
 } from '../api';
+import { useWorkspaceData } from '../app/providers/WorkspaceDataProvider';
+import { ConfirmDialog } from '../design-system/components';
 import {
   parseJsonTraceCallsInput,
   parseOptionalNonNegSafeIntInput,
@@ -16,12 +20,40 @@ import {
   splitCsvInput,
 } from '../form-utils';
 
+export type ReplayRecentTaskOption =
+  | RecentTaskDto
+  | Pick<TaskDto, 'taskId' | 'title' | 'status' | 'createdAt' | 'completedAt'>;
+
+function sortTasksNewestFirst<T extends { readonly taskId: string; readonly createdAt: string }>(
+  items: readonly T[],
+): readonly T[] {
+  return [...items].sort((a, b) => {
+    const aMs = Date.parse(a.createdAt);
+    const bMs = Date.parse(b.createdAt);
+    const aValid = Number.isFinite(aMs);
+    const bValid = Number.isFinite(bMs);
+    if (aValid && bValid && bMs !== aMs) {
+      return bMs - aMs;
+    }
+    if (aValid !== bValid) {
+      return bValid ? 1 : -1;
+    }
+    if (b.createdAt !== a.createdAt) {
+      return b.createdAt.localeCompare(a.createdAt);
+    }
+    return b.taskId.localeCompare(a.taskId);
+  });
+}
+
 export interface ReplayDrTabProps {
   readonly replayResult: OfflineReplayDebugResultDto | null;
   readonly backups: readonly BackupSnapshotDto[];
   readonly drills: readonly RecoveryDrillDto[];
   readonly gcPlanResult: ArtifactGcPlanResultDto | null;
+  readonly recentTasks?: readonly ReplayRecentTaskOption[] | undefined;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
+  readonly guardUncertain?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onRunReplay: (input: {
     readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
@@ -56,7 +88,10 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
     backups,
     drills,
     gcPlanResult,
+    recentTasks,
     busyAction,
+    guardBlocked: _guardBlocked = false,
+    guardUncertain = false,
     onValidationError,
     onRunReplay,
     onCreateBackup,
@@ -64,7 +99,19 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
     onEvaluateGcPlan,
   } = props;
 
+  const { overview } = useWorkspaceData();
+  const availableRecentTasks: readonly ReplayRecentTaskOption[] =
+    recentTasks !== undefined
+      ? recentTasks.slice(0, 12)
+      : overview?.recentTasks !== undefined
+        ? overview.recentTasks.slice(0, 12)
+        : sortTasksNewestFirst(overview?.tasks ?? []).slice(0, 12);
+
+  // Replay / GC are read-only; Backup & DR Drill remain available while company is STOPPED.
+  const drControlDisabled = Boolean(busyAction) || Boolean(guardUncertain);
+
   // Replay Debugger form
+  const [selectedRecentTaskId, setSelectedRecentTaskId] = useState<string>('');
   const [replayMode, setReplayMode] = useState<'INSPECT' | 'OFFLINE_REPLAY'>('OFFLINE_REPLAY');
   const [replayFromIso, setReplayFromIso] = useState<string>('');
   const [replayCutoffIso, setReplayCutoffIso] = useState<string>('');
@@ -88,11 +135,45 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
   const [gcPolicyAllowed, setGcPolicyAllowed] = useState<boolean>(true);
   const [gcDeleteFenced, setGcDeleteFenced] = useState<boolean>(true);
   const [gcHeldIdsCsv, setGcHeldIdsCsv] = useState<string>('');
+  const [pendingDrillConfirm, setPendingDrillConfirm] = useState<{
+    readonly backupSnapshotId: string;
+    readonly externalAnchorEpoch: number;
+    readonly reconciliationInventoryRef: string;
+    readonly approvalRef?: string;
+    readonly fenceOldSite: boolean;
+  } | null>(null);
 
   const resolvedBackupId =
     drillBackupId.length > 0 && backups.some((b) => b.snapshotId === drillBackupId)
       ? drillBackupId
       : (backups[0]?.snapshotId ?? '');
+  const hasAvailableBackup = backups.length > 0 && resolvedBackupId.length > 0;
+  const drDrillDisabled = drControlDisabled || !hasAvailableBackup;
+
+  const selectedRecentTask =
+    selectedRecentTaskId.length > 0
+      ? availableRecentTasks.find((t) => t.taskId === selectedRecentTaskId) ?? null
+      : null;
+
+  const handleSelectRecentTask = (taskId: string): void => {
+    setSelectedRecentTaskId(taskId);
+    const matched = availableRecentTasks.find((t) => t.taskId === taskId);
+    if (matched === undefined) {
+      return;
+    }
+    const createdMs = Date.parse(matched.createdAt);
+    if (Number.isFinite(createdMs)) {
+      setReplayFromIso(new Date(createdMs).toISOString());
+    }
+    if (matched.completedAt !== null) {
+      const completedMs = Date.parse(matched.completedAt);
+      if (Number.isFinite(completedMs)) {
+        setReplayCutoffIso(new Date(completedMs).toISOString());
+        return;
+      }
+    }
+    setReplayCutoffIso('');
+  };
 
   const handleRunReplaySubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
@@ -141,7 +222,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
     });
   };
 
-  const handleDrillSubmit = async (e: FormEvent): Promise<void> => {
+  const handleDrillSubmit = (e: FormEvent): void => {
     e.preventDefault();
     const parsedBackup = parseOptionalUuidInput(resolvedBackupId, 'backupSnapshotId');
     if (!parsedBackup.ok || parsedBackup.value === undefined) {
@@ -163,7 +244,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
       return;
     }
 
-    await onExecuteDrill({
+    setPendingDrillConfirm({
       backupSnapshotId: parsedBackup.value,
       externalAnchorEpoch: parsedAnchor.value,
       reconciliationInventoryRef: drillInventoryRef.trim(),
@@ -206,6 +287,61 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
               {replayResult.diverged ? 'DIVERGED' : replayResult.valid ? 'VERIFIED' : 'BLOCKED'}
             </span>
           )}
+        </div>
+
+        <div
+          data-testid="replay-recent-task-helper"
+          className="ledger-card"
+          style={{
+            marginBottom: '12px',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'flex-end',
+            gap: '12px',
+          }}
+        >
+          <label className="field field-wide" style={{ flex: '1 1 260px', minWidth: 0 }}>
+            <span>选择近期任务（快速定位回放窗口）</span>
+            <select
+              aria-label="选择近期任务"
+              style={{ width: '100%' }}
+              value={selectedRecentTaskId}
+              onChange={(e) => handleSelectRecentTask(e.target.value)}
+            >
+              {availableRecentTasks.length === 0 ? (
+                <option value="">暂无近期任务</option>
+              ) : (
+                <>
+                  <option value="">选择近期任务以自动填充 From / Cutoff ISO…</option>
+                  {availableRecentTasks.map((t) => (
+                    <option key={t.taskId} value={t.taskId}>
+                      {t.title} ({t.status}) · {t.taskId.slice(0, 8)}
+                    </option>
+                  ))}
+                </>
+              )}
+            </select>
+          </label>
+          <div
+            style={{
+              flex: '1 1 260px',
+              minWidth: 0,
+              fontSize: '12px',
+              color: 'var(--ds-text-secondary, #475569)',
+              lineHeight: 1.5,
+            }}
+          >
+            {selectedRecentTask !== null ? (
+              <>
+                已定位任务 <strong className="mono">{selectedRecentTask.taskId}</strong>
+                （已自动填充起始 UTC 时间窗口，可按需微调 From / Cutoff ISO 后执行只读回放）。
+              </>
+            ) : availableRecentTasks.length > 0 ? (
+              '从下拉列表选择近期任务即可自动填充回放起止时间窗口，无需手动查找任务 ID 或 UTC 时间戳。'
+            ) : (
+              '暂无近期任务：可先在「执行与运行态」创建任务，或直接填写下方 From ISO / Cutoff ISO 运行只读回放。'
+            )}
+          </div>
         </div>
 
         <form
@@ -285,7 +421,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
               </label>
             </>
           )}
-          <label className="field" style={{ flex: 1, minWidth: '280px' }}>
+          <label className="field" style={{ flex: 1, minWidth: 'min(100%, 280px)' }}>
             <span>Expected Fixture Calls JSON (Optional)</span>
             <textarea
               rows={2}
@@ -377,7 +513,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
                 onChange={(e) => setBackupPrefix(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={drControlDisabled}>
               Create Verified Backup
             </button>
           </form>
@@ -385,7 +521,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
           <form
             className="inline-form"
             style={{ borderTop: 'none', paddingTop: 0 }}
-            onSubmit={(e) => void handleDrillSubmit(e)}
+            onSubmit={handleDrillSubmit}
           >
             <label className="field field-wide">
               <span>Backup Snapshot</span>
@@ -430,17 +566,47 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
                 onChange={(e) => setDrillApprovalRef(e.target.value)}
               />
             </label>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={drillFenceOldSite}
-                onChange={(e) => setDrillFenceOldSite(e.target.checked)}
-              />
-              Fence Old Site
-            </label>
-            <button type="submit" className="btn btn-danger" disabled={busyAction}>
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                flex: '1 1 260px',
+                minWidth: 0,
+              }}
+            >
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={drillFenceOldSite}
+                  onChange={(e) => setDrillFenceOldSite(e.target.checked)}
+                />
+                Fence Old Site
+              </label>
+              <span
+                data-testid="dr-fence-old-site-warning"
+                style={{
+                  fontSize: '12px',
+                  color: 'var(--ds-danger-text, #b91c1c)',
+                  lineHeight: 1.45,
+                }}
+              >
+                高风险：勾选后将永久隔离旧站点以防脑裂，演练前请确认最新快照已就绪
+              </span>
+            </div>
+            <button type="submit" className="btn btn-danger" disabled={drDrillDisabled}>
               Execute DR Drill
             </button>
+            {!hasAvailableBackup && (
+              <div
+                className="banner-warn"
+                role="status"
+                data-testid="dr-drill-no-backup-hint"
+                style={{ width: '100%' }}
+              >
+                请先创建快照备份，再执行灾难恢复演练。
+              </div>
+            )}
           </form>
         </div>
 
@@ -631,6 +797,37 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDrillConfirm !== null}
+        onClose={() => setPendingDrillConfirm(null)}
+        onConfirm={() => {
+          if (pendingDrillConfirm === null) {
+            return;
+          }
+          const target = pendingDrillConfirm;
+          setPendingDrillConfirm(null);
+          void onExecuteDrill(target);
+        }}
+        title={
+          pendingDrillConfirm?.fenceOldSite
+            ? '确认执行灾难恢复演练并永久隔离旧站点？'
+            : '确认执行灾难恢复演练（DR Drill）？'
+        }
+        description={
+          pendingDrillConfirm !== null
+            ? `${
+                pendingDrillConfirm.fenceOldSite
+                  ? '高风险警告：已勾选 Fence Old Site，演练将永久吊销旧站点租约与智能体凭证以防止脑裂（不可逆）。'
+                  : '即将基于所选快照执行灾难恢复演练并推进恢复纪元。'
+              } 快照：${pendingDrillConfirm.backupSnapshotId.slice(0, 8)} · 外部锚点纪元：${pendingDrillConfirm.externalAnchorEpoch} · 清单引用：${pendingDrillConfirm.reconciliationInventoryRef}`
+            : ''
+        }
+        confirmLabel="确认执行 DR Drill"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

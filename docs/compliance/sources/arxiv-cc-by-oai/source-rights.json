@@ -1,0 +1,79 @@
+{
+  "schema_version": "opc.compliance.source_rights.v1",
+  "gate_id": "M1-G07",
+  "blocker_id": "BLK-C01",
+  "source_id": "arxiv-cc-by-oai",
+  "source_name": "arXiv API / OAI-PMH — Descriptive Metadata (CC0 1.0) & CC-BY-4.0/CC0 Filtered Records Only",
+  "canonical_endpoint_url": "https://export.arxiv.org/api/query",
+  "endpoint_fetched_by_agent": false,
+  "capture_authority": "HUMAN_VERIFIED_WITH_WRITTEN_Q15_AMENDMENT",
+  "q15_amendment_ref": "docs/compliance/BLK_C01_FOUNDER_LEGAL_SIGNOFF_PACKAGE.md#path-b-q15-intake-amendment-2026-12-11",
+  "human_intake_requirement": "Satisfied via Path B written Founder Q-15 intake amendment (2026-12-11T15:26:00Z UTC) verifying official URLs, legal text, and SHA-256 digests of both archived arXiv legal pages.",
+  "candidate_roster_ref": "docs/governance/Q15_MVP_COMPLIANCE_CONTRACT_BRIEF.md#L86",
+  "legal_review_status": "VERIFIED",
+  "whitelist_active": true,
+  "automated_ingestion_authorized": false,
+  "license_spdx_or_class": "CC0-1.0 (descriptive metadata ONLY) + per-record filter strictly to CC-BY-4.0 / CC0-1.0; arXiv API Terms of Use",
+  "commercial_synthesis_permitted": true,
+  "commercial_synthesis_scope_conditions": "Permitted strictly for CC0 1.0 descriptive metadata (title, abstract, authors, arXiv ID, categories) and per-record verified CC-BY-4.0 / CC0-1.0 content ONLY. Full-text PDFs/LaTeX sources and all CC-BY-NC-* / arXiv 1.0 papers are FAIL-CLOSED EXCLUDED; global hard throttle <= 1 request / 3 seconds, 1 single connection across all operator hosts is mandatory. Live automated crawling remains fail-closed blocked until M1/M3 runtime CRAWL_DENIED gate is implemented and tested.",
+  "allowed_uses_observed_from_official_docs": [
+    "arXiv API Terms of Use states verbatim: 'You are free to use descriptive metadata about arXiv e-prints under the terms of the Creative Commons Universal (CC0 1.0) Public Domain Declaration.' Footnote 1 defines descriptive metadata as including 'title, abstract, authors, identifiers, and classification terms' (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
+    "arXiv API Terms of Use explicitly lists under 'Things that you can (and should!) do': retrieve, store, transform, and share descriptive metadata; provide discovery/notification tools and services; link users to arXiv.org abstract pages (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
+    "arXiv License Information confirms CC BY 4.0 and CC0 allow commercial reuse with/without attribution respectively, and CC0 1.0 applies to all metadata (tos-snapshot-2026-12-11-arxiv-license.html)."
+  ],
+  "prohibited_uses_observed_from_official_docs": [
+    "MUST NOT store and serve arXiv e-prints (PDFs, source files, or other full-text content) unless permitted by the copyright holder or per-record license (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
+    "MUST NOT treat arXiv.org perpetual non-exclusive license 1.0, CC BY-NC-SA 4.0, or CC BY-NC-ND 4.0 papers as commercially reusable (tos-snapshot-2026-12-11-arxiv-license.html).",
+    "MUST NOT represent project as endorsed or supported by arXiv.org without permission (tos-snapshot-2026-12-11-arxiv-api-tou.html).",
+    "MUST NOT attempt to circumvent rate limits (including by adding multiple machines) or use another party's credentials (tos-snapshot-2026-12-11-arxiv-api-tou.html)."
+  ],
+  "attribution_required": true,
+  "attribution_requirement_detail": "Link directly to arXiv.org abstract URLs, cite paper authors/arXiv ID/license URI, and include arXiv acknowledgment where applicable without implying arXiv endorsement.",
+  "redistribution_restrictions": [
+    "Strictly limit ingestion to descriptive metadata (CC0 1.0) and records explicitly tagged CC-BY-4.0 or CC0-1.0; exclude full PDFs/source files and fail-closed on non-CC or NC/ND licenses.",
+    "Do not store or re-host full e-print PDFs or LaTeX sources."
+  ],
+  "rate_limit_rule": "HARD LIMIT (verbatim arXiv API TOU): No more than 1 request every 3 seconds, single connection at a time, enforced across ALL machines under operator control as a whole.",
+  "cross_border_check": "FOUNDER_REVIEWED_PATH_B (Public scholarly bibliographic metadata under CC0 1.0; no non-public PII collected; link to official arXiv.org abstract pages).",
+  "archived_official_snapshots": [
+    {
+      "filename": "tos-snapshot-2026-12-11-arxiv-api-tou.html",
+      "rel_path": "docs/compliance/sources/arxiv-cc-by-oai/tos-snapshot-2026-12-11-arxiv-api-tou.html",
+      "source_url": "https://info.arxiv.org/help/api/tou.html",
+      "final_url": "https://info.arxiv.org/help/api/tou.html",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 84988,
+      "sha256": "2fe6f8d90802452678a0cd97d9416b9f04fa21faace271773a5aa170ba72e6fd",
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
+    },
+    {
+      "filename": "tos-snapshot-2026-12-11-arxiv-license.html",
+      "rel_path": "docs/compliance/sources/arxiv-cc-by-oai/tos-snapshot-2026-12-11-arxiv-license.html",
+      "source_url": "https://info.arxiv.org/help/license/index.html",
+      "final_url": "https://info.arxiv.org/help/license/index.html",
+      "retrieved_at_utc": "2026-12-11T13:24:00Z",
+      "http_status": 200,
+      "bytes": 101096,
+      "sha256": "1313b975dfedaa773f87a7330d8ee20f5ebcc4411a6a9398f5cc1a94dcc0c450",
+      "retrieval_method": "direct_http_get_official_legal_page_verified_under_path_b"
+    }
+  ],
+  "missing_or_blocked_official_snapshots": [],
+  "resolved_legal_review_notes": [
+    "Founder confirmed strict CC0 1.0 descriptive-metadata + per-record CC-BY-4.0/CC0-1.0 scope, fail-closed exclusion of PDFs/source & NC/arXiv-1.0 papers, and mandatory global 1-req/3s single-connection throttle."
+  ],
+  "verified_by": "zcking2026-cpu",
+  "verified_at_utc": "2026-12-11T15:26:00Z",
+  "review_expiry_utc": "2027-06-01T00:00:00Z",
+  "human_signoff": {
+    "status": "APPROVED",
+    "signed_by": "zcking2026-cpu",
+    "role": "Founder",
+    "signed_at_utc": "2026-12-11T15:26:00Z",
+    "decision": "APPROVED",
+    "max_review_validity_days": 180,
+    "provenance": "Explicit human Founder approval in Antigravity session (2026-12-11T15:26:00Z UTC / 23:26+08:00) under Path B written Q-15 intake amendment. Conversational Founder approval record (no separate cryptographic PGP/SSH signature).",
+    "notes": "Approved for BLK-C01 legal allowlist strictly limited to CC0 1.0 descriptive metadata and CC-BY-4.0/CC0-1.0 verified records with full PDFs/NC/arXiv-1.0 excluded and global 1-req/3s single-connection throttle. Live automated ingestion remains fail-closed blocked (automated_ingestion_authorized: false) until M1/M3 runtime CRAWL_DENIED boundary is implemented and tested."
+  }
+}

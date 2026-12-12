@@ -527,7 +527,15 @@ describe('M2 Task 7: Control Plane M2 API, opc CLI & Founder Console v0.2', () =
             orgId: installBody.orgs.hr.id,
             title: 'Transcode onboarding clip',
             idempotencyKey: 'http-flow-task-1',
-            steps: [{ stepKey: 's1', title: 'Transcode', executionTier: 'T0' }],
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Transcode',
+                executionTier: 'T0',
+                capabilityRef: 'text.dedupe_lines',
+                input: { text: 'sample\nsample' },
+              },
+            ],
           },
         });
         expect(taskRes.statusCode).toBe(201);
@@ -803,7 +811,15 @@ describe('M2 Task 7: Control Plane M2 API, opc CLI & Founder Console v0.2', () =
             orgId: installBody.orgs.hr.id,
             title: 'Direct call + consumer task',
             idempotencyKey: 'http-flow-task-2',
-            steps: [{ stepKey: 's1', title: 'Direct', executionTier: 'T0' }],
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Direct',
+                executionTier: 'T0',
+                capabilityRef: 'text.dedupe_lines',
+                input: { text: 'sample\nsample' },
+              },
+            ],
           },
         });
         expect(task2Res.statusCode).toBe(201);

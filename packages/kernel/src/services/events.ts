@@ -4,10 +4,10 @@ import {
   OpcError,
   companyId,
   principalId,
+  sanitizeEventPayloadForPublicView,
   type CompanyId,
   type PrincipalId,
 } from '@opc/shared';
-import type { PoolClient } from 'pg';
 import { CommandBus, type CommandExecutionResult } from '../bus.js';
 import {
   assertNonEmptyText,
@@ -195,41 +195,6 @@ function mapSubscriptionRow(
     status: row.status,
     version: parseSafeIntColumn(row.version, 'event_subscription.version'),
     latestVisibleSeq: latestVisibleSeq.toString(),
-  };
-}
-
-async function resolveOwnedActiveSubscriptionAuth(
-  client: PoolClient,
-  targetCompanyId: CompanyId,
-  actorPrincipalId: PrincipalId,
-  subscriptionId: string,
-): Promise<{ readonly resource: { readonly companyId: CompanyId } }> {
-  const validSubId = assertUuidString(subscriptionId, 'subscriptionId');
-  const res = await client.query<{
-    readonly company_id: string;
-    readonly principal_id: string;
-  }>(
-    'SELECT company_id, principal_id FROM opc.event_subscription WHERE id = $1',
-    [validSubId],
-  );
-  const row = res.rows[0];
-  if (row === undefined) {
-    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Event subscription not found or access denied');
-  }
-  if (row.company_id !== targetCompanyId) {
-    return {
-      resource: {
-        companyId: companyId(row.company_id),
-      },
-    };
-  }
-  if (row.principal_id !== actorPrincipalId) {
-    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Event subscription not found or access denied');
-  }
-  return {
-    resource: {
-      companyId: companyId(row.company_id),
-    },
   };
 }
 
@@ -508,17 +473,20 @@ export async function readEvents(
       afterSeq: afterSeq !== undefined ? afterSeq.toString() : null,
       limit,
     },
-    resolveAuthContext: async (tx) =>
-      await resolveOwnedActiveSubscriptionAuth(tx.client, tx.companyId, tx.actor.principalId, subId),
+    resolveAuthContext: async (tx) => ({
+      resource: {
+        companyId: tx.companyId,
+      },
+    }),
     handler: async (tx) => {
       const subRes = await tx.client.query<RawSubscriptionRow>(
         `SELECT
            id, company_id, principal_id, purpose, scope_ref,
            generation, base_outbox_seq, acked_seq, status, version
          FROM opc.event_subscription
-         WHERE company_id = $1 AND id = $2
+         WHERE company_id = $1 AND id = $2 AND principal_id = $3
          FOR SHARE`,
-        [tx.companyId, subId],
+        [tx.companyId, subId, tx.actor.principalId],
       );
       const subRow = subRes.rows[0];
       if (subRow === undefined) {
@@ -608,7 +576,7 @@ export async function readEvents(
         aggregateId: row.aggregate_id,
         causationCommandId: row.causation_command_id,
         actorPrincipalId: row.actor_principal_id !== null ? principalId(row.actor_principal_id) : null,
-        payload: row.payload_json,
+        payload: sanitizeEventPayloadForPublicView(row.payload_json),
         createdAtIso: parseTimestampColumn(row.created_at, 'outbox_event.created_at').iso,
       }));
 
@@ -664,17 +632,20 @@ export async function ackEvents(
       ackedSeq: requestedAckedSeq.toString(),
       expectedVersion: expectedVersion ?? null,
     },
-    resolveAuthContext: async (tx) =>
-      await resolveOwnedActiveSubscriptionAuth(tx.client, tx.companyId, tx.actor.principalId, subId),
+    resolveAuthContext: async (tx) => ({
+      resource: {
+        companyId: tx.companyId,
+      },
+    }),
     handler: async (tx) => {
       const subRes = await tx.client.query<RawSubscriptionRow>(
         `SELECT
            id, company_id, principal_id, purpose, scope_ref,
            generation, base_outbox_seq, acked_seq, status, version
          FROM opc.event_subscription
-         WHERE company_id = $1 AND id = $2
+         WHERE company_id = $1 AND id = $2 AND principal_id = $3
          FOR UPDATE`,
-        [tx.companyId, subId],
+        [tx.companyId, subId, tx.actor.principalId],
       );
       const subRow = subRes.rows[0];
       if (subRow === undefined) {

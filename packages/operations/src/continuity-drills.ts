@@ -41,6 +41,8 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
+  wasDeniedAuditRecorded,
   withTransaction,
   type CommandExecutionResult,
   type CommandHandlerOutput,
@@ -825,25 +827,6 @@ async function collectContinuityNestedCompanyContext(
   };
 }
 
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
-}
-
 async function checkSiblingCommandReceiptInTx<TResult>(params: {
   readonly tx: LockedCommandTx;
   readonly siblingOperations: readonly CoreCommandName[];
@@ -981,6 +964,11 @@ async function executePublishWithStopFallback<TResult>(params: {
           companyId: params.companyId,
           actorPrincipalId: params.actorPrincipalId,
           idempotencyKey: params.idempotencyKey,
+          deniedAuditTarget: {
+            targetType: params.targetType,
+            targetId: params.targetId,
+            metadata: params.payload,
+          },
           payload: params.payload,
           resolveAuthContext: params.resolveAuthContext,
           handler: wrappedHandler,
@@ -995,6 +983,11 @@ async function executePublishWithStopFallback<TResult>(params: {
           companyId: params.companyId,
           actorPrincipalId: params.actorPrincipalId,
           idempotencyKey: params.idempotencyKey,
+          deniedAuditTarget: {
+            targetType: params.targetType,
+            targetId: params.targetId,
+            metadata: params.payload,
+          },
           payload: params.payload,
           resolveAuthContext: async (tx) => {
             const base = await params.resolveAuthContext(tx);
@@ -1912,6 +1905,7 @@ async function preflightContinuityDrill(params: {
     });
   } catch (error) {
     if (
+      !wasDeniedAuditRecorded(error) &&
       error instanceof OpcError &&
       (error.code === 'FORBIDDEN' ||
         error.code === 'UNAUTHORIZED' ||
@@ -2284,6 +2278,11 @@ export async function registerContinuityPlan(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'provider_continuity_plan',
+          targetId: requestedPlanId ?? providerKey,
+          metadata: busPayload,
+        },
         payload: busPayload,
         resolveAuthContext: async (tx) => {
           const refs: { readonly table: ContinuityTenantTable; readonly id: string | null }[] = [
@@ -4757,6 +4756,11 @@ export async function unblockDrainedWorkerClaims(
         companyId: validCompanyId,
         actorPrincipalId: validActorPrincipalId,
         idempotencyKey: normalizedIdempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'principal',
+          targetId: validWorkerPrincipalId,
+          metadata: busPayload,
+        },
         payload: busPayload,
         resolveAuthContext: async (tx) =>
           await collectContinuityNestedCompanyContext(tx.client, tx.companyId, [

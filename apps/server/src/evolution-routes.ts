@@ -33,6 +33,7 @@ import {
   quarantineOrRevokeCapability,
   queryBiTemporalMemory,
   queryHybridRag,
+  reconcileCapabilityHeadToGateway,
   recordCapabilityEvaluation,
   recordExecutionExperience,
   recordExperimentOutcome,
@@ -44,6 +45,7 @@ import {
   revokeMemoryOrSource,
   runSandboxedRdTask,
   transitionCapabilityVersion,
+  unbindCompanyCapabilityTools,
   verifyChangeCandidate,
   verifyMemory,
   type CapabilityScopeCeiling,
@@ -92,7 +94,7 @@ import {
 export interface RegisterEvolutionRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
-  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly embeddingProvider?: EmbeddingProviderPort | null;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
@@ -633,7 +635,19 @@ export function registerEvolutionRoutes(
     experimentArmRunner,
     experimentOutputEvaluator,
   } = options;
-  const embeddingProvider = options.embeddingProvider ?? new DeterministicEmbeddingProvider();
+  const embeddingProvider: EmbeddingProviderPort | null =
+    options.embeddingProvider === null
+      ? null
+      : (options.embeddingProvider ?? new DeterministicEmbeddingProvider());
+  const requireEmbeddingProvider = (): EmbeddingProviderPort => {
+    if (embeddingProvider === null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Embedding provider is explicitly disabled (OPC_EMBEDDING_PROVIDER=none)',
+      );
+    }
+    return embeddingProvider;
+  };
 
   // --- Memory & Bi-Temporal Hybrid RAG ---
 
@@ -683,7 +697,7 @@ export function registerEvolutionRoutes(
     const body = parseWithZod(PROPOSE_MEMORY_BODY_SCHEMA, request.body, 'propose memory body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await proposeMemory(bus, embeddingProvider, {
+    const execResult = await proposeMemory(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
@@ -813,9 +827,12 @@ export function registerEvolutionRoutes(
       ...(mcpGateway !== undefined
         ? {
             onDisabled: (disabledToolNames: readonly string[]) => {
-              for (const toolName of disabledToolNames) {
-                mcpGateway.unregisterTool(toolName);
-              }
+              unbindCompanyCapabilityTools(
+                mcpGateway,
+                auth.companyId,
+                undefined,
+                disabledToolNames,
+              );
             },
           }
         : {}),
@@ -855,7 +872,7 @@ export function registerEvolutionRoutes(
     const auth = await authenticateBearerRequest(pool, request);
     const body = parseWithZod(QUERY_HYBRID_RAG_BODY_SCHEMA, request.body, 'hybrid rag query body');
 
-    const execResult = await queryHybridRag(bus, embeddingProvider, {
+    const execResult = await queryHybridRag(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       queryText: body.queryText,
@@ -1005,6 +1022,32 @@ export function registerEvolutionRoutes(
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
     });
 
+    if (!execResult.replayed && mcpGateway !== undefined) {
+      const { capability, version, head } = execResult.result;
+      if (artifactStore !== undefined && sandboxRunner !== undefined) {
+        try {
+          await reconcileCapabilityHeadToGateway({
+            pool,
+            companyId: auth.companyId,
+            capabilityId: capability.capabilityId,
+            mcpGateway,
+            artifactStore,
+            sandboxRunner,
+          });
+        } catch (err: unknown) {
+          request.log.warn({ err }, 'Post-transition tool capability sync to MCP gateway failed');
+        }
+      } else if (
+        !head.enabled ||
+        head.quarantined ||
+        (head.activeVersionId === version.versionId &&
+          version.status !== 'ACTIVE' &&
+          version.status !== 'CANARY')
+      ) {
+        unbindCompanyCapabilityTools(mcpGateway, auth.companyId, capability.capabilityId);
+      }
+    }
+
     return await sendCommandResult(reply, execResult, 200);
   });
 
@@ -1034,6 +1077,26 @@ export function registerEvolutionRoutes(
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
     });
 
+    if (!execResult.replayed && mcpGateway !== undefined) {
+      const { capability, head } = execResult.result;
+      if (artifactStore !== undefined && sandboxRunner !== undefined) {
+        try {
+          await reconcileCapabilityHeadToGateway({
+            pool,
+            companyId: auth.companyId,
+            capabilityId: capability.capabilityId,
+            mcpGateway,
+            artifactStore,
+            sandboxRunner,
+          });
+        } catch (err: unknown) {
+          request.log.warn({ err }, 'Post-publish tool capability sync to MCP gateway failed');
+        }
+      } else if (!head.enabled || head.quarantined) {
+        unbindCompanyCapabilityTools(mcpGateway, auth.companyId, capability.capabilityId);
+      }
+    }
+
     return await sendCommandResult(reply, execResult, 200);
   });
 
@@ -1057,10 +1120,12 @@ export function registerEvolutionRoutes(
       reason: body.reason,
       ...(mcpGateway !== undefined
         ? {
-            onDisabled: (_slug: string, disabledToolNames: readonly string[]) => {
-              for (const name of disabledToolNames) {
-                mcpGateway.unregisterTool(name);
-              }
+            onDisabled: () => {
+              unbindCompanyCapabilityTools(
+                mcpGateway,
+                auth.companyId,
+                capabilityId(params.capabilityId),
+              );
             },
           }
         : {}),
@@ -1265,6 +1330,7 @@ export function registerEvolutionRoutes(
     const execResult = await decideChangeProposal(
       bus,
       {
+        pool,
         ...(mcpGateway !== undefined ? { mcpGateway } : {}),
         ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
         ...(artifactStore !== undefined ? { artifactStore } : {}),
@@ -1300,7 +1366,7 @@ export function registerEvolutionRoutes(
     );
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await recordExecutionExperience(bus, embeddingProvider, {
+    const execResult = await recordExecutionExperience(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
@@ -1340,7 +1406,7 @@ export function registerEvolutionRoutes(
       'execution rag query body',
     );
 
-    const execResult = await retrieveExecutionExperiences(bus, embeddingProvider, {
+    const execResult = await retrieveExecutionExperiences(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       queryText: body.queryText,

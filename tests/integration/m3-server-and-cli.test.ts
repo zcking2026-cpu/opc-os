@@ -1373,7 +1373,11 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             proposal: { status: 'ACTIVE' },
             registeredToolName: 'news.dedupe_batch',
           });
-          expect(mcpGateway.hasTool('news.dedupe_batch')).toBe(true);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.dedupe_batch')).toBe(true);
+          expect(mcpGateway.hasTool('news.dedupe_batch')).toBe(false);
+          expect(
+            mcpGateway.hasCompanyTool('00000000-0000-4000-8000-000000000999', 'news.dedupe_batch'),
+          ).toBe(false);
 
           // 6. Revoke -> immediately unregisters live MCP tool
           const revokeRes = await app.inject({
@@ -1393,7 +1397,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             proposal: { status: 'QUARANTINED' },
             unregisteredToolName: 'news.dedupe_batch',
           });
-          expect(mcpGateway.hasTool('news.dedupe_batch')).toBe(false);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.dedupe_batch')).toBe(false);
 
           // 7. POST /api/capabilities/:id/quarantine unregisters live MCP tool whose spec.toolName !== capability.slug!
           const aliasBaselineHash = computeEmptyCapabilityBaselineHash('tools.news_alias');
@@ -1458,7 +1462,8 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             capabilityPublishResult: { capability: { capabilityId: string } } | null;
           };
           expect(aliasPromoteBody.registeredToolName).toBe('news.alias_live_tool');
-          expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(true);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.alias_live_tool')).toBe(true);
+          expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(false);
           const aliasCapId = aliasPromoteBody.capabilityPublishResult!.capability.capabilityId;
 
           const capQuarantineAliasRes = await app.inject({
@@ -1476,7 +1481,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             headDisabled: true,
             disabledToolNames: expect.arrayContaining(['news.alias_live_tool', 'tools.news_alias']),
           });
-          expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(false);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.alias_live_tool')).toBe(false);
 
           // 8. POST /api/memory/revoke immediately unregisters live MCP tool (spec.toolName !== slug) linked via DERIVED_FROM
           const upstreamMemRes = await app.inject({
@@ -1561,10 +1566,11 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             capabilityPublishResult: { capability: { capabilityId: string } } | null;
           };
           expect(derivedPromoteBody.registeredToolName).toBe('news.derived_live_tool');
-          expect(mcpGateway.hasTool('news.derived_live_tool')).toBe(true);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.derived_live_tool')).toBe(true);
+          expect(mcpGateway.hasTool('news.derived_live_tool')).toBe(false);
           const derivedCapId = derivedPromoteBody.capabilityPublishResult!.capability.capabilityId;
 
-          const liveBeforeRevoke = await mcpGateway.callTool({
+          const liveBeforeRevoke = await mcpGateway.callToolForCompany(boot.companyId, {
             callId: 'call-before-mem-revoke',
             toolName: 'news.derived_live_tool',
             arguments: { datasetId: 'D', items: [] },
@@ -1602,9 +1608,9 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
               'tools.news_derived',
             ]),
           });
-          expect(mcpGateway.hasTool('news.derived_live_tool')).toBe(false);
+          expect(mcpGateway.hasCompanyTool(boot.companyId, 'news.derived_live_tool')).toBe(false);
           await expect(
-            mcpGateway.callTool({
+            mcpGateway.callToolForCompany(boot.companyId, {
               callId: 'call-after-mem-revoke',
               toolName: 'news.derived_live_tool',
               arguments: { datasetId: 'D', items: [] },

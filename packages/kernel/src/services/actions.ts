@@ -3,8 +3,11 @@ import {
   assertActionTransition,
   assertDispatchAttemptTransition,
   evaluateCommandAuthorization,
+  hasActiveGrant,
   type ActionIntentStatus,
   type DispatchAttemptStatus,
+  type StepStatus,
+  type TaskStatus,
 } from '@opc/domain';
 import {
   OpcError,
@@ -16,6 +19,7 @@ import {
   microUsd,
   nonNegativeMicroUsd,
   principalId,
+  redactSensitiveDestinationText,
   runId,
   stepId,
   taskId,
@@ -60,6 +64,7 @@ import { assertCanaryWorkerEpochActiveInTx } from './tasks.js';
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const DUMMY_PRINCIPAL_ID = principalId('00000000-0000-0000-0000-000000000000');
+const ALT_DUMMY_PRINCIPAL_ID = principalId('00000000-0000-0000-0000-000000000001');
 
 export type ApprovalStatus = 'PENDING' | 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'EXPIRED';
 export type AttemptOutcomeKind = 'EFFECT_CONFIRMED' | 'UNKNOWN' | 'NOT_SENT';
@@ -251,6 +256,14 @@ export interface RecordAttemptOutcomeResult {
   readonly outcomeAt: string;
 }
 
+export interface RecordHandedOffAttemptUnknownInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly dispatchAttemptId: string;
+  readonly errorDetail?: string;
+}
+
 export interface ReconcileFactInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
@@ -360,6 +373,8 @@ export interface ActionIntentDetailView {
   readonly reservationId: string | null;
   readonly estimatedCostMicroUsd: string;
   readonly requiresApproval: boolean;
+  readonly latestApprovalId?: ApprovalId | null;
+  readonly latestApprovalStatus?: ApprovalStatus | null;
   readonly version: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -741,6 +756,9 @@ async function lockAndVerifyLeaseInOrder(
   tx: LockedCommandTx,
   targetLeaseId: LeaseId,
   expectedFencingEpoch: number | undefined,
+  options?: {
+    readonly rejectTaskCancellation?: boolean;
+  },
 ): Promise<{
   readonly taskId: TaskId;
   readonly stepId: StepId;
@@ -748,6 +766,9 @@ async function lockAndVerifyLeaseInOrder(
   readonly epoch: number;
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
+  readonly taskStatus: TaskStatus;
+  readonly stepStatus: StepStatus;
+  readonly inActivePlan: boolean;
 }> {
   const leaseLookup = await tx.client.query<{
     readonly task_id: string;
@@ -769,13 +790,19 @@ async function lockAndVerifyLeaseInOrder(
   const targetRunId = runId(lookupRow.run_id);
 
   // Canonical lock order: task -> step -> run -> lease.
-  const taskExists = await tx.client.query<{ readonly id: string }>(
-    `SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
-    [tx.companyId, targetTaskId],
-  );
+  const taskRow = (
+    await tx.client.query<{ readonly id: string; readonly status: TaskStatus }>(
+      `SELECT id, status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+      [tx.companyId, targetTaskId],
+    )
+  ).rows[0];
   const stepRow = (
-    await tx.client.query<{ readonly epoch: string | number }>(
-      `SELECT epoch FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+    await tx.client.query<{
+      readonly epoch: string | number;
+      readonly status: StepStatus;
+      readonly in_active_plan: boolean;
+    }>(
+      `SELECT epoch, status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
       [tx.companyId, targetStepId],
     )
   ).rows[0];
@@ -809,7 +836,7 @@ async function lockAndVerifyLeaseInOrder(
   ).rows[0];
 
   if (
-    taskExists.rows[0] === undefined ||
+    taskRow === undefined ||
     stepRow === undefined ||
     runExists.rows[0] === undefined ||
     leaseRow === undefined
@@ -826,14 +853,33 @@ async function lockAndVerifyLeaseInOrder(
   );
 
   if (
-    !leaseRow.active ||
-    leaseRow.revoked ||
-    leaseRow.is_expired ||
     leaseRow.worker_principal_id !== tx.actor.principalId ||
-    leaseEpoch !== stepEpoch ||
-    (expectedFencingEpoch !== undefined && leaseEpoch !== expectedFencingEpoch) ||
     leaseStopEpoch !== tx.guard.stopEpoch ||
     leaseRecoveryEpoch !== tx.guard.recoveryEpoch
+  ) {
+    throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
+  }
+
+  if (
+    options?.rejectTaskCancellation === true &&
+    (taskRow.status === 'CANCELLING' || taskRow.status === 'CANCELLED')
+  ) {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      'Cannot dispatch/commit external effect for a cancelling or cancelled task',
+      {
+        taskId: targetTaskId,
+        taskStatus: taskRow.status,
+      },
+    );
+  }
+
+  if (
+    leaseEpoch !== stepEpoch ||
+    (expectedFencingEpoch !== undefined && leaseEpoch !== expectedFencingEpoch) ||
+    !leaseRow.active ||
+    leaseRow.revoked ||
+    leaseRow.is_expired
   ) {
     throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
   }
@@ -845,7 +891,48 @@ async function lockAndVerifyLeaseInOrder(
     epoch: leaseEpoch,
     stopEpoch: leaseStopEpoch,
     recoveryEpoch: leaseRecoveryEpoch,
+    taskStatus: taskRow.status,
+    stepStatus: stepRow.status,
+    inActivePlan: stepRow.in_active_plan,
   };
+}
+
+function assertLeaseStepActiveForDispatch(
+  leaseInfo: {
+    readonly stepId: StepId;
+    readonly taskStatus: TaskStatus;
+    readonly stepStatus: StepStatus;
+    readonly inActivePlan: boolean;
+  },
+  contextDetails: Record<string, unknown>,
+  verb: string,
+): void {
+  if (leaseInfo.taskStatus === 'CANCELLING' || leaseInfo.taskStatus === 'CANCELLED') {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      'Cannot dispatch/commit external effect for a cancelling or cancelled task',
+      {
+        ...contextDetails,
+        taskStatus: leaseInfo.taskStatus,
+      },
+    );
+  }
+  if (
+    !leaseInfo.inActivePlan ||
+    leaseInfo.stepStatus === 'CANCELLED' ||
+    leaseInfo.stepStatus === 'CANCELLING'
+  ) {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      `Cannot ${verb} for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
+      {
+        ...contextDetails,
+        stepId: leaseInfo.stepId,
+        stepStatus: leaseInfo.stepStatus,
+        inActivePlan: leaseInfo.inActivePlan,
+      },
+    );
+  }
 }
 
 async function assertRunsCanaryWorkerEpochActiveInTx(
@@ -1053,8 +1140,13 @@ export async function prepareAction(
       }
 
       const stepRow = (
-        await tx.client.query<{ readonly id: string; readonly task_id: string }>(
-          'SELECT id, task_id FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
+        await tx.client.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly status: StepStatus;
+          readonly in_active_plan: boolean;
+        }>(
+          'SELECT id, task_id, status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
           [tx.companyId, targetStepId],
         )
       ).rows[0];
@@ -1066,6 +1158,22 @@ export async function prepareAction(
           taskId: targetTaskId,
           stepId: targetStepId,
         });
+      }
+      if (
+        !stepRow.in_active_plan ||
+        stepRow.status === 'CANCELLED' ||
+        stepRow.status === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot prepare action for inactive or cancelled step (status=${stepRow.status}, inActivePlan=${String(stepRow.in_active_plan)})`,
+          {
+            taskId: targetTaskId,
+            stepId: targetStepId,
+            stepStatus: stepRow.status,
+            inActivePlan: stepRow.in_active_plan,
+          },
+        );
       }
 
       const runRow = (
@@ -1276,12 +1384,13 @@ export async function prepareAction(
       }
 
       const result = mapPrepareActionResult(intentRow, approvalSummary);
+      const sanitizedBusinessKeyForOutbox = redactSensitiveDestinationText(businessKey);
 
       return {
         result,
         targetType: 'action_intent',
         targetId: newActionId,
-        auditSummary: `Prepared action ${newActionId} (${capabilityRef}:${businessKey})`,
+        auditSummary: `Prepared action ${newActionId} (${capabilityRef}:${sanitizedBusinessKeyForOutbox})`,
         events: [
           {
             eventType: 'action.prepared',
@@ -1296,7 +1405,7 @@ export async function prepareAction(
               runId: targetRunId,
               requesterPrincipalId: tx.actor.principalId,
               capabilityRef,
-              businessKey,
+              businessKey: sanitizedBusinessKeyForOutbox,
               paramsHash,
               requiresApproval,
               estimatedCostMicroUsd: estimatedCost.toString(),
@@ -1329,20 +1438,22 @@ export async function listPendingApprovals(
       includeExpired,
       limit,
     },
-    resolveAuthContext: async (tx) => {
-      if (filterTaskId !== undefined) {
-        return {
-          resource: {
-            companyId: tx.companyId,
-            nestedCompanyIds: await collectNestedCompanyIds(tx.client, [
-              { table: 'opc.task', id: filterTaskId },
-            ]),
-          },
-        };
-      }
-      return {};
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
+      if (filterTaskId !== undefined) {
+        const taskRow = (
+          await tx.client.query<{ readonly id: string }>(
+            'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
+            [tx.companyId, filterTaskId],
+          )
+        ).rows[0];
+        if (taskRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+      }
+
       const params: unknown[] = [tx.companyId, limit];
       const filters: string[] = [];
       if (!includeExpired) {
@@ -1448,30 +1559,9 @@ export async function getActionIntent(
       view: 'GetActionIntent',
       actionIntentId: validActionId,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.action_intent WHERE id = $1',
-          [validActionId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'QueryAuthorizedView',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: { companyId: tx.companyId },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
-      }
-      return {
-        resource: { companyId: companyId(row.company_id) },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const intentRow = (
         await tx.client.query<RawActionIntentRow>(
@@ -1493,6 +1583,19 @@ export async function getActionIntent(
         [tx.companyId, validActionId],
       );
 
+      const latestApprovalRes = await tx.client.query<{
+        readonly id: string;
+        readonly status: ApprovalStatus;
+      }>(
+        `SELECT id, status
+         FROM opc.approval
+         WHERE company_id = $1 AND action_intent_id = $2
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [tx.companyId, validActionId],
+      );
+      const latestApproval = latestApprovalRes.rows[0] ?? null;
+
       return {
         result: {
           actionIntentId: actionId(intentRow.id),
@@ -1513,6 +1616,8 @@ export async function getActionIntent(
             'action_intent.estimated_cost',
           ).toString(),
           requiresApproval: intentRow.requires_approval,
+          latestApprovalId: latestApproval !== null ? approvalId(latestApproval.id) : null,
+          latestApprovalStatus: latestApproval !== null ? latestApproval.status : null,
           version: parseSafeIntColumn(intentRow.version, 'action_intent.version'),
           createdAt: parseTimestampColumn(intentRow.created_at, 'action_intent.created_at').iso,
           updatedAt: parseTimestampColumn(intentRow.updated_at, 'action_intent.updated_at').iso,
@@ -1582,76 +1687,100 @@ export async function approveAction(
         requestedApprovalId !== undefined
           ? (
               await tx.client.query<{
-                readonly company_id: string;
                 readonly action_intent_id: string;
                 readonly requester_principal_id: string;
               }>(
-                `SELECT company_id, action_intent_id, requester_principal_id
+                `SELECT action_intent_id, requester_principal_id
                  FROM opc.approval
-                 WHERE id = $1`,
-                [requestedApprovalId],
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, requestedApprovalId],
               )
             ).rows[0]
           : (
               await tx.client.query<{
-                readonly company_id: string;
                 readonly action_intent_id: string;
                 readonly requester_principal_id: string;
               }>(
-                `SELECT company_id, id AS action_intent_id, requester_principal_id
+                `SELECT id AS action_intent_id, requester_principal_id
                  FROM opc.action_intent
-                 WHERE id = $1`,
-                [requestedActionId!],
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, requestedActionId!],
               )
             ).rows[0];
 
-      if (lookupRow === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'ApproveAction',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: {
-            companyId: tx.companyId,
-            requesterPrincipalId: DUMMY_PRINCIPAL_ID,
-          },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action approval target not found or access denied');
-      }
-
-      const nestedCompanyIds =
-        requestedActionId !== undefined && requestedApprovalId !== undefined
-          ? await collectNestedCompanyIds(tx.client, [
-              { table: 'opc.action_intent', id: requestedActionId },
-              { table: 'opc.approval', id: requestedApprovalId },
-            ])
-          : undefined;
+      const sentinelRequesterId =
+        tx.actor.principalId === DUMMY_PRINCIPAL_ID
+          ? ALT_DUMMY_PRINCIPAL_ID
+          : DUMMY_PRINCIPAL_ID;
 
       return {
         resource: {
-          companyId: companyId(lookupRow.company_id),
-          requesterPrincipalId: principalId(lookupRow.requester_principal_id),
-          ...(nestedCompanyIds !== undefined ? { nestedCompanyIds } : {}),
+          companyId: tx.companyId,
+          requesterPrincipalId:
+            lookupRow !== undefined
+              ? principalId(lookupRow.requester_principal_id)
+              : sentinelRequesterId,
         },
       };
     },
     handler: async (tx) => {
-      // Non-locking lookup to find action_intent_id if only approvalId was provided, then lock approval -> action_intent.
-      let targetActionId = requestedActionId;
-      if (targetActionId === undefined) {
+      // Non-locking lookup to find action_intent_id/task_id/step_id, then lock in canonical order: task -> step -> approval -> action_intent.
+      let resolvedActionId: ActionId | undefined = requestedActionId;
+      if (requestedApprovalId !== undefined) {
         const appRef = (
           await tx.client.query<{ readonly action_intent_id: string }>(
             'SELECT action_intent_id FROM opc.approval WHERE company_id = $1 AND id = $2',
-            [tx.companyId, requestedApprovalId!],
+            [tx.companyId, requestedApprovalId],
           )
         ).rows[0];
         if (appRef === undefined) {
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Approval not found or access denied');
         }
-        targetActionId = actionId(appRef.action_intent_id);
+        if (resolvedActionId === undefined) {
+          resolvedActionId = actionId(appRef.action_intent_id);
+        }
+      }
+      if (resolvedActionId === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
+      }
+      const targetActionId: ActionId = resolvedActionId;
+
+      const preIntentScope = (
+        await tx.client.query<{ readonly task_id: string; readonly step_id: string }>(
+          'SELECT task_id, step_id FROM opc.action_intent WHERE company_id = $1 AND id = $2',
+          [tx.companyId, targetActionId],
+        )
+      ).rows[0];
+      if (preIntentScope === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
+      }
+
+      await tx.client.query(
+        'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR SHARE',
+        [tx.companyId, preIntentScope.task_id],
+      );
+      const stepRow = (
+        await tx.client.query<{ readonly status: StepStatus; readonly in_active_plan: boolean }>(
+          'SELECT status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
+          [tx.companyId, preIntentScope.step_id],
+        )
+      ).rows[0];
+      if (
+        stepRow === undefined ||
+        !stepRow.in_active_plan ||
+        stepRow.status === 'CANCELLED' ||
+        stepRow.status === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot approve action for inactive or cancelled step (status=${stepRow?.status ?? 'MISSING'}, inActivePlan=${String(stepRow?.in_active_plan ?? false)})`,
+          {
+            actionIntentId: targetActionId,
+            stepId: preIntentScope.step_id,
+            stepStatus: stepRow?.status ?? null,
+            inActivePlan: stepRow?.in_active_plan ?? false,
+          },
+        );
       }
 
       const approvalQuery =
@@ -1952,7 +2081,14 @@ export async function commitAction(
       ]),
     handler: async (tx) => {
       // Canonical lock order: task -> step -> run -> lease -> agent_request_ticket -> approval -> action_intent -> dispatch_attempt -> reservation.
-      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
+      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch, {
+        rejectTaskCancellation: true,
+      });
+      assertLeaseStepActiveForDispatch(
+        leaseInfo,
+        { actionIntentId: validActionId },
+        'commit action',
+      );
 
       if (requestedTicketId !== null) {
         const tRow = (
@@ -2329,7 +2465,14 @@ export async function markAttemptHandoff(
         throw new OpcError('FENCING_EPOCH_STALE', 'Dispatch attempt belongs to a different lease');
       }
 
-      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
+      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch, {
+        rejectTaskCancellation: true,
+      });
+      assertLeaseStepActiveForDispatch(
+        leaseInfo,
+        { dispatchAttemptId: validAttemptId },
+        'mark dispatch handoff',
+      );
 
       const intentRow = (
         await tx.client.query<RawActionIntentRow>(
@@ -2351,7 +2494,7 @@ export async function markAttemptHandoff(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (attemptRow.lease_id !== validLeaseId) {
         throw new OpcError('FENCING_EPOCH_STALE', 'Dispatch attempt lease changed concurrently');
@@ -2446,6 +2589,59 @@ export async function markAttemptHandoff(
 }
 
 /**
+ * Reads the locked `opc.reservation` row for an action intent and, when `moveHeldToRisk`
+ * is true and held balance is positive, moves held funds into `AT_RISK` (`held -> risk`).
+ */
+async function syncAttemptReservationOnOutcomeInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly reservationId: string | null;
+    readonly moveHeldToRisk: boolean;
+  },
+): Promise<{
+  readonly reservationStatus: ReservationStatus | null;
+  readonly events: readonly CommandOutboxEventInput[];
+}> {
+  if (params.reservationId === null) {
+    return { reservationStatus: null, events: [] };
+  }
+
+  const resRow = (
+    await client.query<{
+      readonly status: ReservationStatus;
+      readonly held: string | number;
+    }>(
+      `SELECT status, held
+       FROM opc.reservation
+       WHERE company_id = $1 AND id = $2
+       FOR UPDATE`,
+      [params.companyId, params.reservationId],
+    )
+  ).rows[0];
+  if (resRow === undefined) {
+    return { reservationStatus: null, events: [] };
+  }
+
+  if (
+    params.moveHeldToRisk &&
+    resRow.status === 'HELD' &&
+    parseBigIntColumn(resRow.held, 'reservation.held') > 0n
+  ) {
+    const moved = await moveReservationToRiskInTx(client, {
+      companyId: params.companyId,
+      reservationId: params.reservationId,
+    });
+    return {
+      reservationStatus: moved.result.status,
+      events: moved.events,
+    };
+  }
+
+  return { reservationStatus: resRow.status, events: [] };
+}
+
+/**
  * Records observed outcome of a `dispatch_attempt` (`EFFECT_CONFIRMED | UNKNOWN | NOT_SENT`) under `CommitAction`.
  * - `UNKNOWN`: moves `HANDOFF_MARKED -> UNKNOWN`, `action_intent -> UNKNOWN`, and moves attached `HELD` budget `held -> risk`.
  * - `EFFECT_CONFIRMED`: moves `HANDOFF_MARKED | ACKNOWLEDGED -> EFFECT_CONFIRMED`, `action_intent -> SUCCEEDED`, records immutable `external_effect` when `receiptKey` provided.
@@ -2517,7 +2713,8 @@ export async function recordAttemptOutcome(
         }
         const executionRevoked =
           tx.actor.kind === 'agent' &&
-          (tx.actor.agentLifecycle === 'SUSPENDED' ||
+          (tx.actor.agentLifecycle === 'CREATED' ||
+            tx.actor.agentLifecycle === 'SUSPENDED' ||
             tx.actor.agentLifecycle === 'QUARANTINED' ||
             tx.actor.agentLifecycle === 'RETIRED');
         const preAuth = evaluateCommandAuthorization({
@@ -2539,6 +2736,26 @@ export async function recordAttemptOutcome(
           },
         });
         if (!preAuth.allowed) {
+          if (
+            preAuth.code === 'FORBIDDEN' &&
+            executionRevoked &&
+            preAuth.reason ===
+              'Command CommitAction is not permitted after execution capability revocation'
+          ) {
+            tx.recordPostRollbackDeniedAudit?.({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'CommitAction',
+              targetType: 'principal',
+              targetId: tx.actor.principalId,
+              reason: preAuth.reason,
+              metadata: {
+                executionRevoked: true,
+                agentLifecycle: tx.actor.agentLifecycle,
+                dispatchAttemptId: validAttemptId,
+              },
+            });
+          }
           throw new OpcError(preAuth.code, preAuth.reason);
         }
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
@@ -2601,7 +2818,7 @@ export async function recordAttemptOutcome(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (intentRow.reservation_id !== preLookup.reservation_id) {
         throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');
@@ -2672,37 +2889,13 @@ export async function recordAttemptOutcome(
         [tx.companyId, intentRow.id, nextIntentStatus],
       );
 
-      let reservationStatus: ReservationStatus | null = null;
-      if (intentRow.reservation_id !== null) {
-        const resRow = (
-          await tx.client.query<{
-            readonly status: ReservationStatus;
-            readonly held: string | number;
-          }>(
-            `SELECT status, held
-             FROM opc.reservation
-             WHERE company_id = $1 AND id = $2
-             FOR UPDATE`,
-            [tx.companyId, intentRow.reservation_id],
-          )
-        ).rows[0];
-
-        if (resRow !== undefined) {
-          reservationStatus = resRow.status;
-          if (
-            input.outcome === 'UNKNOWN' &&
-            resRow.status === 'HELD' &&
-            parseBigIntColumn(resRow.held, 'reservation.held') > 0n
-          ) {
-            const moved = await moveReservationToRiskInTx(tx.client, {
-              companyId: tx.companyId,
-              reservationId: intentRow.reservation_id,
-            });
-            reservationStatus = moved.result.status;
-            events.push(...moved.events);
-          }
-        }
-      }
+      const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+        companyId: tx.companyId,
+        reservationId: intentRow.reservation_id,
+        moveHeldToRisk: input.outcome === 'UNKNOWN',
+      });
+      const reservationStatus = syncedReservation.reservationStatus;
+      events.push(...syncedReservation.events);
 
       events.push({
         eventType: 'action.outcome_recorded',
@@ -2738,6 +2931,278 @@ export async function recordAttemptOutcome(
         targetType: 'dispatch_attempt',
         targetId: validAttemptId,
         auditSummary: `Recorded attempt ${validAttemptId} outcome ${nextAttemptStatus}`,
+        events,
+      };
+    },
+  });
+}
+
+/**
+ * Scoped ambiguity classification for an already `HANDOFF_MARKED` dispatch attempt whose worker lease
+ * may have expired during an in-flight outbound call (B1 F-009).
+ * Runs under `PrepareAction` (`requiresActiveLease: false`) with explicit `action.commit` grant +
+ * producer/active-step-lease provenance verification; strictly transitions ONLY `HANDOFF_MARKED -> UNKNOWN`
+ * (or returns idempotently if already `UNKNOWN`), moving held budget into `risk` for independent `ReconcileFact`.
+ */
+export async function recordHandedOffAttemptUnknown(
+  bus: CommandBus,
+  input: RecordHandedOffAttemptUnknownInput,
+): Promise<CommandExecutionResult<RecordAttemptOutcomeResult>> {
+  const validAttemptId = assertUuidString(input.dispatchAttemptId, 'dispatchAttemptId');
+  const errorDetail =
+    input.errorDetail !== undefined ? assertNonEmptyText(input.errorDetail, 'errorDetail') : null;
+
+  return await bus.execute<RecordAttemptOutcomeResult>({
+    command: 'PrepareAction',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'record_handed_off_attempt_unknown',
+      dispatchAttemptId: validAttemptId,
+      errorDetail,
+    },
+    resolveAuthContext: async (tx) => {
+      const nestedCompanyIds = await collectNestedCompanyIds(tx.client, [
+        { table: 'opc.dispatch_attempt', id: validAttemptId },
+      ]);
+      return {
+        resource: {
+          companyId: tx.companyId,
+          nestedCompanyIds,
+        },
+      };
+    },
+    handler: async (tx) => {
+      if (!hasActiveGrant(tx.actor.grants, 'action.commit', tx.nowMs)) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Actor lacks active action.commit grant to classify handed-off attempt as UNKNOWN',
+          { principalId: tx.actor.principalId },
+        );
+      }
+
+      const preLookup = (
+        await tx.client.query<{
+          readonly action_intent_id: string;
+          readonly task_id: string;
+          readonly step_id: string;
+          readonly run_id: string;
+          readonly lease_id: string;
+          readonly producer_principal_id: string;
+          readonly reservation_id: string | null;
+        }>(
+          `SELECT
+             da.action_intent_id,
+             da.task_id,
+             da.step_id,
+             da.run_id,
+             da.lease_id,
+             da.producer_principal_id,
+             ai.reservation_id
+           FROM opc.dispatch_attempt da
+           JOIN opc.action_intent ai
+             ON ai.company_id = da.company_id
+            AND ai.id = da.action_intent_id
+           WHERE da.company_id = $1 AND da.id = $2`,
+          [tx.companyId, validAttemptId],
+        )
+      ).rows[0];
+      if (preLookup === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
+      }
+
+      if (preLookup.producer_principal_id !== tx.actor.principalId) {
+        const activeStepLeaseRes = await tx.client.query<{ readonly id: string }>(
+          `SELECT id
+           FROM opc.lease
+           WHERE company_id = $1
+             AND step_id = $2
+             AND worker_principal_id = $3
+             AND active = true
+           LIMIT 1`,
+          [tx.companyId, preLookup.step_id, tx.actor.principalId],
+        );
+        if (activeStepLeaseRes.rows.length === 0) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Actor is neither attempt producer nor active lease holder on this step',
+            {
+              dispatchAttemptId: validAttemptId,
+              stepId: preLookup.step_id,
+              principalId: tx.actor.principalId,
+            },
+          );
+        }
+      }
+
+      // Canonical lock order: envelope (if reservation exists) -> task -> step -> run -> lease -> action_intent -> dispatch_attempt -> reservation.
+      await lockEnvelopeBeforeTaskIfNeeded(tx.client, tx.companyId, preLookup.reservation_id);
+
+      const taskRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.task_id],
+        )
+      ).rows[0];
+      const stepRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.step_id],
+        )
+      ).rows[0];
+      const runRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.run WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.run_id],
+        )
+      ).rows[0];
+      const leaseRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.lease WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.lease_id],
+        )
+      ).rows[0];
+      const intentRow = (
+        await tx.client.query<RawActionIntentRow>(
+          `SELECT ${ACTION_INTENT_COLUMNS}
+           FROM opc.action_intent
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, preLookup.action_intent_id],
+        )
+      ).rows[0];
+      const attemptRow = (
+        await tx.client.query<RawDispatchAttemptRow>(
+          `SELECT ${DISPATCH_ATTEMPT_COLUMNS}
+           FROM opc.dispatch_attempt
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validAttemptId],
+        )
+      ).rows[0];
+
+      if (
+        taskRow === undefined ||
+        stepRow === undefined ||
+        runRow === undefined ||
+        leaseRow === undefined ||
+        intentRow === undefined ||
+        attemptRow === undefined
+      ) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or target entities not found');
+      }
+      if (intentRow.reservation_id !== preLookup.reservation_id) {
+        throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');
+      }
+
+      if (attemptRow.status === 'UNKNOWN') {
+        const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+          companyId: tx.companyId,
+          reservationId: intentRow.reservation_id,
+          moveHeldToRisk: false,
+        });
+        const existingOutcomeAt =
+          attemptRow.outcome_at !== null
+            ? parseTimestampColumn(attemptRow.outcome_at, 'dispatch_attempt.outcome_at').iso
+            : parseTimestampColumn(attemptRow.updated_at, 'dispatch_attempt.updated_at').iso;
+
+        return {
+          result: {
+            dispatchAttemptId: validAttemptId,
+            actionIntentId: actionId(intentRow.id),
+            companyId: tx.companyId,
+            attemptStatus: attemptRow.status,
+            intentStatus: intentRow.status,
+            externalEffectId: null,
+            reservationId: intentRow.reservation_id,
+            reservationStatus: syncedReservation.reservationStatus,
+            outcomeAt: existingOutcomeAt,
+          },
+          targetType: 'dispatch_attempt',
+          targetId: validAttemptId,
+          auditSummary: `Idempotent UNKNOWN state for dispatch attempt ${validAttemptId}`,
+          events: [],
+        };
+      }
+
+      if (attemptRow.status !== 'HANDOFF_MARKED') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `recordHandedOffAttemptUnknown requires HANDOFF_MARKED status (current=${attemptRow.status})`,
+          { dispatchAttemptId: validAttemptId, status: attemptRow.status },
+        );
+      }
+
+      assertDispatchAttemptTransition('HANDOFF_MARKED', 'UNKNOWN');
+      assertActionTransition(intentRow.status, 'UNKNOWN');
+
+      const updatedAttemptRes = await tx.client.query<{ readonly outcome_at: Date | string }>(
+        `UPDATE opc.dispatch_attempt
+         SET status = 'UNKNOWN',
+             outcome_at = clock_timestamp(),
+             error_detail = COALESCE($3, error_detail),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2
+         RETURNING outcome_at`,
+        [tx.companyId, validAttemptId, errorDetail],
+      );
+      const outcomeAt = parseTimestampColumn(
+        updatedAttemptRes.rows[0]!.outcome_at,
+        'dispatch_attempt.outcome_at',
+      ).iso;
+
+      await tx.client.query(
+        `UPDATE opc.action_intent
+         SET status = 'UNKNOWN',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [tx.companyId, intentRow.id],
+      );
+
+      const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+        companyId: tx.companyId,
+        reservationId: intentRow.reservation_id,
+        moveHeldToRisk: true,
+      });
+      const reservationStatus = syncedReservation.reservationStatus;
+      const events: CommandOutboxEventInput[] = [
+        ...syncedReservation.events,
+        {
+          eventType: 'action.outcome_unknown',
+          aggregateType: 'action_intent',
+          aggregateId: intentRow.id,
+          correlationKey: intentRow.id,
+          payload: {
+            dispatchAttemptId: validAttemptId,
+            actionIntentId: intentRow.id,
+            attemptStatus: 'UNKNOWN',
+            intentStatus: 'UNKNOWN',
+            externalEffectId: null,
+            reservationId: intentRow.reservation_id,
+            reservationStatus,
+            outcomeAt,
+          },
+        },
+      ];
+
+      return {
+        result: {
+          dispatchAttemptId: validAttemptId,
+          actionIntentId: actionId(intentRow.id),
+          companyId: tx.companyId,
+          attemptStatus: 'UNKNOWN',
+          intentStatus: 'UNKNOWN',
+          externalEffectId: null,
+          reservationId: intentRow.reservation_id,
+          reservationStatus,
+          outcomeAt,
+        },
+        targetType: 'dispatch_attempt',
+        targetId: validAttemptId,
+        auditSummary: `Classified handed-off attempt ${validAttemptId} as UNKNOWN after lease loss`,
         events,
       };
     },
@@ -2834,35 +3299,31 @@ export async function reconcileFact(
     resolveAuthContext: async (tx) => {
       const row = (
         await tx.client.query<{
-          readonly company_id: string;
           readonly producer_principal_id: string;
           readonly requester_principal_id: string;
         }>(
-          `SELECT da.company_id, da.producer_principal_id, ai.requester_principal_id
+          `SELECT da.producer_principal_id, ai.requester_principal_id
            FROM opc.dispatch_attempt da
            JOIN opc.action_intent ai
              ON ai.company_id = da.company_id
             AND ai.id = da.action_intent_id
-           WHERE da.id = $1`,
-          [validAttemptId],
+           WHERE da.company_id = $1 AND da.id = $2`,
+          [tx.companyId, validAttemptId],
         )
       ).rows[0];
 
+      const sentinelProducerId =
+        tx.actor.principalId === DUMMY_PRINCIPAL_ID
+          ? ALT_DUMMY_PRINCIPAL_ID
+          : DUMMY_PRINCIPAL_ID;
+
       if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'ReconcileFact',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
+        return {
           resource: {
             companyId: tx.companyId,
-            producerPrincipalId: DUMMY_PRINCIPAL_ID,
+            producerPrincipalId: sentinelProducerId,
           },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
+        };
       }
 
       const effectiveProducerId =
@@ -2873,7 +3334,7 @@ export async function reconcileFact(
 
       return {
         resource: {
-          companyId: companyId(row.company_id),
+          companyId: tx.companyId,
           producerPrincipalId: effectiveProducerId,
         },
       };
@@ -2922,7 +3383,7 @@ export async function reconcileFact(
       ).rows[0];
 
       if (intentRow === undefined || attemptRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or intent not found');
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
       }
       if (intentRow.reservation_id !== preLookup.reservation_id) {
         throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');
@@ -3301,4 +3762,247 @@ export async function registerArtifact(
       };
     },
   });
+}
+
+export interface StepExternalAttemptRef {
+  readonly dispatchAttemptId: string;
+  readonly actionIntentId: ActionId;
+  readonly stepId: StepId;
+  readonly status: DispatchAttemptStatus;
+}
+
+export interface RevokeStepApprovalsTxInput {
+  readonly stepIds: readonly StepId[];
+  readonly revokerPrincipalId: PrincipalId;
+  readonly reason: string;
+}
+
+export interface RevokeStepApprovalsTxResult {
+  readonly invalidatedApprovalIds: readonly ApprovalId[];
+  readonly cancelledActionIntentIds: readonly ActionId[];
+  readonly notSentAttemptIds: readonly string[];
+  readonly unresolvedExternalAttempts: readonly StepExternalAttemptRef[];
+  readonly confirmedExternalAttempts: readonly StepExternalAttemptRef[];
+  readonly events: readonly CommandOutboxEventInput[];
+}
+
+const UNRESOLVED_ATTEMPT_STATUSES = new Set<DispatchAttemptStatus>([
+  'HANDOFF_MARKED',
+  'ACKNOWLEDGED',
+  'UNKNOWN',
+]);
+
+/**
+ * Revokes all `PENDING`/`ACTIVE` approvals, cancels unsent `action_intent`s,
+ * and marks pre-handoff `AUTHORIZED` `dispatch_attempt` rows `NOT_SENT` for a set of steps
+ * inside an active `company_guard` + `task` + `step`-locked transaction (F-002, F-003, F-004).
+ * Never mutates `HANDOFF_MARKED`, `ACKNOWLEDGED`, `UNKNOWN`, or `EFFECT_CONFIRMED` attempts.
+ */
+export async function revokeStepApprovalsInTx(
+  tx: LockedCommandTx,
+  input: RevokeStepApprovalsTxInput,
+): Promise<RevokeStepApprovalsTxResult> {
+  const uniqueStepIds = [...new Set(input.stepIds.map((s) => stepId(s)))];
+  if (uniqueStepIds.length === 0) {
+    return {
+      invalidatedApprovalIds: [],
+      cancelledActionIntentIds: [],
+      notSentAttemptIds: [],
+      unresolvedExternalAttempts: [],
+      confirmedExternalAttempts: [],
+      events: [],
+    };
+  }
+
+  const revokerPrincipalId = principalId(input.revokerPrincipalId);
+  const reason = assertNonEmptyText(input.reason, 'reason');
+
+  // Lock order after task -> step: approval -> action_intent -> dispatch_attempt.
+  const approvalRows = (
+    await tx.client.query<{
+      readonly id: string;
+      readonly action_intent_id: string;
+      readonly status: ApprovalStatus;
+    }>(
+      `SELECT a.id, a.action_intent_id, a.status
+       FROM opc.approval a
+       JOIN opc.action_intent ai
+         ON ai.company_id = a.company_id
+        AND ai.id = a.action_intent_id
+       WHERE a.company_id = $1
+         AND ai.step_id = ANY($2::uuid[])
+         AND a.status IN ('PENDING', 'ACTIVE')
+       ORDER BY a.id ASC
+       FOR UPDATE OF a`,
+      [tx.companyId, uniqueStepIds],
+    )
+  ).rows;
+
+  const intentRows = (
+    await tx.client.query<{
+      readonly id: string;
+      readonly step_id: string;
+      readonly status: ActionIntentStatus;
+    }>(
+      `SELECT id, step_id, status
+       FROM opc.action_intent
+       WHERE company_id = $1 AND step_id = ANY($2::uuid[])
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [tx.companyId, uniqueStepIds],
+    )
+  ).rows;
+
+  const intentIds = intentRows.map((r) => r.id);
+  const attemptRows =
+    intentIds.length > 0
+      ? (
+          await tx.client.query<{
+            readonly id: string;
+            readonly action_intent_id: string;
+            readonly step_id: string;
+            readonly status: DispatchAttemptStatus;
+          }>(
+            `SELECT id, action_intent_id, step_id, status
+             FROM opc.dispatch_attempt
+             WHERE company_id = $1 AND action_intent_id = ANY($2::uuid[])
+             ORDER BY id ASC
+             FOR UPDATE`,
+            [tx.companyId, intentIds],
+          )
+        ).rows
+      : [];
+
+  const events: CommandOutboxEventInput[] = [];
+  const invalidatedApprovalIds: ApprovalId[] = [];
+  if (approvalRows.length > 0) {
+    const approvalIds = approvalRows.map((r) => r.id);
+    await tx.client.query(
+      `UPDATE opc.approval
+       SET status = 'REVOKED',
+           revoked_by_principal_id = $3,
+           revoked_reason = $4,
+           revoked_at = clock_timestamp(),
+           version = version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND id = ANY($2::uuid[])
+         AND status IN ('PENDING', 'ACTIVE')`,
+      [tx.companyId, approvalIds, revokerPrincipalId, reason],
+    );
+    for (const row of approvalRows) {
+      const appId = approvalId(row.id);
+      invalidatedApprovalIds.push(appId);
+      events.push({
+        eventType: 'action.approval_revoked',
+        aggregateType: 'action_intent',
+        aggregateId: row.action_intent_id,
+        correlationKey: row.action_intent_id,
+        payload: {
+          approvalId: appId,
+          actionIntentId: row.action_intent_id,
+          previousStatus: row.status,
+          revokedByPrincipalId: revokerPrincipalId,
+          revokedReason: reason,
+        },
+      });
+    }
+  }
+
+  const notSentAttemptIds: string[] = [];
+  const unresolvedExternalAttempts: StepExternalAttemptRef[] = [];
+  const confirmedExternalAttempts: StepExternalAttemptRef[] = [];
+  const blockedIntentIds = new Set<string>();
+
+  for (const att of attemptRows) {
+    if (att.status === 'AUTHORIZED') {
+      assertDispatchAttemptTransition(att.status, 'NOT_SENT');
+      await tx.client.query(
+        `UPDATE opc.dispatch_attempt
+         SET status = 'NOT_SENT',
+             outcome_at = COALESCE(outcome_at, clock_timestamp()),
+             error_detail = COALESCE(error_detail, $3),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND status = 'AUTHORIZED'`,
+        [tx.companyId, att.id, reason],
+      );
+      notSentAttemptIds.push(att.id);
+      events.push({
+        eventType: 'action.outcome_recorded',
+        aggregateType: 'action_intent',
+        aggregateId: att.action_intent_id,
+        correlationKey: att.action_intent_id,
+        payload: {
+          dispatchAttemptId: att.id,
+          actionIntentId: att.action_intent_id,
+          attemptStatus: 'NOT_SENT',
+          reason,
+        },
+      });
+    } else if (UNRESOLVED_ATTEMPT_STATUSES.has(att.status)) {
+      blockedIntentIds.add(att.action_intent_id);
+      unresolvedExternalAttempts.push({
+        dispatchAttemptId: att.id,
+        actionIntentId: actionId(att.action_intent_id),
+        stepId: stepId(att.step_id),
+        status: att.status,
+      });
+    } else if (att.status === 'EFFECT_CONFIRMED') {
+      blockedIntentIds.add(att.action_intent_id);
+      confirmedExternalAttempts.push({
+        dispatchAttemptId: att.id,
+        actionIntentId: actionId(att.action_intent_id),
+        stepId: stepId(att.step_id),
+        status: att.status,
+      });
+    }
+  }
+
+  const cancelledActionIntentIds: ActionId[] = [];
+  for (const intent of intentRows) {
+    if (blockedIntentIds.has(intent.id)) {
+      continue;
+    }
+    if (
+      intent.status === 'PREPARED' ||
+      intent.status === 'AUTHORIZED' ||
+      intent.status === 'DISPATCH_INTENT' ||
+      intent.status === 'RETRY_READY' ||
+      intent.status === 'PROPOSED'
+    ) {
+      assertActionTransition(intent.status, 'CANCELLED');
+      await tx.client.query(
+        `UPDATE opc.action_intent
+         SET status = 'CANCELLED',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [tx.companyId, intent.id],
+      );
+      const validAid = actionId(intent.id);
+      cancelledActionIntentIds.push(validAid);
+      events.push({
+        eventType: 'action.cancelled',
+        aggregateType: 'action_intent',
+        aggregateId: validAid,
+        correlationKey: validAid,
+        payload: {
+          actionIntentId: validAid,
+          stepId: intent.step_id,
+          previousStatus: intent.status,
+          reason,
+        },
+      });
+    }
+  }
+
+  return {
+    invalidatedApprovalIds,
+    cancelledActionIntentIds,
+    notSentAttemptIds,
+    unresolvedExternalAttempts,
+    confirmedExternalAttempts,
+    events,
+  };
 }

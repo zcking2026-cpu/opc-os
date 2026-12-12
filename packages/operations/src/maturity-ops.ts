@@ -20,6 +20,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -936,25 +937,6 @@ function mapRetrospectiveRow(row: RawRetrospectiveRow): OperationalRetrospective
     recordedAtIso: parseTimestampColumn(row.recorded_at, 'operational_retrospective.recorded_at')
       .iso,
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 type MaturityTenantTable =
@@ -2100,6 +2082,14 @@ export async function recordOperationalRetrospective(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'operation_window',
+          targetId: validWindowId,
+          metadata: {
+            action: 'record_operational_retrospective',
+            windowId: validWindowId,
+          },
+        },
         payload: {
           action: 'record_operational_retrospective',
           retrospectiveId: requestedRetroId,

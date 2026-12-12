@@ -1333,11 +1333,25 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
 
       // Overflow fail-closed quarantine test (maxLineageNodes = 2 with 3 downstream edges)
       for (const idx of [1, 2, 3]) {
+        const overflowMem = await proposeMemory(bus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: `overflow-mem-${idx}`,
+          scopeRef: 'org:eng',
+          factKey: `fact.overflow.${idx}`,
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: `Overflow Child ${idx}`,
+          contentText: `Downstream memory ${idx} derived from overflow source`,
+          sourceRef: `doc:overflow-child-${idx}`,
+        });
         await addLineageEdge(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: seeded.founderPrincipalId,
           idempotencyKey: `overflow-edge-${idx}`,
-          sourceRef: `memory:${randomUUID()}`,
+          sourceRef: `memory:${overflowMem.result.memory.memoryId}`,
           targetRef: 'source:overflow-source',
           relation: 'DERIVED_FROM',
         });

@@ -338,101 +338,122 @@ const DETACH_CONSUMER_BODY_SCHEMA = z.object({
   idempotencyKey: z.string().trim().min(1).optional(),
 });
 
-const LIST_BLUEPRINTS_QUERY_SCHEMA = z.object({
-  blueprintKey: z.string().trim().min(1).optional(),
-  state: z.enum(BLUEPRINT_STATUSES).optional(),
-  homeOrgId: z.string().uuid().optional(),
-});
+const LIST_BLUEPRINTS_QUERY_SCHEMA = z
+  .object({
+    blueprintKey: z.string().trim().min(1).optional(),
+    state: z.enum(BLUEPRINT_STATUSES).optional(),
+    homeOrgId: z.string().uuid().optional(),
+  })
+  .strict();
 
-const PROPOSE_BLUEPRINT_BODY_SCHEMA = z.object({
-  blueprintId: z.string().uuid().optional(),
-  blueprintKey: z.string().trim().min(1),
-  homeOrgId: z.string().uuid(),
-  roleRef: z.string().trim().min(1),
-  missionRef: z.string().trim().min(1),
-  gapRationale: z.string().trim().min(1),
-  costComparison: z.union([z.record(z.unknown()), z.string().trim().min(1)]),
-  requestedGrants: z.array(z.string()),
-  allowedOperations: z.array(z.string()),
-  dependencies: z
-    .array(
-      z.object({
-        id: z.string().trim().min(1),
-        version: z.string().trim().min(1),
-        dependsOn: z.array(z.string().trim().min(1)).optional(),
-      }),
-    )
-    .optional(),
-  touchedDomains: z.array(z.string()),
-  touchesProtectedFlag: z.boolean().optional(),
-  evaluationRef: z.string().trim().min(1).nullable().optional(),
-  retirementRuleRef: z.string().trim().min(1).nullable().optional(),
-  trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const PROPOSE_BLUEPRINT_BODY_SCHEMA = z
+  .object({
+    blueprintKey: z.string().trim().min(1),
+    homeOrgId: z.string().uuid(),
+    roleRef: z.string().trim().min(1),
+    missionRef: z.string().trim().min(1),
+    gapRationale: z.string().trim().min(1),
+    costComparison: z.union([z.record(z.unknown()), z.string().trim().min(1)]),
+    requestedGrants: z.array(z.string()),
+    allowedOperations: z.array(z.string()),
+    dependencies: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1),
+            version: z.string().trim().min(1),
+            dependsOn: z.array(z.string().trim().min(1)).optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    touchedDomains: z.array(z.string()),
+    touchesProtectedFlag: z.boolean().optional(),
+    evaluationRef: z.string().trim().min(1).nullable().optional(),
+    retirementRuleRef: z.string().trim().min(1).nullable().optional(),
+    trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const REVIEW_BLUEPRINT_BODY_SCHEMA = z.object({
-  decision: z.enum(BLUEPRINT_REVIEW_DECISIONS),
-  expectedStateVersion: z.number().int().positive(),
-  notes: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const REVIEW_BLUEPRINT_BODY_SCHEMA = z
+  .object({
+    decision: z.enum(BLUEPRINT_REVIEW_DECISIONS),
+    expectedStateVersion: z.number().int().positive(),
+    notes: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const COMPILE_MANIFEST_BODY_SCHEMA = z.object({
-  manifestId: z.string().uuid().optional(),
-  manifestKey: z.string().trim().min(1).optional(),
-  authorizedGrants: z.array(z.string()).optional(),
-  trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const COMPILE_MANIFEST_BODY_SCHEMA = z
+  .object({
+    manifestKey: z.string().trim().min(1).optional(),
+    authorizedGrants: z.array(z.string()).optional(),
+    trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const LIST_MANIFESTS_QUERY_SCHEMA = z.object({
-  manifestKey: z.string().trim().min(1).optional(),
-  blueprintId: z.string().uuid().optional(),
-  state: z.enum(MANIFEST_STATUSES).optional(),
-});
+const LIST_MANIFESTS_QUERY_SCHEMA = z
+  .object({
+    manifestKey: z.string().trim().min(1).optional(),
+    blueprintId: z.string().uuid().optional(),
+    state: z.enum(MANIFEST_STATUSES).optional(),
+  })
+  .strict();
 
-const EVALUATE_MANIFEST_BODY_SCHEMA = z.object({
-  decision: z.enum(MANIFEST_EVALUATION_DECISIONS),
-  expectedStateVersion: z.number().int().positive(),
-  rubricRef: z.string().trim().min(1),
-  summary: z.record(z.unknown()).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const EVALUATE_MANIFEST_BODY_SCHEMA = z
+  .object({
+    decision: z.enum(MANIFEST_EVALUATION_DECISIONS),
+    expectedStateVersion: z.number().int().positive(),
+    rubricRef: z.string().trim().min(1),
+    summary: z.record(z.unknown()).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const START_MANIFEST_TRIAL_BODY_SCHEMA = z.object({
-  agentPrincipalId: z.string().uuid().optional(),
-  agentName: z.string().trim().min(1),
-  parentEnvelopeId: z.string().uuid().nullable().optional(),
-  trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
-  issueApiToken: z.boolean().optional(),
-  tokenLabel: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const START_MANIFEST_TRIAL_BODY_SCHEMA = z
+  .object({
+    agentName: z.string().trim().min(1),
+    parentEnvelopeId: z.string().uuid().nullable().optional(),
+    trialBudgetCapMicroUsd: MICRO_USD_STRING_SCHEMA.optional(),
+    issueApiToken: z.boolean().optional(),
+    tokenLabel: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const ACTIVATE_MANIFEST_BODY_SCHEMA = z.object({
-  expectedStateVersion: z.number().int().positive(),
-  agentPrincipalId: z.string().uuid().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const ACTIVATE_MANIFEST_BODY_SCHEMA = z
+  .object({
+    expectedStateVersion: z.number().int().positive(),
+    agentPrincipalId: z.string().uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const TERMINAL_MANIFEST_BODY_SCHEMA = z.object({
-  expectedStateVersion: z.number().int().positive().optional(),
-  reason: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const TERMINAL_MANIFEST_BODY_SCHEMA = z
+  .object({
+    expectedStateVersion: z.number().int().positive().optional(),
+    reason: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const RETIREMENT_CHECK_QUERY_SCHEMA = z.object({
-  unknownDependencies: NON_NEG_INT_QUERY_SCHEMA.optional(),
-});
+const RETIREMENT_CHECK_QUERY_SCHEMA = z
+  .object({
+    unknownDependencies: NON_NEG_INT_QUERY_SCHEMA.optional(),
+  })
+  .strict();
 
-const TRANSITION_AGENT_LIFECYCLE_BODY_SCHEMA = z.object({
-  targetLifecycle: z.enum(AGENT_LIFECYCLES),
-  expectedVersion: z.number().int().positive().optional(),
-  reason: z.string().trim().min(1).optional(),
-  unknownDependencies: z.number().int().nonnegative().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const TRANSITION_AGENT_LIFECYCLE_BODY_SCHEMA = z
+  .object({
+    targetLifecycle: z.enum(AGENT_LIFECYCLES),
+    expectedVersion: z.number().int().positive().optional(),
+    reason: z.string().trim().min(1).optional(),
+    unknownDependencies: z.number().int().nonnegative().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
 const BLUEPRINT_DEPT_KEYS = [
   'executive',
@@ -1153,7 +1174,6 @@ export function registerOrgRoutes(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
-      ...(body.blueprintId !== undefined ? { blueprintId: blueprintId(body.blueprintId) } : {}),
       blueprintKey: body.blueprintKey,
       homeOrgId: orgId(body.homeOrgId),
       roleRef: body.roleRef,
@@ -1221,7 +1241,6 @@ export function registerOrgRoutes(
       actorPrincipalId: auth.principalId,
       idempotencyKey,
       blueprintId: blueprintId(params.id),
-      ...(body.manifestId !== undefined ? { manifestId: manifestId(body.manifestId) } : {}),
       ...(body.manifestKey !== undefined ? { manifestKey: body.manifestKey } : {}),
       ...(body.authorizedGrants !== undefined ? { authorizedGrants: body.authorizedGrants } : {}),
       ...(body.trialBudgetCapMicroUsd !== undefined
@@ -1286,9 +1305,6 @@ export function registerOrgRoutes(
       actorPrincipalId: auth.principalId,
       idempotencyKey,
       manifestId: manifestId(params.id),
-      ...(body.agentPrincipalId !== undefined
-        ? { agentPrincipalId: principalId(body.agentPrincipalId) }
-        : {}),
       agentName: body.agentName,
       ...(body.parentEnvelopeId !== undefined
         ? {

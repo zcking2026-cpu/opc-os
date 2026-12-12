@@ -6,6 +6,7 @@ export interface OrgServicesTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
   readonly services: readonly ServiceContractDto[];
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onInstallBlueprint: () => Promise<boolean>;
   readonly onCreateOrgNode: (input: {
@@ -62,12 +63,15 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
     orgTree,
     services,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onInstallBlueprint,
     onCreateOrgNode,
     onReparentOrgNode,
     onRegisterService,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   const nodes = orgTree?.nodes ?? [];
   const orderedNodes = useMemo(() => orderOrgTreeDfs(nodes), [nodes]);
@@ -106,7 +110,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
 
   const handleCreateSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (resolvedParentId.length === 0 || newOrgName.trim().length === 0) {
+    if (ordinaryMutationDisabled || resolvedParentId.length === 0 || newOrgName.trim().length === 0) {
       return;
     }
     const ok = await onCreateOrgNode({
@@ -122,7 +126,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
 
   const handleServiceSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (resolvedSvcOrgId.length === 0 || svcCapRef.trim().length === 0) {
+    if (ordinaryMutationDisabled || resolvedSvcOrgId.length === 0 || svcCapRef.trim().length === 0) {
       return;
     }
     const parsedVersion = parsePositiveSafeIntInput(svcVersion, 'Service version');
@@ -164,16 +168,16 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
     <div className="stack-col">
       <section className="panel">
         <div className="section-header">
-          <h2 className="section-title">Organization Tree &amp; Hierarchy</h2>
+          <h2 className="section-title">部门与组织层级</h2>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <span className="pill pill-muted">{orderedNodes.length} orgs</span>
+            <span className="pill pill-muted">{orderedNodes.length} 个组织</span>
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={busyAction}
+              disabled={ordinaryMutationDisabled}
               onClick={() => void onInstallBlueprint()}
             >
-              Install M2 6-Dept Blueprint
+              一键安装 6 部门标准蓝图
             </button>
           </div>
         </div>
@@ -248,7 +252,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyAction || selectedTarget.length === 0}
+                          disabled={ordinaryMutationDisabled || selectedTarget.length === 0}
                           onClick={() =>
                             void handleReparent(node.id, selectedTarget, node.version)
                           }
@@ -269,32 +273,32 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
           style={{ marginTop: '14px' }}
         >
           <label className="field field-wide">
-            <span>Parent Organization</span>
+            <span>上级部门</span>
             <select
               value={resolvedParentId}
               onChange={(e) => setParentOrgId(e.target.value)}
             >
               {activeNodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.name} (depth {n.depth})
+                  {n.name}（层级 {n.depth}）
                 </option>
               ))}
             </select>
           </label>
           <label className="field field-wide">
-            <span>Department Name</span>
+            <span>部门名称</span>
             <input
               type="text"
-              placeholder="e.g. Media-Video"
+              placeholder="例如：Media-Video 或 质量治理部"
               value={newOrgName}
               onChange={(e) => setNewOrgName(e.target.value)}
             />
           </label>
           <label className="field field-wide">
-            <span>Mandate</span>
+            <span>职责说明</span>
             <input
               type="text"
-              placeholder="Department responsibility..."
+              placeholder="填写该部门核心职责范围..."
               value={newOrgMandate}
               onChange={(e) => setNewOrgMandate(e.target.value)}
             />
@@ -302,9 +306,13 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busyAction || resolvedParentId.length === 0 || newOrgName.trim().length === 0}
+            disabled={
+              ordinaryMutationDisabled ||
+              resolvedParentId.length === 0 ||
+              newOrgName.trim().length === 0
+            }
           >
-            Create Department
+            创建部门
           </button>
         </form>
       </section>
@@ -370,7 +378,11 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busyAction || resolvedSvcOrgId.length === 0 || svcCapRef.trim().length === 0}
+            disabled={
+              ordinaryMutationDisabled ||
+              resolvedSvcOrgId.length === 0 ||
+              svcCapRef.trim().length === 0
+            }
           >
             Register Service
           </button>

@@ -8,10 +8,20 @@ import type {
   ModelTokenUsage,
 } from '../ports/model-port.js';
 import { createAbortError, throwIfAborted } from '../testing/abort.js';
+import {
+  DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  readBoundedResponseText,
+  validateMaxResponseBytes,
+} from '../http-response-bounds.js';
+import {
+  catalogEntryToCapabilities,
+  type ModelCatalogEntry,
+} from './model-catalog.js';
 
 const TOKENS_PER_MILLION = 1_000_000n;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ERROR_BODY_CHARS = 512;
+const MAX_ERROR_BODY_BYTES = 4_096;
 
 /**
  * Per-million-token pricing rates in integer micro-USD (`1 USD = 1_000_000n`).
@@ -34,12 +44,17 @@ export interface HttpModelGatewayOptions {
   readonly apiKey?: string;
   readonly defaultModel: string;
   readonly pricingByModel: Readonly<Record<string, ModelPricing>>;
+  readonly models?: readonly ModelCatalogEntry[];
   readonly providerId?: string;
   readonly maxContextTokens?: number;
   readonly maxOutputTokens?: number;
   readonly supportsToolCalls?: boolean;
   readonly supportsJsonMode?: boolean;
+  readonly supportsVision?: boolean;
+  readonly supportsReasoningEffort?: boolean;
+  readonly maxImageInputTokensEstimate?: number;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
   readonly fetchFn?: FetchLike;
 }
 
@@ -176,8 +191,11 @@ export class HttpModelGateway implements ModelGatewayPort {
   readonly #apiKey: string | undefined;
   readonly #defaultModel: string;
   readonly #pricingByModel: Readonly<Record<string, ModelPricing>>;
+  readonly #catalog: readonly ModelCatalogEntry[];
+  readonly #supportsReasoningEffort: boolean;
   readonly #capabilities: ModelCapabilities;
   readonly #timeoutMs: number;
+  readonly #maxResponseBytes: number;
   readonly #fetchFn: FetchLike;
 
   constructor(options: HttpModelGatewayOptions) {
@@ -191,6 +209,37 @@ export class HttpModelGateway implements ModelGatewayPort {
       throw new OpcError('VALIDATION_ERROR', 'HttpModelGateway timeoutMs must be positive');
     }
 
+    const maxResponseBytes = validateMaxResponseBytes(
+      options.maxResponseBytes,
+      DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+      'HttpModelGateway maxResponseBytes',
+    );
+
+    const mergedPricing: Record<string, ModelPricing> = {};
+    const catalogById = new Map<string, ModelCatalogEntry>();
+
+    if (options.models !== undefined) {
+      for (const entry of options.models) {
+        if (entry.modelId.trim().length === 0) {
+          throw new OpcError('VALIDATION_ERROR', 'ModelCatalogEntry modelId must be non-empty');
+        }
+        if (
+          entry.pricing.inputMicroUsdPerMillion < 0n ||
+          entry.pricing.outputMicroUsdPerMillion < 0n
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Model pricing for "${entry.modelId}" must be non-negative`,
+          );
+        }
+        mergedPricing[entry.modelId] = {
+          inputMicroUsdPerMillion: entry.pricing.inputMicroUsdPerMillion,
+          outputMicroUsdPerMillion: entry.pricing.outputMicroUsdPerMillion,
+        };
+        catalogById.set(entry.modelId, entry);
+      }
+    }
+
     for (const [modelName, pricing] of Object.entries(options.pricingByModel)) {
       if (pricing.inputMicroUsdPerMillion < 0n || pricing.outputMicroUsdPerMillion < 0n) {
         throw new OpcError(
@@ -198,26 +247,97 @@ export class HttpModelGateway implements ModelGatewayPort {
           `Model pricing for "${modelName}" must be non-negative`,
         );
       }
+      mergedPricing[modelName] = {
+        inputMicroUsdPerMillion: pricing.inputMicroUsdPerMillion,
+        outputMicroUsdPerMillion: pricing.outputMicroUsdPerMillion,
+      };
+      const existing = catalogById.get(modelName);
+      if (existing !== undefined) {
+        catalogById.set(modelName, {
+          ...existing,
+          pricing: mergedPricing[modelName],
+        });
+      }
     }
+
+    const resolvedProviderId = options.providerId ?? 'http-openai';
+    const defaultEntry = catalogById.get(options.defaultModel);
+
+    for (const [modelName, pricing] of Object.entries(mergedPricing)) {
+      if (!catalogById.has(modelName)) {
+        catalogById.set(modelName, {
+          modelId: modelName,
+          displayName: modelName,
+          providerId: resolvedProviderId,
+          pricing,
+          maxContextTokens: options.maxContextTokens ?? 128_000,
+          maxOutputTokens: options.maxOutputTokens ?? 16_384,
+          supportsStreaming: true,
+          supportsToolCalls: options.supportsToolCalls ?? true,
+          supportsJsonMode: options.supportsJsonMode ?? true,
+          ...(options.supportsVision !== undefined
+            ? { supportsVision: options.supportsVision }
+            : {}),
+          ...(options.supportsReasoningEffort !== undefined
+            ? { supportsReasoningEffort: options.supportsReasoningEffort }
+            : {}),
+          ...(options.maxImageInputTokensEstimate !== undefined
+            ? { maxImageInputTokensEstimate: options.maxImageInputTokensEstimate }
+            : {}),
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          qualityScore: 90,
+          expectedLatencyMs: 500,
+          expectedModelCostMicroUsd: nonNegativeMicroUsd(1_000n),
+        });
+      }
+    }
+
+    const resolvedSupportsVision = options.supportsVision ?? defaultEntry?.supportsVision;
+    const resolvedMaxImageInputTokensEstimate =
+      options.maxImageInputTokensEstimate ?? defaultEntry?.maxImageInputTokensEstimate;
+    const fallbackSupportsReasoningEffort = options.supportsReasoningEffort ?? false;
 
     this.#apiKey = options.apiKey;
     this.#defaultModel = options.defaultModel;
-    this.#pricingByModel = { ...options.pricingByModel };
+    this.#pricingByModel = mergedPricing;
+    this.#catalog = [...catalogById.values()];
+    this.#supportsReasoningEffort = fallbackSupportsReasoningEffort;
     this.#timeoutMs = timeoutMs;
+    this.#maxResponseBytes = maxResponseBytes;
     this.#fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.#capabilities = {
-      providerId: options.providerId ?? 'http-openai',
+      providerId: options.providerId ?? defaultEntry?.providerId ?? 'http-openai',
       modelId: options.defaultModel,
-      supportsStreaming: true,
-      supportsToolCalls: options.supportsToolCalls ?? true,
-      supportsJsonMode: options.supportsJsonMode ?? true,
-      maxContextTokens: options.maxContextTokens ?? 128_000,
-      maxOutputTokens: options.maxOutputTokens ?? 16_384,
+      supportsStreaming: defaultEntry?.supportsStreaming ?? true,
+      supportsToolCalls: options.supportsToolCalls ?? defaultEntry?.supportsToolCalls ?? true,
+      supportsJsonMode: options.supportsJsonMode ?? defaultEntry?.supportsJsonMode ?? true,
+      ...(resolvedSupportsVision !== undefined ? { supportsVision: resolvedSupportsVision } : {}),
+      supportsReasoningEffort:
+        defaultEntry?.supportsReasoningEffort ?? fallbackSupportsReasoningEffort,
+      ...(resolvedMaxImageInputTokensEstimate !== undefined
+        ? { maxImageInputTokensEstimate: resolvedMaxImageInputTokensEstimate }
+        : {}),
+      maxContextTokens: options.maxContextTokens ?? defaultEntry?.maxContextTokens ?? 128_000,
+      maxOutputTokens: options.maxOutputTokens ?? defaultEntry?.maxOutputTokens ?? 16_384,
     };
   }
 
   describe(): ModelCapabilities {
     return this.#capabilities;
+  }
+
+  listModels(): readonly ModelCapabilities[] {
+    return this.#catalog.map((entry) => {
+      const caps = catalogEntryToCapabilities(entry);
+      return {
+        ...caps,
+        supportsReasoningEffort: entry.supportsReasoningEffort ?? this.#supportsReasoningEffort,
+      };
+    });
+  }
+
+  getCatalog(): readonly ModelCatalogEntry[] {
+    return this.#catalog;
   }
 
   async *invokeStream(
@@ -244,9 +364,35 @@ export class HttpModelGateway implements ModelGatewayPort {
     const requestBody: Record<string, unknown> = {
       model,
       messages: req.messages.map((message) => {
+        if (message.role === 'tool') {
+          const toolName =
+            message.name !== undefined && message.name.length > 0 ? message.name : 'tool';
+          return {
+            role: 'user',
+            content: `[Tool Result: ${toolName}]\n${message.content}`,
+          };
+        }
+        const serializedContent: unknown =
+          message.role === 'user' &&
+          message.contentParts !== undefined &&
+          message.contentParts.length > 0
+            ? message.contentParts.map((part) =>
+                part.type === 'text'
+                  ? { type: 'text', text: part.text }
+                  : {
+                      type: 'image_url',
+                      image_url: {
+                        url: part.imageUrl.url,
+                        ...(part.imageUrl.detail !== undefined
+                          ? { detail: part.imageUrl.detail }
+                          : {}),
+                      },
+                    },
+              )
+            : message.content;
         const serialized: Record<string, unknown> = {
           role: message.role,
-          content: message.content,
+          content: serializedContent,
         };
         if (message.name !== undefined) {
           serialized['name'] = message.name;
@@ -268,6 +414,17 @@ export class HttpModelGateway implements ModelGatewayPort {
     }
     if (req.responseFormat !== undefined) {
       requestBody['response_format'] = { type: req.responseFormat.type };
+    }
+    const selectedModelCaps =
+      this.listModels().find((entry) => entry.modelId === model) ?? this.#capabilities;
+    if (
+      req.reasoningEffort !== undefined &&
+      selectedModelCaps.supportsReasoningEffort === true
+    ) {
+      const trimmedEffort = req.reasoningEffort.trim();
+      if (trimmedEffort.length > 0 && trimmedEffort.toLowerCase() !== 'none') {
+        requestBody['reasoning_effort'] = trimmedEffort;
+      }
     }
 
     const headers: Record<string, string> = {
@@ -309,6 +466,7 @@ export class HttpModelGateway implements ModelGatewayPort {
           headers,
           body: JSON.stringify(requestBody),
           signal: requestController.signal,
+          redirect: 'error',
         });
       } catch (err: unknown) {
         if (abortedByCaller || signal?.aborted) {
@@ -332,7 +490,11 @@ export class HttpModelGateway implements ModelGatewayPort {
       if (!response.ok) {
         let errorDetail = `HTTP ${response.status}`;
         try {
-          const text = await response.text();
+          const text = await readBoundedResponseText(response, {
+            maxBytes: MAX_ERROR_BODY_BYTES,
+            limitErrorMessage: 'Model error response exceeded limit',
+            truncateOnLimit: true,
+          });
           if (text.length > 0) {
             const clipped = text.slice(0, MAX_ERROR_BODY_CHARS);
             try {
@@ -361,6 +523,23 @@ export class HttpModelGateway implements ModelGatewayPort {
         );
       }
 
+      const rawContentLength = response.headers?.get?.('content-length')?.trim();
+      if (rawContentLength !== undefined && /^\d+$/.test(rawContentLength)) {
+        const declaredLength = Number(rawContentLength);
+        if (!Number.isSafeInteger(declaredLength) || declaredLength > this.#maxResponseBytes) {
+          await response.body?.cancel?.().catch(() => undefined);
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            'Model provider response exceeded maximum size limit',
+            {
+              requestId: req.requestId,
+              model,
+              maxResponseBytes: this.#maxResponseBytes,
+            },
+          );
+        }
+      }
+
       if (response.body === null) {
         throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', 'Model response did not include a body stream', {
           requestId: req.requestId,
@@ -373,6 +552,7 @@ export class HttpModelGateway implements ModelGatewayPort {
 
       let lineBuffer = '';
       let fullText = '';
+      let totalBytes = 0;
       let chunkIndex = 0;
       let finishReason: ModelFinishReason | undefined;
       let latestUsage: ModelTokenUsage | undefined;
@@ -498,6 +678,22 @@ export class HttpModelGateway implements ModelGatewayPort {
           break;
         }
 
+        if (readResult.value !== undefined) {
+          totalBytes += readResult.value.byteLength;
+          if (totalBytes > this.#maxResponseBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new OpcError(
+              'UNKNOWN_EXTERNAL_EFFECT',
+              'Model provider response exceeded maximum size limit',
+              {
+                requestId: req.requestId,
+                model,
+                maxResponseBytes: this.#maxResponseBytes,
+              },
+            );
+          }
+        }
+
         lineBuffer += decoder.decode(readResult.value, { stream: true });
         let newlineIndex = lineBuffer.indexOf('\n');
         while (newlineIndex !== -1) {
@@ -527,6 +723,7 @@ export class HttpModelGateway implements ModelGatewayPort {
         );
       }
 
+      const usageReported = latestUsage !== undefined;
       const finalUsage: ModelTokenUsage = latestUsage ?? {
         inputTokens: 0,
         outputTokens: 0,
@@ -536,6 +733,7 @@ export class HttpModelGateway implements ModelGatewayPort {
       yield {
         type: 'usage',
         usage: finalUsage,
+        usageReported,
       };
 
       yield {
@@ -543,6 +741,7 @@ export class HttpModelGateway implements ModelGatewayPort {
         finishReason: finishReason ?? 'stop',
         fullText,
         usage: finalUsage,
+        usageReported,
       };
     } finally {
       clearTimeout(timer);

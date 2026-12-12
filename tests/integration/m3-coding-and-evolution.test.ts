@@ -634,7 +634,11 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         expect(promoteRes.result.decision.decision).toBe('PROMOTE');
         expect(promoteRes.result.capabilityPublishResult?.head.enabled).toBe(true);
         expect(promoteRes.result.registeredToolName).toBe('news.dedupe');
-        expect(mcpGateway.hasTool('news.dedupe')).toBe(true);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.dedupe')).toBe(true);
+        expect(mcpGateway.hasTool('news.dedupe')).toBe(false);
+        expect(
+          mcpGateway.hasCompanyTool('00000000-0000-4000-8000-000000000999', 'news.dedupe'),
+        ).toBe(false);
 
         // 8. Execute promoted deterministic tool via ManagedMcpGateway at 0n LLM cost
         const strippedItems = HOLDOUT_NEWS_BATCH_V1.items.map((item) => ({
@@ -647,7 +651,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           tags: [...item.tags],
         }));
 
-        const toolCallRes = await mcpGateway.callTool({
+        const toolCallRes = await mcpGateway.callToolForCompany(seeded.companyId, {
           callId: `call-live-${randomUUID().slice(0, 8)}`,
           toolName: 'news.dedupe',
           arguments: {
@@ -689,10 +693,10 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         expect(revokeRes.result.capabilityRevokeResult?.head.enabled).toBe(false);
         expect(revokeRes.result.capabilityRevokeResult?.head.quarantined).toBe(true);
         expect(revokeRes.result.unregisteredToolName).toBe('news.dedupe');
-        expect(mcpGateway.hasTool('news.dedupe')).toBe(false);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.dedupe')).toBe(false);
 
         await expectOpcErrorCode(
-          mcpGateway.callTool({
+          mcpGateway.callToolForCompany(seeded.companyId, {
             callId: 'call-after-revoke',
             toolName: 'news.dedupe',
             arguments: {
@@ -1476,7 +1480,8 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         );
         expect(canaryRes.result.proposal.status).toBe('CANARY');
         expect(canaryRes.result.registeredToolName).toBe('news.canary.tool');
-        expect(mcpGateway.hasTool('news.canary.tool')).toBe(true);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.canary.tool')).toBe(true);
+        expect(mcpGateway.hasTool('news.canary.tool')).toBe(false);
 
         // Rejecting the CANARY proposal MUST transition capability_version to REJECTED AND unregister live MCP tool!
         const rejectCanaryRes = await decideChangeProposal(
@@ -1493,9 +1498,9 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         );
         expect(rejectCanaryRes.result.proposal.status).toBe('REJECTED');
         expect(rejectCanaryRes.result.unregisteredToolName).toBe('news.canary.tool');
-        expect(mcpGateway.hasTool('news.canary.tool')).toBe(false);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.canary.tool')).toBe(false);
         await expectOpcErrorCode(
-          mcpGateway.callTool({
+          mcpGateway.callToolForCompany(seeded.companyId, {
             callId: 'call-after-canary-reject',
             toolName: 'news.canary.tool',
             arguments: { datasetId: 'D', items: [] },

@@ -23,6 +23,7 @@ import {
   assertUuidString,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -785,25 +786,6 @@ function parseRequiredScopeParts(
     normalized.push(clean);
   }
   return normalized;
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
 }
 
 type CommercialTenantTable =
@@ -2412,6 +2394,15 @@ export async function acceptFulfillment(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'fulfillment',
+          targetId: targetFulfillmentId,
+          metadata: {
+            action: 'accept_fulfillment',
+            fulfillmentId: targetFulfillmentId,
+            verdict,
+          },
+        },
         payload: {
           action: 'accept_fulfillment',
           acceptanceId: requestedAcceptanceId,

@@ -8,6 +8,7 @@ import type {
   TaskDto,
 } from '../api';
 import { resolveInitialCapabilityRef } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface RoutesHandoffsTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -17,6 +18,7 @@ export interface RoutesHandoffsTabProps {
   readonly handoffs: readonly HandoffRecordDto[];
   readonly mailbox: readonly MailboxMessageDto[];
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onRouteRequest: (input: {
     readonly taskId: string;
     readonly sourceOrgId: string;
@@ -47,6 +49,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     handoffs,
     mailbox,
     busyAction,
+    guardBlocked = false,
     onRouteRequest,
     onRecomputeRoute,
     onAckMailbox,
@@ -55,6 +58,8 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     onCommitHandoff,
     onRejectHandoff,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   const nodes = orgTree?.nodes ?? [];
   const activeNodes = useMemo(() => nodes.filter((n) => n.status === 'ACTIVE'), [nodes]);
@@ -87,6 +92,12 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
   const [scopeCsv, setScopeCsv] = useState<string>('summary');
   const [resultRefByReceipt, setResultRefByReceipt] = useState<Record<string, string>>({});
   const [acceptRefByHandoff, setAcceptRefByHandoff] = useState<Record<string, string>>({});
+  const [pendingRejectHandoff, setPendingRejectHandoff] = useState<{
+    readonly handoffId: string;
+    readonly taskId: string;
+    readonly oldOwnerId: string;
+    readonly newOwnerId: string;
+  } | null>(null);
 
   useEffect(() => {
     const initial = resolveInitialCapabilityRef(
@@ -115,6 +126,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
   const handleRouteSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (
+      ordinaryMutationDisabled ||
       resolvedTaskId.length === 0 ||
       resolvedSourceOrgId.length === 0 ||
       capabilityRef.trim().length === 0 ||
@@ -221,7 +233,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
             type="submit"
             className="btn btn-primary"
             disabled={
-              busyAction ||
+              ordinaryMutationDisabled ||
               resolvedTaskId.length === 0 ||
               resolvedSourceOrgId.length === 0 ||
               capabilityRef.trim().length === 0 ||
@@ -310,7 +322,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyAction}
+                          disabled={ordinaryMutationDisabled}
                           onClick={() => void onRecomputeRoute(route.orgRouteId)}
                         >
                           Recompute
@@ -387,7 +399,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction || acceptVal.trim().length === 0}
+                              disabled={ordinaryMutationDisabled || acceptVal.trim().length === 0}
                               onClick={() =>
                                 void onAcceptHandoff(hoff.handoffId, acceptVal.trim())
                               }
@@ -400,7 +412,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-emerald"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onCommitHandoff(hoff.handoffId)}
                           >
                             Commit Handoff
@@ -409,9 +421,14 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
-                          disabled={busyAction}
+                          disabled={ordinaryMutationDisabled}
                           onClick={() =>
-                            void onRejectHandoff(hoff.handoffId, 'Rejected via Founder Console v1.3')
+                            setPendingRejectHandoff({
+                              handoffId: hoff.handoffId,
+                              taskId: hoff.taskId,
+                              oldOwnerId: hoff.oldOwnerId,
+                              newOwnerId: hoff.newOwnerId,
+                            })
                           }
                         >
                           Reject
@@ -476,7 +493,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onAckMailbox(msg.receiptId, msg.version)}
                           >
                             Ack
@@ -496,7 +513,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm btn-emerald"
-                          disabled={busyAction || resRefVal.trim().length === 0}
+                          disabled={ordinaryMutationDisabled || resRefVal.trim().length === 0}
                           onClick={() =>
                             void onProcessMailbox(
                               msg.receiptId,
@@ -517,6 +534,29 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
           )}
         </section>
       </div>
+
+      <ConfirmDialog
+        open={pendingRejectHandoff !== null}
+        onClose={() => setPendingRejectHandoff(null)}
+        onConfirm={() => {
+          if (pendingRejectHandoff === null) {
+            return;
+          }
+          const target = pendingRejectHandoff;
+          setPendingRejectHandoff(null);
+          void onRejectHandoff(target.handoffId, 'Rejected via Founder Console v1.3');
+        }}
+        title="确认拒绝跨组织任务交接（Reject Handoff）？"
+        description={
+          pendingRejectHandoff !== null
+            ? `即将拒绝交接 ${pendingRejectHandoff.handoffId.slice(0, 8)}（任务 ${pendingRejectHandoff.taskId.slice(0, 8)}，${pendingRejectHandoff.oldOwnerId.slice(0, 8)} → ${pendingRejectHandoff.newOwnerId.slice(0, 8)}）。拒绝后本次交接将不可逆终止。`
+            : ''
+        }
+        confirmLabel="确认拒绝交接"
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

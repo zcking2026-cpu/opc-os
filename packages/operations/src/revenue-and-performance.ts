@@ -30,6 +30,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -601,25 +602,6 @@ function computeCommercialFactPayloadHash(params: {
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
-}
-
 type RevenueTenantTable =
   | 'opc.order_ref'
   | 'opc.commercial_fact'
@@ -1119,6 +1101,14 @@ export async function proposeEstimatedRevenue(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: requestedFactId,
+          metadata: {
+            action: 'propose_estimated_revenue',
+            provider,
+          },
+        },
         payload: {
           action: 'propose_estimated_revenue',
           factId: requestedFactId,
@@ -1419,6 +1409,14 @@ export async function recordCommercialFact(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: requestedFactId,
+          metadata: {
+            action: 'record_commercial_fact',
+            kind,
+          },
+        },
         payload: payloadSummaryForBus,
         resolveAuthContext: async (tx) => {
           const nestedCompanyIds = await collectNestedCompanyIds(tx.client, [
@@ -1715,6 +1713,14 @@ export async function reconcileCommercialFact(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: targetFactId,
+          metadata: {
+            action: 'reconcile_commercial_fact',
+            factId: targetFactId,
+          },
+        },
         payload: {
           action: 'reconcile_commercial_fact',
           reconciliationId: requestedReconciliationId,

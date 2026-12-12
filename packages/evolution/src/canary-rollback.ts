@@ -36,6 +36,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -347,7 +348,8 @@ export interface RecordCanaryTelemetryAndGuardInput {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
   readonly rolloutId: CanaryRolloutId;
-  readonly requestedTrafficBps: number;
+  readonly telemetryOnly?: boolean | undefined;
+  readonly requestedTrafficBps?: number | undefined;
   readonly sampleSize: number;
   readonly observedPasses: number;
   readonly unknownCount: number;
@@ -1236,25 +1238,6 @@ function reviveExecuteManualRollbackResult(
 // ============================================================================
 // Transaction Helpers (Denied Audit, Tenant Isolation, Fencing & XI-15 Refs)
 // ============================================================================
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-  onCaught?: (error: unknown) => DeniedAuditEntry | null,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
-    if (finalEntry !== null) {
-      await bus.recordDeniedAudit(finalEntry);
-    }
-    throw error;
-  }
-}
 
 type CanaryTenantTable =
   | 'opc.system_change_proposal'
@@ -3157,6 +3140,15 @@ export async function issueSystemReleaseDecision(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'system_change_proposal',
+          targetId: targetProposalId,
+          metadata: {
+            action: 'issue_system_release_decision',
+            decision: decisionKind,
+            attestationId: targetAttestationId,
+          },
+        },
         payload: {
           action: 'issue_system_release_decision',
           proposalId: targetProposalId,
@@ -4548,12 +4540,24 @@ export async function recordCanaryTelemetryAndGuard(
   rejectRemovedInputFields(input, ['combinedRegressionPassed']);
 
   const targetRolloutId = canaryRolloutId(input.rolloutId);
-  const requestedTrafficBps = assertBoundedInt(
-    input.requestedTrafficBps,
-    'requestedTrafficBps',
-    1,
-    FULL_BPS,
-  );
+  const telemetryOnly = assertBooleanField(input.telemetryOnly ?? false, 'telemetryOnly');
+  let requestedTrafficBps: number | undefined;
+  if (telemetryOnly) {
+    if (input.requestedTrafficBps !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'requestedTrafficBps must not be specified when telemetryOnly is true',
+        { requestedTrafficBps: input.requestedTrafficBps },
+      );
+    }
+  } else {
+    requestedTrafficBps = assertBoundedInt(
+      input.requestedTrafficBps,
+      'requestedTrafficBps',
+      1,
+      FULL_BPS,
+    );
+  }
   const sampleSize = assertNonNegativePgInt32(
     assertUnknownNonNegativeSafeInt(input.sampleSize, 'sampleSize'),
     'sampleSize',
@@ -4608,10 +4612,17 @@ export async function recordCanaryTelemetryAndGuard(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'canary_rollout_state',
+          targetId: targetRolloutId,
+          metadata: { action: 'record_canary_telemetry_and_guard' },
+        },
         payload: {
           action: 'record_canary_telemetry_and_guard',
           rolloutId: targetRolloutId,
-          requestedTrafficBps,
+          ...(telemetryOnly
+            ? { telemetryOnly: true, requestedTrafficBps: null }
+            : { requestedTrafficBps }),
           sampleSize,
           observedPasses,
           unknownCount,
@@ -4722,6 +4733,9 @@ export async function recordCanaryTelemetryAndGuard(
             rolloutRow.current_traffic_bps,
             'canary_rollout_state.current_traffic_bps',
           );
+          const effectiveRequestedTrafficBps = telemetryOnly
+            ? currentTrafficBps
+            : requestedTrafficBps!;
           const trafficCapBps = parseSafeIntColumn(
             rolloutRow.traffic_cap_bps,
             'canary_rollout_state.traffic_cap_bps',
@@ -4754,7 +4768,7 @@ export async function recordCanaryTelemetryAndGuard(
           let combinedRegressionPassed = false;
           if (
             !isBreachOrHalt &&
-            requestedTrafficBps > currentTrafficBps &&
+            effectiveRequestedTrafficBps > currentTrafficBps &&
             rolloutRow.status !== 'PROMOTED'
           ) {
             if (overlappingMutexActive) {
@@ -4825,7 +4839,7 @@ export async function recordCanaryTelemetryAndGuard(
           const guardDecision = evaluateCanaryRolloutGuard({
             currentStatus: rolloutRow.status,
             currentTrafficBps,
-            requestedTrafficBps,
+            requestedTrafficBps: effectiveRequestedTrafficBps,
             trafficCapBps,
             cumulativeCostMicroUsd: projectedCumulativeCost,
             costCapMicroUsd,
@@ -4974,6 +4988,7 @@ export async function recordCanaryTelemetryAndGuard(
                 fencedWorkerEpoch: updatedRollout.fencedWorkerEpoch.toString(),
                 unresolvedExternalEffectsCount: updatedRollout.unresolvedExternalEffectsCount,
                 reasons: guardDecision.reasons,
+                ...(telemetryOnly ? { telemetryOnly: true } : {}),
               },
               events: [
                 {
@@ -4994,6 +5009,7 @@ export async function recordCanaryTelemetryAndGuard(
                     unresolvedExternalEffectsCount: updatedRollout.unresolvedExternalEffectsCount,
                     historicalFactsPreserved: true,
                     reasons: guardDecision.reasons,
+                    ...(telemetryOnly ? { telemetryOnly: true } : {}),
                   },
                 },
               ],
@@ -5080,6 +5096,7 @@ export async function recordCanaryTelemetryAndGuard(
                 fencedWorkerCount,
                 fencedWorkerEpoch: updatedRollout.fencedWorkerEpoch.toString(),
                 trafficBps: updatedRollout.currentTrafficBps,
+                ...(telemetryOnly ? { telemetryOnly: true } : {}),
               },
               events: [
                 {
@@ -5097,6 +5114,7 @@ export async function recordCanaryTelemetryAndGuard(
                     fencedWorkerCount,
                     fencedWorkerEpoch: updatedRollout.fencedWorkerEpoch.toString(),
                     dataMigrationCompatible: false,
+                    ...(telemetryOnly ? { telemetryOnly: true } : {}),
                   },
                 },
               ],
@@ -5105,7 +5123,7 @@ export async function recordCanaryTelemetryAndGuard(
 
           // Healthy observation: EXPAND or CONTINUE
           const nextRolloutStatus: CanaryRolloutStatus =
-            guardDecision.action === 'EXPAND' && rolloutRow.status !== 'PROMOTED'
+            !telemetryOnly && guardDecision.action === 'EXPAND' && rolloutRow.status !== 'PROMOTED'
               ? 'EXPANDING'
               : rolloutRow.status;
           if (nextRolloutStatus !== rolloutRow.status) {
@@ -5113,7 +5131,9 @@ export async function recordCanaryTelemetryAndGuard(
           }
 
           const nextTrafficBps =
-            rolloutRow.status === 'PROMOTED' ? currentTrafficBps : guardDecision.nextTrafficBps;
+            telemetryOnly || rolloutRow.status === 'PROMOTED'
+              ? currentTrafficBps
+              : guardDecision.nextTrafficBps;
 
           const updRolloutRes = await tx.client.query<RawCanaryRolloutStateRow>(
             `UPDATE opc.canary_rollout_state
@@ -5146,7 +5166,7 @@ export async function recordCanaryTelemetryAndGuard(
           };
 
           const eventType =
-            guardDecision.action === 'EXPAND'
+            !telemetryOnly && guardDecision.action === 'EXPAND'
               ? 'CANARY_TRAFFIC_EXPANDED'
               : 'CANARY_TELEMETRY_RECORDED';
 
@@ -5166,6 +5186,7 @@ export async function recordCanaryTelemetryAndGuard(
               trafficBps: updatedRollout.currentTrafficBps,
               cumulativeCostMicroUsd: updatedRollout.cumulativeCostMicroUsd.toString(),
               reasons: guardDecision.reasons,
+              ...(telemetryOnly ? { telemetryOnly: true } : {}),
             },
             events: [
               {
@@ -5182,6 +5203,7 @@ export async function recordCanaryTelemetryAndGuard(
                   currentTrafficBps: updatedRollout.currentTrafficBps,
                   cumulativeCostMicroUsd: updatedRollout.cumulativeCostMicroUsd.toString(),
                   reasons: guardDecision.reasons,
+                  ...(telemetryOnly ? { telemetryOnly: true } : {}),
                 },
               },
             ],
@@ -5246,6 +5268,11 @@ export async function executeManualSystemRollback(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'canary_rollout_state',
+          targetId: targetRolloutId,
+          metadata: { action: 'execute_manual_system_rollback' },
+        },
         payload: {
           action: 'execute_manual_system_rollback',
           rolloutId: targetRolloutId,
@@ -5974,6 +6001,11 @@ export async function recordCostMeasurement(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'cost_measurement_record',
+          targetId: proposalId ?? scopeRef,
+          metadata: { action: 'record_cost_measurement', role, scopeRef },
+        },
         payload: {
           action: 'record_cost_measurement',
           role,

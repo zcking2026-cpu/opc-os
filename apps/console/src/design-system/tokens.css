@@ -1,0 +1,226 @@
+/* ============================================================================
+ * OPC OS Design System — Core Design Tokens
+ * Visual Direction: Modern Minimal Enterprise + AI-Native Workspace
+ * Default: Light Theme (:root) · Full Dark Theme ([data-theme="dark"])
+ * ============================================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Semantic Surface & Neutral Palette (Light Default) ── */
+  --ds-bg: #f8fafc;
+  --ds-surface: #ffffff;
+  --ds-surface-secondary: #f1f5f9;
+  --ds-surface-hover: #f8fafc;
+  --ds-surface-active: #e2e8f0;
+  --ds-surface-inset: #f8fafc;
+  --ds-overlay: rgba(15, 23, 42, 0.45);
+
+  /* ── Borders ── */
+  --ds-border: #e2e8f0;
+  --ds-border-strong: #cbd5e1;
+  --ds-border-subtle: #f1f5f9;
+
+  /* ── Text Hierarchy ── */
+  --ds-text-primary: #0f172a;
+  --ds-text-secondary: #475569;
+  --ds-text-tertiary: #4b5563;
+  --ds-text-inverse: #ffffff;
+
+  /* ── Primary Brand Accent (Enterprise Indigo-Blue) ── */
+  --ds-primary: #2563eb;
+  --ds-primary-hover: #1d4ed8;
+  --ds-primary-active: #1e40af;
+  --ds-primary-soft: rgba(37, 99, 235, 0.08);
+  --ds-primary-soft-border: rgba(37, 99, 235, 0.24);
+  --ds-primary-text: #1d4ed8;
+
+  /* ── Semantic Status Colors ── */
+  --ds-success: #059669;
+  --ds-success-hover: #047857;
+  --ds-success-solid: #047857;
+  --ds-success-solid-hover: #065f46;
+  --ds-success-soft: rgba(5, 150, 105, 0.09);
+  --ds-success-border: rgba(5, 150, 105, 0.28);
+  --ds-success-text: #047857;
+
+  --ds-warning: #d97706;
+  --ds-warning-hover: #b45309;
+  --ds-warning-soft: rgba(217, 119, 6, 0.1);
+  --ds-warning-border: rgba(217, 119, 6, 0.3);
+  --ds-warning-text: #92400e;
+
+  --ds-danger: #dc2626;
+  --ds-danger-hover: #b91c1c;
+  --ds-danger-soft: rgba(220, 38, 38, 0.09);
+  --ds-danger-border: rgba(220, 38, 38, 0.28);
+  --ds-danger-text: #b91c1c;
+
+  --ds-info: #0284c7;
+  --ds-info-hover: #0369a1;
+  --ds-info-soft: rgba(2, 132, 199, 0.09);
+  --ds-info-border: rgba(2, 132, 199, 0.28);
+  --ds-info-text: #0369a1;
+
+  --ds-neutral-soft: #f1f5f9;
+  --ds-neutral-border: #cbd5e1;
+  --ds-neutral-text: #475569;
+
+  /* ── Operations Mode Accent (Distinct Amber/Slate Indicator) ── */
+  --ds-ops-accent: #4f46e5;
+  --ds-ops-accent-soft: rgba(79, 70, 229, 0.09);
+  --ds-ops-accent-border: rgba(79, 70, 229, 0.28);
+  --ds-ops-accent-text: #4338ca;
+
+  /* ── Typography (Chinese-First Enterprise Sans + Mono) ── */
+  --ds-font-sans: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC',
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --ds-font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+
+  --ds-text-xs: 12px;
+  --ds-text-sm: 13px;
+  --ds-text-base: 14px;
+  --ds-text-md: 16px;
+  --ds-text-lg: 18px;
+  --ds-text-xl: 22px;
+  --ds-text-2xl: 28px;
+
+  --ds-leading-tight: 1.3;
+  --ds-leading-normal: 1.55;
+  --ds-leading-relaxed: 1.65;
+
+  /* ── Spacing Scale (4px grid) ── */
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-5: 20px;
+  --ds-space-6: 24px;
+  --ds-space-8: 32px;
+  --ds-space-10: 40px;
+
+  /* ── Radii ── */
+  --ds-radius-sm: 6px;
+  --ds-radius-md: 8px;
+  --ds-radius-lg: 12px;
+  --ds-radius-xl: 16px;
+  --ds-radius-pill: 9999px;
+
+  /* ── Restrained Elevation Shadows ── */
+  --ds-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --ds-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --ds-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08), 0 2px 4px rgba(15, 23, 42, 0.04);
+  --ds-shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.14), 0 4px 10px rgba(15, 23, 42, 0.06);
+
+  /* ── Focus Ring ── */
+  --ds-focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.24);
+
+  /* ── Z-Index Layers ── */
+  --ds-z-sticky: 20;
+  --ds-z-header: 30;
+  --ds-z-dropdown: 40;
+  --ds-z-drawer: 50;
+  --ds-z-modal: 60;
+  --ds-z-tooltip: 70;
+
+  /* ── Layout Dimensions ── */
+  --ds-sidebar-width: 240px;
+  --ds-ops-sidebar-width: 256px;
+  --ds-topbar-height: 56px;
+  --ds-content-max-width: 1280px;
+
+  /* ── Legacy Ops Compatibility Aliases (Auto-adapt to Light & Dark) ── */
+  --bg: var(--ds-bg);
+  --surface: var(--ds-surface);
+  --surface-elevated: var(--ds-surface-secondary);
+  --border: var(--ds-border);
+  --text: var(--ds-text-primary);
+  --muted: var(--ds-text-secondary);
+  --emerald: var(--ds-success);
+  --emerald-bg: var(--ds-success-soft);
+  --crimson: var(--ds-danger);
+  --crimson-bg: var(--ds-danger-soft);
+  --amber: var(--ds-warning);
+  --amber-bg: var(--ds-warning-soft);
+  --sky: var(--ds-info);
+  --sky-bg: var(--ds-info-soft);
+  --mono: var(--ds-font-mono);
+  --sans: var(--ds-font-sans);
+}
+
+.ds-theme-switching,
+.ds-theme-switching *,
+.ds-theme-switching *::before,
+.ds-theme-switching *::after {
+  transition: none !important;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --ds-bg: #0b1120;
+  --ds-surface: #111827;
+  --ds-surface-secondary: #182234;
+  --ds-surface-hover: #1e293b;
+  --ds-surface-active: #273449;
+  --ds-surface-inset: #0d1526;
+  --ds-overlay: rgba(2, 6, 23, 0.72);
+
+  --ds-border: #243247;
+  --ds-border-strong: #334155;
+  --ds-border-subtle: #1a2436;
+
+  --ds-text-primary: #f1f5f9;
+  --ds-text-secondary: #cbd5e1;
+  --ds-text-tertiary: #94a3b8;
+  --ds-text-inverse: #ffffff;
+
+  --ds-primary: #3b82f6;
+  --ds-primary-hover: #2563eb;
+  --ds-primary-active: #1d4ed8;
+  --ds-primary-soft: rgba(59, 130, 246, 0.16);
+  --ds-primary-soft-border: rgba(59, 130, 246, 0.36);
+  --ds-primary-text: #93c5fd;
+
+  --ds-success: #10b981;
+  --ds-success-hover: #059669;
+  --ds-success-solid: #047857;
+  --ds-success-solid-hover: #065f46;
+  --ds-success-soft: rgba(16, 185, 129, 0.15);
+  --ds-success-border: rgba(16, 185, 129, 0.36);
+  --ds-success-text: #6ee7b7;
+
+  --ds-warning: #f59e0b;
+  --ds-warning-hover: #d97706;
+  --ds-warning-soft: rgba(245, 158, 11, 0.16);
+  --ds-warning-border: rgba(245, 158, 11, 0.36);
+  --ds-warning-text: #fcd34d;
+
+  --ds-danger: #ef4444;
+  --ds-danger-hover: #dc2626;
+  --ds-danger-soft: rgba(239, 68, 68, 0.16);
+  --ds-danger-border: rgba(239, 68, 68, 0.38);
+  --ds-danger-text: #fca5a5;
+
+  --ds-info: #38bdf8;
+  --ds-info-hover: #0284c7;
+  --ds-info-soft: rgba(56, 189, 248, 0.14);
+  --ds-info-border: rgba(56, 189, 248, 0.36);
+  --ds-info-text: #7dd3fc;
+
+  --ds-neutral-soft: rgba(148, 163, 184, 0.14);
+  --ds-neutral-border: #334155;
+  --ds-neutral-text: #cbd5e1;
+
+  --ds-ops-accent: #818cf8;
+  --ds-ops-accent-soft: rgba(129, 140, 248, 0.16);
+  --ds-ops-accent-border: rgba(129, 140, 248, 0.36);
+  --ds-ops-accent-text: #c7d2fe;
+
+  --ds-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --ds-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --ds-shadow-md: 0 6px 16px rgba(0, 0, 0, 0.42);
+  --ds-shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.55);
+
+  --ds-focus-ring: 0 0 0 3px rgba(59, 130, 246, 0.35);
+}

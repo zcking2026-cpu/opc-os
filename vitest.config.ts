@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['packages/*/test/**/*.test.ts', 'tests/**/*.test.ts'],
-    passWithNoTests: true,
+    passWithNoTests: false,
     testTimeout: 45_000,
   },
 });

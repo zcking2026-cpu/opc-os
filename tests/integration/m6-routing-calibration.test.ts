@@ -1288,7 +1288,9 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(afterPriv.capabilities).toEqual(beforePriv.capabilities);
       expect(afterPriv).toEqual(privBeforeFinalPolicyOps);
     });
-  });
+    // Executes 10 seedStepObservations batches (206 observations -> ~1,060 sequential PG16
+    // CommandBus transactions) inside one isolated DB (~41.6s idle, >45s under sequential CI load).
+  }, 120_000);
 
   it('enforces A/B/C holdout promotion gate, Stage-1 hard filters, T0 non-override, live compute pool check, and Stage-2 Pareto expected full cost', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {

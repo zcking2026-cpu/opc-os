@@ -30,6 +30,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  executeWithDeniedAudit,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
@@ -39,6 +40,7 @@ import {
 import {
   OpcError,
   canonicalizeJson,
+  capabilityId,
   changeDecisionId,
   changeProposalId,
   companyId,
@@ -47,6 +49,7 @@ import {
   nonNegativeMicroUsd,
   orgId,
   principalId,
+  type CapabilityId,
   type ChangeDecisionId,
   type ChangeProposalId,
   type CompanyId,
@@ -55,7 +58,7 @@ import {
   type OrgId,
   type PrincipalId,
 } from '@opc/shared';
-import type { PoolClient } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import {
   lockCapabilityVersionForDecisionInTx,
   publishCapabilityInTx,
@@ -85,6 +88,7 @@ const FORBIDDEN_SLUGS: ReadonlySet<string> = new Set([
 ]);
 const BUILTIN_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
   'text.dedupe_lines',
+  'text.analyze_sources',
   'sandbox.run_script',
 ]);
 const CAPABILITY_KIND_SET: ReadonlySet<string> = new Set(CAPABILITY_KINDS);
@@ -260,6 +264,7 @@ export interface VerifyChangeCandidateResult {
 }
 
 export interface DecideChangeProposalDeps {
+  readonly pool?: Pool | undefined;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly artifactStore?: LocalArtifactStore;
@@ -729,23 +734,6 @@ function mapChangeDecisionRow(row: RawChangeDecisionRow): ChangeDecisionView {
     reason: row.reason,
     createdAtIso: parseTimestampColumn(row.created_at, 'change_decision.created_at').iso,
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 type TenantRefTable =
@@ -2767,13 +2755,12 @@ export async function decideChangeProposal(
   type PostCommitMcpSync =
     | {
         readonly kind: 'register';
-        readonly toolName: string;
-        readonly description: string;
-        readonly scriptStorageRef: string;
-        readonly scriptContentHash: string;
+        readonly capabilityId: CapabilityId;
+        readonly capabilityVersionId: string;
       }
     | {
         readonly kind: 'unregister';
+        readonly capabilityId: CapabilityId | null;
         readonly toolNames: readonly string[];
       };
 
@@ -3264,25 +3251,11 @@ export async function decideChangeProposal(
 
             decisionEvaluationId = evaluationId(evalRow.id);
 
-            const scriptStorageRef =
-              typeof spec['scriptStorageRef'] === 'string'
-                ? spec['scriptStorageRef']
-                : capTarget.version.artifactRef;
-            const scriptContentHash =
-              typeof spec['scriptContentHash'] === 'string'
-                ? spec['scriptContentHash']
-                : capTarget.version.contentHash;
-            if (
-              capTarget.version.kind === 'Tool' &&
-              scriptStorageRef !== null &&
-              scriptContentHash !== null
-            ) {
+            if (capTarget.version.kind === 'Tool') {
               postCommitMcpSync = {
                 kind: 'register',
-                toolName: resolvedToolName,
-                description: capTarget.capability.description || row.title,
-                scriptStorageRef,
-                scriptContentHash,
+                capabilityId: capTarget.capability.capabilityId,
+                capabilityVersionId: row.target_capability_version_id,
               };
             }
           } else {
@@ -3325,6 +3298,7 @@ export async function decideChangeProposal(
                 if (revOut.result.headDisabled) {
                   postCommitMcpSync = {
                     kind: 'unregister',
+                    capabilityId: capTarget.capability.capabilityId,
                     toolNames: [...new Set([resolvedToolName, ...revOut.result.disabledToolNames])],
                   };
                 }
@@ -3352,12 +3326,14 @@ export async function decideChangeProposal(
               if (wasCanary) {
                 postCommitMcpSync = {
                   kind: 'unregister',
+                  capabilityId: capTarget.capability.capabilityId,
                   toolNames: canaryUnregisterToolNames,
                 };
               }
             } else if (decision === 'REJECT' && wasCanary) {
               postCommitMcpSync = {
                 kind: 'unregister',
+                capabilityId: capTarget?.capability.capabilityId ?? null,
                 toolNames: canaryUnregisterToolNames,
               };
             }
@@ -3460,23 +3436,28 @@ export async function decideChangeProposal(
       deps.sandboxRunner !== undefined &&
       deps.artifactStore !== undefined
     ) {
-      deps.mcpGateway.replaceTool(
-        createPromotedSandboxedMcpTool({
-          toolName: syncAction.toolName,
-          description: syncAction.description,
-          scriptStorageRef: syncAction.scriptStorageRef,
-          scriptContentHash: syncAction.scriptContentHash,
+      const syncPool = resolvePoolFromBusOrDeps(bus, deps.pool);
+      if (syncPool !== null) {
+        const reconciled = await reconcileCapabilityHeadToGateway({
+          pool: syncPool,
+          companyId: commitRes.companyId,
+          capabilityId: syncAction.capabilityId,
+          expectedCapabilityVersionId: syncAction.capabilityVersionId,
+          mcpGateway: deps.mcpGateway,
           artifactStore: deps.artifactStore,
           sandboxRunner: deps.sandboxRunner,
-        }),
-      );
-      registeredToolName = syncAction.toolName;
-    } else if (syncAction.kind === 'unregister') {
-      for (const name of syncAction.toolNames) {
-        if (deps.mcpGateway.unregisterTool(name) && unregisteredToolName === null) {
-          unregisteredToolName = name;
-        }
+        });
+        registeredToolName = reconciled.registeredToolName;
+        unregisteredToolName = reconciled.unregisteredToolName;
       }
+    } else if (syncAction.kind === 'unregister') {
+      const removed = unbindCompanyCapabilityTools(
+        deps.mcpGateway,
+        commitRes.companyId,
+        syncAction.capabilityId,
+        syncAction.toolNames,
+      );
+      unregisteredToolName = removed[0] ?? null;
     }
   }
 
@@ -3496,4 +3477,1082 @@ export async function decideChangeProposal(
       unregisteredToolName,
     },
   };
+}
+
+export interface HydratePromotedToolsInput {
+  readonly pool: Pool;
+  readonly mcpGateway: ManagedMcpGateway;
+  readonly artifactStore: LocalArtifactStore;
+  readonly sandboxRunner: SandboxRunnerPort;
+  readonly companyId?: CompanyId | undefined;
+}
+
+export interface HydratePromotedToolsResult {
+  readonly hydratedCount: number;
+  readonly hydratedTools: readonly {
+    readonly companyId: CompanyId;
+    readonly capabilityId: string;
+    readonly capabilityVersionId: string;
+    readonly toolName: string;
+  }[];
+  readonly skippedCount: number;
+}
+
+export interface ReconcileCapabilityHeadToGatewayInput {
+  readonly pool: Pool;
+  readonly companyId: CompanyId | string;
+  readonly capabilityId: CapabilityId | string;
+  readonly mcpGateway: ManagedMcpGateway;
+  readonly artifactStore: LocalArtifactStore;
+  readonly sandboxRunner: SandboxRunnerPort;
+  readonly expectedCapabilityVersionId?: string | undefined;
+}
+
+export interface ReconcileCapabilityHeadToGatewayResult {
+  readonly registeredToolName: string | null;
+  readonly unregisteredToolName: string | null;
+  readonly capabilityVersionId: string | null;
+  readonly headCasVersion: number | null;
+}
+
+export interface ReconcileCompanyPromotedToolsInput {
+  readonly pool: Pool;
+  readonly companyId: CompanyId | string;
+  readonly mcpGateway: ManagedMcpGateway;
+  readonly artifactStore: LocalArtifactStore;
+  readonly sandboxRunner: SandboxRunnerPort;
+}
+
+export interface ReconcileCompanyPromotedToolsResult {
+  readonly activeTools: readonly {
+    readonly companyId: CompanyId;
+    readonly capabilityId: string;
+    readonly capabilityVersionId: string;
+    readonly toolName: string;
+  }[];
+  readonly unregisteredToolNames: readonly string[];
+  readonly skippedCount: number;
+}
+
+export interface SyncPublishedToolCapabilityInput {
+  readonly pool: Pool;
+  readonly companyId: CompanyId;
+  readonly capabilityId: CapabilityId | string;
+  readonly capabilityVersionId: string;
+  readonly mcpGateway: ManagedMcpGateway;
+  readonly artifactStore: LocalArtifactStore;
+  readonly sandboxRunner: SandboxRunnerPort;
+}
+
+export interface SyncPublishedToolCapabilityResult {
+  readonly registeredToolName: string | null;
+}
+
+interface TrackedPromotedToolBinding {
+  readonly capabilityVersionId: string;
+  readonly headCasVersion: number;
+  readonly toolName: string;
+  readonly bindingToken: string;
+}
+
+const PROMOTED_TOOL_BINDINGS = new WeakMap<
+  ManagedMcpGateway,
+  Map<string, TrackedPromotedToolBinding>
+>();
+
+function getOrCreatePromotedToolBindings(
+  mcpGateway: ManagedMcpGateway,
+): Map<string, TrackedPromotedToolBinding> {
+  let bindings = PROMOTED_TOOL_BINDINGS.get(mcpGateway);
+  if (bindings === undefined) {
+    bindings = new Map<string, TrackedPromotedToolBinding>();
+    PROMOTED_TOOL_BINDINGS.set(mcpGateway, bindings);
+  }
+  return bindings;
+}
+
+function promotedBindingKey(validCompanyId: CompanyId, validCapabilityId: CapabilityId): string {
+  return `${validCompanyId}::${validCapabilityId}`;
+}
+
+/**
+ * Unbinds the tracked promoted tool registration for `(companyId, capabilityId)`.
+ * Strictly conditioned on `bindingToken` via `unregisterCompanyToolIfTokenMatches` so stale or
+ * colliding cleanups can never delete a different capability's or external MCP server's binding.
+ * When `expectedBindingToken` is supplied, refuses to delete a newer registration whose token differs.
+ * When `maxHeadCasVersion` is supplied, refuses to delete a binding from a newer CAS version.
+ */
+function unbindCapabilityRegistration(
+  mcpGateway: ManagedMcpGateway,
+  rawCompanyId: CompanyId | string,
+  rawCapabilityId: CapabilityId | string,
+  expectedBindingToken?: string,
+  maxHeadCasVersion?: number,
+): string | null {
+  const validCompanyId = companyId(rawCompanyId);
+  const validCapabilityId = capabilityId(rawCapabilityId);
+  const bindings = PROMOTED_TOOL_BINDINGS.get(mcpGateway);
+  if (bindings === undefined) {
+    return null;
+  }
+  const key = promotedBindingKey(validCompanyId, validCapabilityId);
+  const tracked = bindings.get(key);
+  if (tracked === undefined) {
+    return null;
+  }
+  if (expectedBindingToken !== undefined && tracked.bindingToken !== expectedBindingToken) {
+    return null;
+  }
+  if (maxHeadCasVersion !== undefined && tracked.headCasVersion > maxHeadCasVersion) {
+    return null;
+  }
+  bindings.delete(key);
+  const removed = mcpGateway.unregisterCompanyToolIfTokenMatches(
+    validCompanyId,
+    tracked.toolName,
+    tracked.bindingToken,
+  );
+  return removed ? tracked.toolName : null;
+}
+
+/**
+ * Unbinds tracked promoted-tool registrations strictly conditioned on binding-token ownership.
+ * - When `rawCapabilityId` is provided, unbinds ONLY that capability's tracked binding (never
+ *   falling back to raw tool-name deletion that could evict another capability or external MCP tool).
+ * - When `rawCapabilityId` is omitted (e.g. `revokeMemoryOrSource` disabling by tool names),
+ *   iterates tracked promoted bindings for `companyId` and unbinds ONLY tracked entries whose
+ *   `toolName` is in `fallbackToolNames` via `unregisterCompanyToolIfTokenMatches`.
+ */
+export function unbindCompanyCapabilityTools(
+  mcpGateway: ManagedMcpGateway,
+  rawCompanyId: CompanyId | string,
+  rawCapabilityId?: CapabilityId | string | null,
+  fallbackToolNames?: readonly string[],
+): readonly string[] {
+  const validCompanyId = companyId(rawCompanyId);
+
+  if (rawCapabilityId !== undefined && rawCapabilityId !== null) {
+    const validCapId = capabilityId(rawCapabilityId);
+    const removedTracked = unbindCapabilityRegistration(mcpGateway, validCompanyId, validCapId);
+    return removedTracked !== null ? [removedTracked] : [];
+  }
+
+  if (fallbackToolNames === undefined || fallbackToolNames.length === 0) {
+    return [];
+  }
+
+  const bindings = PROMOTED_TOOL_BINDINGS.get(mcpGateway);
+  if (bindings === undefined) {
+    return [];
+  }
+
+  const targetNames = new Set<string>();
+  for (const rawName of fallbackToolNames) {
+    if (typeof rawName !== 'string') {
+      continue;
+    }
+    const trimmed = rawName.trim();
+    if (trimmed.length > 0) {
+      targetNames.add(trimmed);
+    }
+  }
+  if (targetNames.size === 0) {
+    return [];
+  }
+
+  const unregistered: string[] = [];
+  const seen = new Set<string>();
+  const companyPrefix = `${validCompanyId}::`;
+  for (const [key, binding] of [...bindings.entries()]) {
+    if (!key.startsWith(companyPrefix) || !targetNames.has(binding.toolName)) {
+      continue;
+    }
+    bindings.delete(key);
+    if (
+      mcpGateway.unregisterCompanyToolIfTokenMatches(
+        validCompanyId,
+        binding.toolName,
+        binding.bindingToken,
+      ) &&
+      !seen.has(binding.toolName)
+    ) {
+      seen.add(binding.toolName);
+      unregistered.push(binding.toolName);
+    }
+  }
+
+  return unregistered;
+}
+
+function resolvePoolFromBusOrDeps(bus: CommandBus, explicitPool?: Pool): Pool | null {
+  if (explicitPool !== undefined) {
+    return explicitPool;
+  }
+  const candidate = (bus as unknown as { readonly pool?: unknown }).pool;
+  if (
+    typeof candidate === 'object' &&
+    candidate !== null &&
+    'query' in candidate &&
+    typeof (candidate as { readonly query?: unknown }).query === 'function'
+  ) {
+    return candidate as Pool;
+  }
+  return null;
+}
+
+interface RawCapabilityHeadToolRow {
+  readonly company_id: string;
+  readonly capability_id: string;
+  readonly active_version_id: string | null;
+  readonly enabled: boolean;
+  readonly quarantined: boolean;
+  readonly head_cas_version: string | number;
+  readonly slug: string;
+  readonly description: string;
+  readonly version_kind: string | null;
+  readonly version_status: string | null;
+  readonly artifact_ref: string | null;
+  readonly content_hash: string | null;
+  readonly spec_json: unknown;
+  readonly has_verified_provenance: boolean;
+}
+
+interface PromotedToolRegistrationCandidate {
+  readonly toolName: string;
+  readonly description: string;
+  readonly scriptStorageRef: string;
+  readonly scriptContentHash: string;
+}
+
+const CAPABILITY_HEAD_TOOL_SELECT_COLUMNS = `
+  ch.company_id,
+  ch.capability_id,
+  ch.active_version_id,
+  ch.enabled,
+  ch.quarantined,
+  ch.head_cas_version,
+  ci.slug,
+  ci.description,
+  cv.kind AS version_kind,
+  cv.status AS version_status,
+  cv.artifact_ref,
+  cv.content_hash,
+  cv.spec_json,
+  EXISTS (
+    SELECT 1
+    FROM opc.change_proposal cp
+    WHERE cp.company_id = ch.company_id
+      AND cp.target_capability_version_id = cv.id
+      AND cp.rd_artifact_ref = cv.artifact_ref
+      AND cp.status NOT IN ('REJECTED', 'QUARANTINED')
+  ) AS has_verified_provenance
+`;
+
+function isCapabilityHeadToolRowEligible(row: RawCapabilityHeadToolRow): boolean {
+  return (
+    row.enabled === true &&
+    row.quarantined === false &&
+    row.active_version_id !== null &&
+    row.version_kind === 'Tool' &&
+    (row.version_status === 'ACTIVE' || row.version_status === 'CANARY')
+  );
+}
+
+function resolvePromotedToolRegistrationCandidate(
+  row: Pick<
+    RawCapabilityHeadToolRow,
+    'slug' | 'description' | 'artifact_ref' | 'content_hash' | 'spec_json'
+  >,
+): PromotedToolRegistrationCandidate | null {
+  const spec = parseJsonRecord(row.spec_json);
+  const rawToolName =
+    typeof spec['toolName'] === 'string' && spec['toolName'].trim().length > 0
+      ? spec['toolName']
+      : row.slug;
+  if (
+    typeof rawToolName !== 'string' ||
+    rawToolName.length === 0 ||
+    rawToolName !== rawToolName.trim() ||
+    !SAFE_SLUG_PATTERN.test(rawToolName) ||
+    FORBIDDEN_SLUGS.has(rawToolName.toLowerCase()) ||
+    BUILTIN_MCP_TOOL_NAMES.has(rawToolName)
+  ) {
+    return null;
+  }
+
+  // F-006: Authoritative capability_version.artifact_ref and capability_version.content_hash
+  // are mandatory; spec_json may never override or diverge from them.
+  if (
+    typeof row.artifact_ref !== 'string' ||
+    row.artifact_ref.trim().length === 0 ||
+    row.artifact_ref !== row.artifact_ref.trim()
+  ) {
+    return null;
+  }
+  if (typeof row.content_hash !== 'string' || !SHA256_HEX_PATTERN.test(row.content_hash)) {
+    return null;
+  }
+
+  const authoritativeArtifactRef = row.artifact_ref;
+  const authoritativeContentHash = row.content_hash;
+
+  const specScriptStorageRef = spec['scriptStorageRef'];
+  if (specScriptStorageRef !== undefined && specScriptStorageRef !== null) {
+    if (typeof specScriptStorageRef !== 'string') {
+      return null;
+    }
+    if (
+      specScriptStorageRef.trim().length > 0 &&
+      specScriptStorageRef !== authoritativeArtifactRef
+    ) {
+      return null;
+    }
+  }
+
+  const specScriptContentHash = spec['scriptContentHash'];
+  if (specScriptContentHash !== undefined && specScriptContentHash !== null) {
+    if (typeof specScriptContentHash !== 'string') {
+      return null;
+    }
+    if (
+      specScriptContentHash.trim().length > 0 &&
+      specScriptContentHash !== authoritativeContentHash
+    ) {
+      return null;
+    }
+  }
+
+  const description =
+    typeof row.description === 'string' && row.description.trim().length > 0
+      ? row.description
+      : rawToolName;
+
+  return {
+    toolName: rawToolName,
+    description,
+    scriptStorageRef: authoritativeArtifactRef,
+    scriptContentHash: authoritativeContentHash,
+  };
+}
+
+async function hasCapabilityHeadTable(pool: Pool): Promise<boolean> {
+  const tableRes = await pool.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.capability_head')::text AS exists`,
+  );
+  return tableRes.rows[0]?.exists !== null && tableRes.rows[0]?.exists !== undefined;
+}
+
+async function loadCapabilityHeadToolRow(
+  pool: Pool,
+  validCompanyId: CompanyId,
+  validCapabilityId: CapabilityId,
+): Promise<RawCapabilityHeadToolRow | null> {
+  const queryRes = await pool.query<RawCapabilityHeadToolRow>(
+    `SELECT ${CAPABILITY_HEAD_TOOL_SELECT_COLUMNS}
+     FROM opc.capability_head ch
+     JOIN opc.capability_identity ci
+       ON ci.company_id = ch.company_id
+      AND ci.id = ch.capability_id
+     LEFT JOIN opc.capability_version cv
+       ON cv.company_id = ch.company_id
+      AND cv.id = ch.active_version_id
+     WHERE ch.company_id = $1
+       AND ch.capability_id = $2`,
+    [validCompanyId, validCapabilityId],
+  );
+  return queryRes.rows[0] ?? null;
+}
+
+async function verifyPromotedToolHeadBeforeSandboxRun(
+  pool: Pool,
+  params: {
+    readonly companyId: CompanyId;
+    readonly capabilityId: CapabilityId;
+    readonly activeVersionId: string;
+    readonly headCasVersion: number;
+    readonly artifactRef: string;
+    readonly contentHash: string;
+  },
+): Promise<boolean> {
+  const client = await pool.connect();
+  let releaseWithError: Error | undefined;
+  try {
+    await client.query('BEGIN');
+    // Strictly serialize with concurrent quarantine/revoke/publish transactions locking
+    // opc.capability_head (`FOR UPDATE` or plain `UPDATE` `FOR NO KEY UPDATE`), while permitting
+    // concurrent promoted-tool invocations (`FOR SHARE` is compatible with `FOR SHARE`).
+    const lockRes = await client.query<{ readonly ok: number }>(
+      `SELECT 1 AS ok
+       FROM opc.capability_head
+       WHERE company_id = $1
+         AND capability_id = $2
+       FOR SHARE`,
+      [params.companyId, params.capabilityId],
+    );
+    if (lockRes.rows.length === 0) {
+      await client.query('COMMIT');
+      return false;
+    }
+
+    // Executes in a fresh READ COMMITTED statement snapshot strictly AFTER the FOR SHARE lock
+    // is acquired, observing any committed quarantine, revocation, CAS bump, or proposal change.
+    const liveHeadRes = await client.query<{ readonly ok: number }>(
+      `SELECT 1 AS ok
+       FROM opc.capability_head ch
+       JOIN opc.capability_version cv
+         ON cv.company_id = ch.company_id
+        AND cv.id = ch.active_version_id
+       WHERE ch.company_id = $1
+         AND ch.capability_id = $2
+         AND ch.active_version_id = $3
+         AND ch.head_cas_version = $4
+         AND ch.enabled = true
+         AND ch.quarantined = false
+         AND cv.kind = 'Tool'
+         AND cv.status IN ('ACTIVE', 'CANARY')
+         AND cv.artifact_ref = $5
+         AND cv.content_hash = $6
+         AND EXISTS (
+           SELECT 1
+           FROM opc.change_proposal cp
+           WHERE cp.company_id = ch.company_id
+             AND cp.target_capability_version_id = cv.id
+             AND cp.rd_artifact_ref = cv.artifact_ref
+             AND cp.status NOT IN ('REJECTED', 'QUARANTINED')
+         )
+       LIMIT 1`,
+      [
+        params.companyId,
+        params.capabilityId,
+        params.activeVersionId,
+        params.headCasVersion,
+        params.artifactRef,
+        params.contentHash,
+      ],
+    );
+    await client.query('COMMIT');
+    return liveHeadRes.rows.length > 0;
+  } catch (err: unknown) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackErr: unknown) {
+      releaseWithError =
+        rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+    }
+    throw err;
+  } finally {
+    client.release(releaseWithError);
+  }
+}
+
+async function reconcileLoadedCapabilityHeadRowToGateway(
+  params: {
+    readonly pool: Pool;
+    readonly companyId: CompanyId;
+    readonly capabilityId: CapabilityId;
+    readonly mcpGateway: ManagedMcpGateway;
+    readonly artifactStore: LocalArtifactStore;
+    readonly sandboxRunner: SandboxRunnerPort;
+    readonly expectedCapabilityVersionId?: string | undefined;
+  },
+  row: RawCapabilityHeadToolRow | null,
+): Promise<ReconcileCapabilityHeadToGatewayResult> {
+  const { pool, mcpGateway, artifactStore, sandboxRunner, expectedCapabilityVersionId } = params;
+  const validCompanyId = params.companyId;
+  const validCapabilityId = params.capabilityId;
+  const key = promotedBindingKey(validCompanyId, validCapabilityId);
+
+  // Step 2: Head missing or ineligible -> immediately unbind ONLY this capability's tracked binding
+  // strictly conditioned on its bindingToken (never deleting unrelated tools by raw name).
+  if (row === null) {
+    const removedName = unbindCapabilityRegistration(mcpGateway, validCompanyId, validCapabilityId);
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: null,
+      headCasVersion: null,
+    };
+  }
+
+  const headCasVersion = parseSafeIntColumn(
+    row.head_cas_version,
+    'capability_head.head_cas_version',
+  );
+
+  if (!isCapabilityHeadToolRowEligible(row)) {
+    const removedName = unbindCapabilityRegistration(
+      mcpGateway,
+      validCompanyId,
+      validCapabilityId,
+      undefined,
+      headCasVersion,
+    );
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: row.active_version_id,
+      headCasVersion,
+    };
+  }
+
+  const activeVersionId = row.active_version_id!;
+
+  // If caller asked to reconcile a specific version that has already been superseded by a newer head,
+  // evict any strictly older stale binding without disturbing a newer head registration.
+  if (
+    expectedCapabilityVersionId !== undefined &&
+    activeVersionId !== expectedCapabilityVersionId
+  ) {
+    const removedName = unbindCapabilityRegistration(
+      mcpGateway,
+      validCompanyId,
+      validCapabilityId,
+      undefined,
+      headCasVersion - 1,
+    );
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: activeVersionId,
+      headCasVersion,
+    };
+  }
+
+  // Step 3: Strict F-006 artifact authority + trusted same-tenant R&D proposal provenance check.
+  const candidate = resolvePromotedToolRegistrationCandidate(row);
+  if (candidate === null || row.has_verified_provenance !== true) {
+    const removedName = unbindCapabilityRegistration(
+      mcpGateway,
+      validCompanyId,
+      validCapabilityId,
+      undefined,
+      headCasVersion,
+    );
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: activeVersionId,
+      headCasVersion,
+    };
+  }
+
+  // Step 4: Fast-path ONLY if tracked binding matches exact (version, head_cas_version, toolName)
+  // AND the live company-scoped gateway entry still holds this exact bindingToken (F-003).
+  const existingTracked = PROMOTED_TOOL_BINDINGS.get(mcpGateway)?.get(key);
+  if (
+    existingTracked !== undefined &&
+    existingTracked.capabilityVersionId === activeVersionId &&
+    existingTracked.headCasVersion === headCasVersion &&
+    existingTracked.toolName === candidate.toolName &&
+    mcpGateway.getCompanyToolBindingToken(validCompanyId, candidate.toolName) ===
+      existingTracked.bindingToken
+  ) {
+    return {
+      registeredToolName: candidate.toolName,
+      unregisteredToolName: null,
+      capabilityVersionId: activeVersionId,
+      headCasVersion,
+    };
+  }
+
+  // Step 5: Verify artifact bytes on disk before mounting.
+  try {
+    await artifactStore.readVerified(candidate.scriptStorageRef, candidate.scriptContentHash);
+  } catch {
+    const removedName = unbindCapabilityRegistration(
+      mcpGateway,
+      validCompanyId,
+      validCapabilityId,
+      undefined,
+      headCasVersion,
+    );
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: activeVersionId,
+      headCasVersion,
+    };
+  }
+
+  // Step 6: Post-verification authoritative head CAS fence (F-004).
+  // Re-query authoritative DB state immediately after readVerified resolves; refuse to mount if
+  // the capability head was quarantined, disabled, superseded, or lost provenance in flight.
+  const postVerifyRow = await loadCapabilityHeadToolRow(pool, validCompanyId, validCapabilityId);
+  if (postVerifyRow === null) {
+    const removedName = unbindCapabilityRegistration(mcpGateway, validCompanyId, validCapabilityId);
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: null,
+      headCasVersion: null,
+    };
+  }
+
+  const postVerifyCasVersion = parseSafeIntColumn(
+    postVerifyRow.head_cas_version,
+    'capability_head.head_cas_version',
+  );
+  const postVerifyEligible = isCapabilityHeadToolRowEligible(postVerifyRow);
+
+  if (
+    !postVerifyEligible ||
+    postVerifyRow.active_version_id !== activeVersionId ||
+    postVerifyCasVersion !== headCasVersion ||
+    postVerifyRow.artifact_ref !== candidate.scriptStorageRef ||
+    postVerifyRow.content_hash !== candidate.scriptContentHash ||
+    postVerifyRow.has_verified_provenance !== true
+  ) {
+    const removedName =
+      !postVerifyEligible || postVerifyRow.has_verified_provenance !== true
+        ? unbindCapabilityRegistration(
+            mcpGateway,
+            validCompanyId,
+            validCapabilityId,
+            undefined,
+            postVerifyCasVersion,
+          )
+        : unbindCapabilityRegistration(
+            mcpGateway,
+            validCompanyId,
+            validCapabilityId,
+            undefined,
+            postVerifyCasVersion - 1,
+          );
+    return {
+      registeredToolName: null,
+      unregisteredToolName: removedName,
+      capabilityVersionId: postVerifyRow.active_version_id,
+      headCasVersion: postVerifyCasVersion,
+    };
+  }
+
+  // Step 7: Construct promoted sandboxed MCP tool with a unique bindingToken and a post-readVerified
+  // dispatch-boundary DB fence (F-004) strictly serialized against quarantine BEFORE sandboxRunner.run.
+  const bindingToken = randomUUID();
+  const wrappedTool = createPromotedSandboxedMcpTool({
+    toolName: candidate.toolName,
+    description: candidate.description,
+    scriptStorageRef: candidate.scriptStorageRef,
+    scriptContentHash: candidate.scriptContentHash,
+    artifactStore,
+    sandboxRunner,
+    bindingToken,
+    beforeSandboxRun: async ({ signal }) => {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      const isLiveAndAuthorized = await verifyPromotedToolHeadBeforeSandboxRun(pool, {
+        companyId: validCompanyId,
+        capabilityId: validCapabilityId,
+        activeVersionId,
+        headCasVersion,
+        artifactRef: candidate.scriptStorageRef,
+        contentHash: candidate.scriptContentHash,
+      });
+      if (!isLiveAndAuthorized) {
+        unbindCapabilityRegistration(mcpGateway, validCompanyId, validCapabilityId, bindingToken);
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `Promoted MCP tool "${candidate.toolName}" is disabled, quarantined, superseded, or lacks verified provenance`,
+          {
+            companyId: validCompanyId,
+            capabilityId: validCapabilityId,
+            capabilityVersionId: activeVersionId,
+            headCasVersion,
+            toolName: candidate.toolName,
+          },
+        );
+      }
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+    },
+  });
+
+  // Step 8: Monotonic CAS check, alias collision guard, token-conditioned old alias eviction (F-003),
+  // mount, and track.
+  const bindings = getOrCreatePromotedToolBindings(mcpGateway);
+  const currentTracked = bindings.get(key);
+  let replacedOldToolName: string | null = null;
+
+  if (currentTracked !== undefined) {
+    if (currentTracked.headCasVersion > headCasVersion) {
+      return {
+        registeredToolName: null,
+        unregisteredToolName: null,
+        capabilityVersionId: currentTracked.capabilityVersionId,
+        headCasVersion: currentTracked.headCasVersion,
+      };
+    }
+    if (
+      currentTracked.headCasVersion === headCasVersion &&
+      currentTracked.capabilityVersionId === activeVersionId &&
+      currentTracked.toolName === candidate.toolName &&
+      mcpGateway.getCompanyToolBindingToken(validCompanyId, candidate.toolName) ===
+        currentTracked.bindingToken
+    ) {
+      return {
+        registeredToolName: currentTracked.toolName,
+        unregisteredToolName: null,
+        capabilityVersionId: currentTracked.capabilityVersionId,
+        headCasVersion: currentTracked.headCasVersion,
+      };
+    }
+  }
+
+  // F-003 alias collision guard: refuse to silently overwrite a company-scoped tool owned by
+  // another capability or an external MCP server. Allow replacing ONLY if this exact capability
+  // already owns the current bindingToken for `candidate.toolName`.
+  if (mcpGateway.hasScopedCompanyTool(validCompanyId, candidate.toolName)) {
+    const existingToken = mcpGateway.getCompanyToolBindingToken(
+      validCompanyId,
+      candidate.toolName,
+    );
+    const ownedByThisCapability =
+      currentTracked !== undefined &&
+      currentTracked.toolName === candidate.toolName &&
+      existingToken === currentTracked.bindingToken;
+    if (!ownedByThisCapability) {
+      const removedObsolete = unbindCapabilityRegistration(
+        mcpGateway,
+        validCompanyId,
+        validCapabilityId,
+        undefined,
+        headCasVersion,
+      );
+      return {
+        registeredToolName: null,
+        unregisteredToolName: removedObsolete,
+        capabilityVersionId: activeVersionId,
+        headCasVersion,
+      };
+    }
+  }
+
+  if (currentTracked !== undefined && currentTracked.toolName !== candidate.toolName) {
+    if (
+      mcpGateway.unregisterCompanyToolIfTokenMatches(
+        validCompanyId,
+        currentTracked.toolName,
+        currentTracked.bindingToken,
+      )
+    ) {
+      replacedOldToolName = currentTracked.toolName;
+    }
+  }
+
+  mcpGateway.replaceCompanyTool(validCompanyId, wrappedTool);
+  bindings.set(key, {
+    capabilityVersionId: activeVersionId,
+    headCasVersion,
+    toolName: candidate.toolName,
+    bindingToken,
+  });
+
+  return {
+    registeredToolName: candidate.toolName,
+    unregisteredToolName: replacedOldToolName,
+    capabilityVersionId: activeVersionId,
+    headCasVersion,
+  };
+}
+
+/**
+ * Authoritative single-capability reconciler between PostgreSQL `opc.capability_head` and a
+ * tenant-scoped `ManagedMcpGateway`. Enforces strict artifact authority and same-tenant DB
+ * provenance (`F-006`), post-verification head CAS fencing (`F-004`), alias replacement cleanup
+ * (`F-003`), and invocation-time live DB head guards (`F-005`).
+ */
+export async function reconcileCapabilityHeadToGateway(
+  input: ReconcileCapabilityHeadToGatewayInput,
+): Promise<ReconcileCapabilityHeadToGatewayResult> {
+  const validCompanyId = companyId(input.companyId);
+  const validCapabilityId = capabilityId(input.capabilityId);
+
+  if (!(await hasCapabilityHeadTable(input.pool))) {
+    return {
+      registeredToolName: null,
+      unregisteredToolName: null,
+      capabilityVersionId: null,
+      headCasVersion: null,
+    };
+  }
+
+  const row = await loadCapabilityHeadToolRow(input.pool, validCompanyId, validCapabilityId);
+  return await reconcileLoadedCapabilityHeadRowToGateway(
+    {
+      pool: input.pool,
+      companyId: validCompanyId,
+      capabilityId: validCapabilityId,
+      mcpGateway: input.mcpGateway,
+      artifactStore: input.artifactStore,
+      sandboxRunner: input.sandboxRunner,
+      ...(input.expectedCapabilityVersionId !== undefined
+        ? { expectedCapabilityVersionId: input.expectedCapabilityVersionId }
+        : {}),
+    },
+    row,
+  );
+}
+
+/**
+ * Fast per-company reconciler for live HTTP/worker MCP discovery reads.
+ * Queries `opc.capability_head` for `companyId`, unbinds any tracked capabilities that are no
+ * longer eligible, and reconciles every eligible `Tool` head using the fast-path `head_cas_version`
+ * match when unchanged (zero redundant disk I/O).
+ */
+export async function reconcileCompanyPromotedToolsFromDb(
+  input: ReconcileCompanyPromotedToolsInput,
+): Promise<ReconcileCompanyPromotedToolsResult> {
+  const validCompanyId = companyId(input.companyId);
+
+  if (!(await hasCapabilityHeadTable(input.pool))) {
+    return { activeTools: [], unregisteredToolNames: [], skippedCount: 0 };
+  }
+
+  const queryRes = await input.pool.query<RawCapabilityHeadToolRow>(
+    `SELECT ${CAPABILITY_HEAD_TOOL_SELECT_COLUMNS}
+     FROM opc.capability_head ch
+     JOIN opc.capability_identity ci
+       ON ci.company_id = ch.company_id
+      AND ci.id = ch.capability_id
+     JOIN opc.capability_version cv
+       ON cv.company_id = ch.company_id
+      AND cv.id = ch.active_version_id
+     WHERE ch.company_id = $1
+       AND ch.enabled = true
+       AND ch.quarantined = false
+       AND cv.kind = 'Tool'
+       AND cv.status IN ('ACTIVE', 'CANARY')
+     ORDER BY ch.capability_id ASC`,
+    [validCompanyId],
+  );
+
+  const eligibleCapabilityIds = new Set<string>();
+  for (const row of queryRes.rows) {
+    eligibleCapabilityIds.add(capabilityId(row.capability_id));
+  }
+
+  const unregisteredToolNames: string[] = [];
+  const seenUnregistered = new Set<string>();
+  const recordUnregistered = (name: string | null): void => {
+    if (name !== null && !seenUnregistered.has(name)) {
+      seenUnregistered.add(name);
+      unregisteredToolNames.push(name);
+    }
+  };
+
+  // Reconcile any previously tracked capabilities for this company no longer present in the
+  // eligible snapshot (re-checking DB per capability so concurrent fresh publishes are preserved).
+  const existingBindings = PROMOTED_TOOL_BINDINGS.get(input.mcpGateway);
+  if (existingBindings !== undefined) {
+    const companyPrefix = `${validCompanyId}::`;
+    const staleCapIds: CapabilityId[] = [];
+    for (const key of existingBindings.keys()) {
+      if (key.startsWith(companyPrefix)) {
+        const trackedCapId = capabilityId(key.slice(companyPrefix.length));
+        if (!eligibleCapabilityIds.has(trackedCapId)) {
+          staleCapIds.push(trackedCapId);
+        }
+      }
+    }
+    for (const staleCapId of staleCapIds) {
+      const reconciledStale = await reconcileCapabilityHeadToGateway({
+        pool: input.pool,
+        companyId: validCompanyId,
+        capabilityId: staleCapId,
+        mcpGateway: input.mcpGateway,
+        artifactStore: input.artifactStore,
+        sandboxRunner: input.sandboxRunner,
+      });
+      recordUnregistered(reconciledStale.unregisteredToolName);
+    }
+  }
+
+  const activeTools: {
+    readonly companyId: CompanyId;
+    readonly capabilityId: string;
+    readonly capabilityVersionId: string;
+    readonly toolName: string;
+  }[] = [];
+  let skippedCount = 0;
+
+  for (const row of queryRes.rows) {
+    const rowCapId = capabilityId(row.capability_id);
+    const reconciled = await reconcileLoadedCapabilityHeadRowToGateway(
+      {
+        pool: input.pool,
+        companyId: validCompanyId,
+        capabilityId: rowCapId,
+        mcpGateway: input.mcpGateway,
+        artifactStore: input.artifactStore,
+        sandboxRunner: input.sandboxRunner,
+      },
+      row,
+    );
+    recordUnregistered(reconciled.unregisteredToolName);
+    if (reconciled.registeredToolName !== null && reconciled.capabilityVersionId !== null) {
+      activeTools.push({
+        companyId: validCompanyId,
+        capabilityId: row.capability_id,
+        capabilityVersionId: reconciled.capabilityVersionId,
+        toolName: reconciled.registeredToolName,
+      });
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return {
+    activeTools,
+    unregisteredToolNames,
+    skippedCount,
+  };
+}
+
+/**
+ * Hydrates all enabled, unquarantined `Tool` capabilities (`ACTIVE` or `CANARY`) from PostgreSQL
+ * into tenant-scoped `ManagedMcpGateway` registries on startup or recovery.
+ * Fails closed per tool: corrupted, unproven, or missing artifacts are skipped rather than crashing startup.
+ */
+export async function hydratePromotedToolsFromDb(
+  input: HydratePromotedToolsInput,
+): Promise<HydratePromotedToolsResult> {
+  const scopedCompanyId = input.companyId !== undefined ? companyId(input.companyId) : undefined;
+
+  if (scopedCompanyId !== undefined) {
+    const reconciled = await reconcileCompanyPromotedToolsFromDb({
+      pool: input.pool,
+      companyId: scopedCompanyId,
+      mcpGateway: input.mcpGateway,
+      artifactStore: input.artifactStore,
+      sandboxRunner: input.sandboxRunner,
+    });
+    return {
+      hydratedCount: reconciled.activeTools.length,
+      hydratedTools: reconciled.activeTools,
+      skippedCount: reconciled.skippedCount,
+    };
+  }
+
+  if (!(await hasCapabilityHeadTable(input.pool))) {
+    return { hydratedCount: 0, hydratedTools: [], skippedCount: 0 };
+  }
+
+  const queryRes = await input.pool.query<RawCapabilityHeadToolRow>(
+    `SELECT ${CAPABILITY_HEAD_TOOL_SELECT_COLUMNS}
+     FROM opc.capability_head ch
+     JOIN opc.capability_identity ci
+       ON ci.company_id = ch.company_id
+      AND ci.id = ch.capability_id
+     JOIN opc.capability_version cv
+       ON cv.company_id = ch.company_id
+      AND cv.id = ch.active_version_id
+     WHERE ch.enabled = true
+       AND ch.quarantined = false
+       AND cv.kind = 'Tool'
+       AND cv.status IN ('ACTIVE', 'CANARY')
+     ORDER BY ch.company_id ASC, ch.capability_id ASC`,
+  );
+
+  const eligibleKeys = new Set<string>();
+  for (const row of queryRes.rows) {
+    eligibleKeys.add(promotedBindingKey(companyId(row.company_id), capabilityId(row.capability_id)));
+  }
+
+  const existingBindings = PROMOTED_TOOL_BINDINGS.get(input.mcpGateway);
+  if (existingBindings !== undefined) {
+    const stalePairs: { readonly compId: CompanyId; readonly capId: CapabilityId }[] = [];
+    for (const key of existingBindings.keys()) {
+      if (!eligibleKeys.has(key)) {
+        const sepIdx = key.indexOf('::');
+        if (sepIdx > 0) {
+          stalePairs.push({
+            compId: companyId(key.slice(0, sepIdx)),
+            capId: capabilityId(key.slice(sepIdx + 2)),
+          });
+        }
+      }
+    }
+    for (const pair of stalePairs) {
+      await reconcileCapabilityHeadToGateway({
+        pool: input.pool,
+        companyId: pair.compId,
+        capabilityId: pair.capId,
+        mcpGateway: input.mcpGateway,
+        artifactStore: input.artifactStore,
+        sandboxRunner: input.sandboxRunner,
+      });
+    }
+  }
+
+  const hydratedTools: {
+    readonly companyId: CompanyId;
+    readonly capabilityId: string;
+    readonly capabilityVersionId: string;
+    readonly toolName: string;
+  }[] = [];
+  let skippedCount = 0;
+
+  for (const row of queryRes.rows) {
+    const rowCompanyId = companyId(row.company_id);
+    const rowCapabilityId = capabilityId(row.capability_id);
+    const reconciled = await reconcileLoadedCapabilityHeadRowToGateway(
+      {
+        pool: input.pool,
+        companyId: rowCompanyId,
+        capabilityId: rowCapabilityId,
+        mcpGateway: input.mcpGateway,
+        artifactStore: input.artifactStore,
+        sandboxRunner: input.sandboxRunner,
+      },
+      row,
+    );
+    if (reconciled.registeredToolName !== null && reconciled.capabilityVersionId !== null) {
+      hydratedTools.push({
+        companyId: rowCompanyId,
+        capabilityId: row.capability_id,
+        capabilityVersionId: reconciled.capabilityVersionId,
+        toolName: reconciled.registeredToolName,
+      });
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return {
+    hydratedCount: hydratedTools.length,
+    hydratedTools,
+    skippedCount,
+  };
+}
+
+/**
+ * Post-commit companion helper to `publishCapability` / `transitionCapabilityVersion`
+ * (must be called outside any DB transaction). Reconciles the committed `opc.capability_head`
+ * into the tenant-scoped `ManagedMcpGateway` with full provenance, CAS fencing, alias cleanup,
+ * and invocation-time live DB head guards.
+ */
+export async function syncPublishedToolCapabilityToGateway(
+  input: SyncPublishedToolCapabilityInput,
+): Promise<SyncPublishedToolCapabilityResult> {
+  const validCompanyId = companyId(input.companyId);
+  const validCapabilityId = capabilityId(input.capabilityId);
+  const validVersionId = assertNonEmptyText(input.capabilityVersionId, 'capabilityVersionId');
+  if (!UUID_PATTERN.test(validVersionId)) {
+    throw new OpcError('VALIDATION_ERROR', 'capabilityVersionId must be a valid UUID', {
+      capabilityVersionId: input.capabilityVersionId,
+    });
+  }
+
+  const reconciled = await reconcileCapabilityHeadToGateway({
+    pool: input.pool,
+    companyId: validCompanyId,
+    capabilityId: validCapabilityId,
+    expectedCapabilityVersionId: validVersionId,
+    mcpGateway: input.mcpGateway,
+    artifactStore: input.artifactStore,
+    sandboxRunner: input.sandboxRunner,
+  });
+  return { registeredToolName: reconciled.registeredToolName };
 }

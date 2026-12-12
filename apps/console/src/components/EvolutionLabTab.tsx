@@ -15,6 +15,7 @@ import {
   parseSha256HexInput,
   splitCsvInput,
 } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface EvolutionLabTabProps {
   readonly proposals: readonly ChangeProposalDto[];
@@ -23,6 +24,7 @@ export interface EvolutionLabTabProps {
   readonly experimentDetail: GetExperimentResponseDto | null;
   readonly experimentReport: ExperimentReportDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onSelectExperiment: (experimentId: string) => void;
   readonly onRefreshExperimentReport: (experimentId: string) => Promise<void>;
@@ -47,6 +49,36 @@ export interface EvolutionLabTabProps {
   ) => Promise<boolean>;
 }
 
+function formatTrafficCapPreviewPercent(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return formatBpsPercent(0);
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return '请输入 0–10000 整数 bps';
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num > 10_000) {
+    return `${formatBpsPercent(trimmed)}（超出 100.00% 上限）`;
+  }
+  return formatBpsPercent(trimmed);
+}
+
+function formatCostCapPreviewUsd(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) {
+    return '请输入非负整数 µUSD';
+  }
+  const formatted = formatMicroUsdString(trimmed);
+  const match = /^(-?\$\d+)\.(\d{6})$/.exec(formatted);
+  if (match === null) {
+    return formatted;
+  }
+  const trimmedFrac = match[2]!.replace(/0+$/, '');
+  const displayFrac = trimmedFrac.length < 2 ? trimmedFrac.padEnd(2, '0') : trimmedFrac;
+  return `${match[1]}.${displayFrac}`;
+}
+
 export function EvolutionLabTab(props: EvolutionLabTabProps) {
   function defaultDecisionReason(decision: ChangeDecisionDtoType): string {
     return `Governance ${decision} via Console v1.3`;
@@ -59,12 +91,15 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
     experimentDetail,
     experimentReport,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onSelectExperiment,
     onRefreshExperimentReport,
     onProposeChange,
     onDecideProposal,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // Propose Change form state (preserved on firewall denial / validation error)
   const [title, setTitle] = useState<string>('');
@@ -81,6 +116,12 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
   >({});
   const [baselineByProposal, setBaselineByProposal] = useState<Record<string, string>>({});
   const [reasonByProposal, setReasonByProposal] = useState<Record<string, string>>({});
+  const [pendingDecideConfirm, setPendingDecideConfirm] = useState<{
+    readonly proposalId: string;
+    readonly title: string;
+    readonly decision: 'REJECT' | 'REVOKE';
+    readonly reason: string;
+  } | null>(null);
 
   const resolvedExperimentId =
     selectedExperimentId.length > 0 &&
@@ -90,6 +131,9 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (title.trim().length === 0 || slug.trim().length === 0) {
       onValidationError('Proposal title and targetCapabilitySlug are required.');
       return;
@@ -154,9 +198,17 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
       });
       return;
     }
+    if (decision === 'REJECT' || decision === 'REVOKE') {
+      setPendingDecideConfirm({
+        proposalId: proposal.proposalId,
+        title: proposal.title,
+        decision,
+        reason,
+      });
+      return;
+    }
     await onDecideProposal(proposal.proposalId, {
       decision,
-      ...(decision === 'REVOKE' ? { revokeAction: 'REVOKE' } : {}),
       reason,
     });
   };
@@ -211,25 +263,49 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
               onChange={(e) => setTouchedPathsCsv(e.target.value)}
             />
           </label>
-          <label className="field">
-            <span>trafficCapBps</span>
-            <input
-              type="number"
-              min={0}
-              max={10000}
-              value={trafficCapBpsInput}
-              onChange={(e) => setTrafficCapBpsInput(e.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>Cost Cap (µUSD)</span>
-            <input
-              type="text"
-              value={costCapInput}
-              onChange={(e) => setCostCapInput(e.target.value)}
-            />
-          </label>
-          <label className="field" style={{ flex: 1, minWidth: '280px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+            <label className="field">
+              <span>trafficCapBps</span>
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                value={trafficCapBpsInput}
+                onChange={(e) => setTrafficCapBpsInput(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="evolution-traffic-cap-preview"
+              style={{
+                fontSize: '11px',
+                color: 'var(--ds-text-secondary, #475569)',
+                fontWeight: 500,
+              }}
+            >
+              当前流量上限：{formatTrafficCapPreviewPercent(trafficCapBpsInput)}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
+            <label className="field">
+              <span>Cost Cap (µUSD)</span>
+              <input
+                type="text"
+                value={costCapInput}
+                onChange={(e) => setCostCapInput(e.target.value)}
+              />
+            </label>
+            <span
+              data-testid="evolution-cost-cap-preview"
+              style={{
+                fontSize: '11px',
+                color: 'var(--ds-text-secondary, #475569)',
+                fontWeight: 500,
+              }}
+            >
+              折合美元：{formatCostCapPreviewUsd(costCapInput)}
+            </span>
+          </div>
+          <label className="field" style={{ flex: 1, minWidth: 'min(100%, 280px)' }}>
             <span>Unified Diff (Optional — inspected by Firewall)</span>
             <textarea
               rows={2}
@@ -239,7 +315,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
               placeholder="--- a/tools/... +++ b/tools/..."
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Propose Change
           </button>
         </form>
@@ -356,7 +432,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
                                 ? 'btn-danger'
                                 : 'btn-emerald'
                             }`}
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void handleDecideClick(prop)}
                           >
                             Apply {decisionVal}
@@ -407,7 +483,9 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
         </div>
 
         {experiments.length === 0 ? (
-          <div className="empty-state">No A/B/C controlled experiments created yet.</div>
+          <div className="empty-state" data-testid="evolution-experiments-empty-guidance">
+            暂无 A/B/C 实验：请通过已授权接口 POST /api/experiments 创建实验草稿（需提供 name、protocolHash、datasetRef、holdoutHash、rubricHash），并注册 BASELINE 与 VARIANT 实验组后再进行对比评估。
+          </div>
         ) : (
           <>
             {experimentDetail !== null && (
@@ -548,6 +626,39 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
           </>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDecideConfirm !== null}
+        onClose={() => setPendingDecideConfirm(null)}
+        onConfirm={() => {
+          if (pendingDecideConfirm === null) {
+            return;
+          }
+          const target = pendingDecideConfirm;
+          setPendingDecideConfirm(null);
+          void onDecideProposal(target.proposalId, {
+            decision: target.decision,
+            ...(target.decision === 'REVOKE' ? { revokeAction: 'REVOKE' } : {}),
+            reason: target.reason,
+          });
+        }}
+        title={
+          pendingDecideConfirm?.decision === 'REVOKE'
+            ? '确认永久吊销演化提案及能力（REVOKE）？'
+            : '确认驳回演化提案（REJECT）？'
+        }
+        description={
+          pendingDecideConfirm === null
+            ? ''
+            : pendingDecideConfirm.decision === 'REVOKE'
+              ? `即将对提案「${pendingDecideConfirm.title}」执行 REVOKE（原因：${pendingDecideConfirm.reason}）。此操作将不可逆吊销关联能力与版本并阻断后续发布。`
+              : `即将驳回演化提案「${pendingDecideConfirm.title}」（原因：${pendingDecideConfirm.reason}）。驳回后该提案将进入终态。`
+        }
+        confirmLabel={pendingDecideConfirm?.decision === 'REVOKE' ? '确认 REVOKE' : '确认 REJECT'}
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

@@ -1,0 +1,568 @@
+{
+  "suiteStatus": "PASSED",
+  "mode": "live-multimodal",
+  "requestedGoals": [
+    "A",
+    "C",
+    "E",
+    "F",
+    "H",
+    "I",
+    "J",
+    "K"
+  ],
+  "invocationMaxBudgetMicroUsd": "16000000",
+  "totalSpendMicroUsd": "9994174",
+  "remainingBudgetMicroUsd": "6005826",
+  "haltedReason": null,
+  "tokenLeakedAny": false,
+  "goalOutcomes": [
+    {
+      "goalId": "A",
+      "title": "从自然语言交办新任务到查看交付成果",
+      "status": "passed",
+      "spendMicroUsd": "1210436",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/conversations/732efd93-d572-480e-b5c5-746292a5ee9c",
+        "#/conversations/931fced5-2a89-4cc9-b3a3-36bb06861924",
+        "#/tasks/96f26621-b545-4d35-8594-1243ff5cd0fe",
+        "#/deliverables"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "ui_created_task_progressed",
+            "passed": true,
+            "detail": "Found UI-created task \"AI 竞品深度调研\" (96f26621-b545-4d35-8594-1243ff5cd0fe) in status VERIFYING"
+          },
+          {
+            "name": "persisted_artifact_verified",
+            "passed": true,
+            "detail": "Verified artifact bytes via LocalArtifactStore (7 distinctive body lines, sample: \"1. 竞品核心对比\")"
+          },
+          {
+            "name": "bound_ui_deliverable_evidence",
+            "passed": true,
+            "detail": "Verified bound UI snapshot on #/tasks/96f26621-b545-4d35-8594-1243ff5cd0fe contains created task context and non-title artifact body excerpt \"1. 竞品核心对比\" inside a deliverable/preview region"
+          },
+          {
+            "name": "bound_ui_deliverables_preview_single_download_and_copy",
+            "passed": true,
+            "detail": "Verified open preview drawer on #/deliverables has 复制内容 and strictly 1 download button (\"下载文档\")"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "C",
+      "title": "职责分离审批高风险外部动作并巡检治理安全空间",
+      "status": "passed",
+      "spendMicroUsd": "988324",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/approvals",
+        "#/ops/governance"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "approval_granted_by_approver_sod",
+            "passed": true,
+            "detail": "Approval e86b1f26-a83d-4332-af4c-d22551181eb2 status=ACTIVE, issuerId=32d54c05-d365-473e-a0ec-976ee9755bf2"
+          },
+          {
+            "name": "approve_action_allow_audit_recorded",
+            "passed": true,
+            "detail": "Found 1 ALLOW ApproveAction audit entries for approver"
+          },
+          {
+            "name": "bound_ui_approvals_and_governance_evidence",
+            "passed": true,
+            "detail": "Bound UI evidence: approvals=true, ops-governance=true"
+          },
+          {
+            "name": "bound_ui_approval_history_cleared_badge_and_subject",
+            "passed": true,
+            "detail": "Verified #/approvals?tab=history displays \"待办队列已清空\" and archived email subject \"Q4 竞品调研摘要同步\""
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "E",
+      "title": "排查失败任务的错误可读性、恢复路径与系统运维诊断",
+      "status": "passed",
+      "spendMicroUsd": "734238",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/tasks",
+        "#/tasks/48fc6712-888d-488a-8192-3853b7afa3e5",
+        "#/ops/execution",
+        "#/ops/system"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "bound_ui_tasks_list_observed",
+            "passed": true,
+            "detail": "Observed verified bound UI evidence on #/tasks"
+          },
+          {
+            "name": "bound_ui_failed_task_detail_shows_reason_and_recovery",
+            "passed": true,
+            "detail": "showsFailureReason=true, actionableRecoveryControl=button \"进入 AI 对话协作\""
+          },
+          {
+            "name": "bound_ui_ops_execution_observed",
+            "passed": true,
+            "detail": "Observed verified bound UI evidence on #/ops/execution"
+          },
+          {
+            "name": "bound_ui_ops_system_observed",
+            "passed": true,
+            "detail": "Observed verified bound UI evidence on #/ops/system"
+          },
+          {
+            "name": "bound_ui_ops_system_dr_disabled_and_fence_warning",
+            "passed": true,
+            "detail": "Verified #/ops/system (0 backups): Execute DR Drill [disabled], Fence Old Site warning, and replay recent-task helper visible"
+          },
+          {
+            "name": "bound_ui_ops_execution_tasks_above_create_form",
+            "passed": true,
+            "detail": "Verified #/ops/execution: rendered task list (pos 3305) appears above Create Task form (pos 5895)"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "F",
+      "title": "在运维空间接入外部 HTTP MCP 服务并巡检演进实验室",
+      "status": "passed",
+      "spendMicroUsd": "827100",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/ops/capabilities",
+        "#/ops/evolution"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "external_mcp_server_connected_with_tools",
+            "passed": true,
+            "detail": "server=qa_test_mcp status=connected toolCount=2 tools=[mcp.qa_test_mcp.qa_health_ping, mcp.qa_test_mcp.qa_list_sample_metrics]"
+          },
+          {
+            "name": "loopback_mcp_server_handshake_verified",
+            "passed": true,
+            "detail": "initializeCount=1, toolsListCount=1"
+          },
+          {
+            "name": "bound_ui_capabilities_and_evolution_evidence",
+            "passed": true,
+            "detail": "Verified rendered \"qa_test_mcp\" server entry as connected with tools [qa_health_ping, qa_list_sample_metrics] on #/ops/capabilities; ops-evolution=true"
+          },
+          {
+            "name": "bound_ui_evolution_empty_experiment_guidance",
+            "passed": true,
+            "detail": "Verified Controlled A/B/C empty-experiment state and accurate POST /api/experiments prerequisite guidance on #/ops/evolution"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "H",
+      "title": "深度探索 HR 智能体蓝图审批编译与生命周期暂停门控",
+      "status": "passed",
+      "spendMicroUsd": "1300718",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/ops/agents"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "seeded_blueprint_approved_in_pg",
+            "passed": true,
+            "detail": "Seeded blueprint growth.insight_analyst (8d82afdf-b0cf-4821-84a7-fb17de87550e) state=APPROVED"
+          },
+          {
+            "name": "new_blueprint_proposed_in_pg",
+            "passed": true,
+            "detail": "Found 1 newly proposed blueprint(s): [ops.qa_monitor:DRAFT]"
+          },
+          {
+            "name": "manifest_compiled_in_pg",
+            "passed": true,
+            "detail": "Compiled manifest 0a532d28-cda4-47d8-8d3c-216198653101 (state=COMPILED) for blueprint 8d82afdf-b0cf-4821-84a7-fb17de87550e"
+          },
+          {
+            "name": "target_agent_suspended_in_pg",
+            "passed": true,
+            "detail": "Agent principal 912ee811-863f-416a-8554-0267a15d3962 agent_lifecycle=SUSPENDED active=false"
+          },
+          {
+            "name": "bound_ui_ops_agents_hr_verified",
+            "passed": true,
+            "detail": "Verified bound HR & Lifecycle capture on #/ops/agents?subTab=hr showing compiled/approved blueprint and SUSPENDED agent"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "I",
+      "title": "深度探索外部 HTTP MCP 连接失败反馈与恢复接入工具核验",
+      "status": "passed",
+      "spendMicroUsd": "900920",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/ops/capabilities"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "ordered_fail_before_healthy_handshake",
+            "passed": true,
+            "detail": "failAttemptCount=1, firstFailAtMs=1796793813371, firstHealthyInitializeAtMs=1796793827749, initializeCount=1, toolsListCount=1"
+          },
+          {
+            "name": "external_mcp_healthy_connected_with_tools",
+            "passed": true,
+            "detail": "server=qa_test_mcp status=connected toolCount=2 tools=[mcp.qa_test_mcp.qa_health_ping, mcp.qa_test_mcp.qa_list_sample_metrics]"
+          },
+          {
+            "name": "bound_ui_failure_feedback_without_false_connected",
+            "passed": true,
+            "detail": "Verified failure feedback for \"qa_fail_mcp\" on #/ops/capabilities capture #1 with zero false \"已连接\" banner"
+          },
+          {
+            "name": "bound_ui_post_recovery_connected_with_tools_and_hints",
+            "passed": true,
+            "detail": "Verified rendered \"qa_test_mcp\" server entry as connected with tools [qa_health_ping, qa_list_sample_metrics] on #/ops/capabilities; riskWriteHints=true"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "J",
+      "title": "深度探索模型路由策略与双语混合 RAG 记忆检索及冲突裁决",
+      "status": "passed",
+      "spendMicroUsd": "971910",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/ops/models",
+        "#/ops/memory"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "memory_conflict_resolved_in_pg",
+            "passed": true,
+            "detail": "Conflict 386a38ab-7eac-40da-b966-8a4c813f00dc status=RESOLVED winner=7a398e43-1c20-4e05-ba80-9974f11a8812"
+          },
+          {
+            "name": "bound_ui_ops_models_units_and_routing_verified",
+            "passed": true,
+            "detail": "ops-models captures=2, catalogUnits(质量分+延迟)=true, routingSubtab(domain:qa_routing)=true"
+          },
+          {
+            "name": "bound_ui_ops_memory_hints_rag_and_resolved_conflict",
+            "passed": true,
+            "detail": "ops-memory captures=3, chineseHints(scopeRef+rightsRef)=true, ragHits=true, resolvedConflictUi=true"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "K",
+      "title": "深度探索演进提案决策、A/B/C 报告核验、长任务原位修订与预算账本",
+      "status": "passed",
+      "spendMicroUsd": "3060528",
+      "findingsCount": 0,
+      "visitedPages": [
+        "#/home",
+        "#/ops/evolution",
+        "#/tasks/e9440797-5b9f-4895-914e-229d54a39b62",
+        "#/conversations/10d89e8b-baf4-4e19-a9e0-2a7e9bca2526",
+        "#/tasks",
+        "#/ops/governance"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "evolution_proposal_decided_in_pg_with_audit",
+            "passed": true,
+            "detail": "proposal=d91fc0df-d7ff-4290-86b9-9b196a1a87b4 status=CANARY, publishCapabilityAllowAudits=1"
+          },
+          {
+            "name": "bound_ui_ops_evolution_proposal_report_and_previews",
+            "passed": true,
+            "detail": "ops-evolution captures=3, livePreviews(当前流量上限+折合美元)=true, updatedProposalStatus=true, experimentReportRows(arm-a-baseline,arm-b-candidate)=true"
+          },
+          {
+            "name": "original_task_plan_version_upgraded_with_change",
+            "passed": true,
+            "detail": "task=e9440797-5b9f-4895-914e-229d54a39b62 plan_version=2 (baseline=1), matchedActiveStep=v2-step-1:华东区渠道复盘(v2,VERIFYING), activeSteps=[汇总核心区域渠道转化基线(v1,VERIFYING), 华东区渠道复盘(v2,VERIFYING)]"
+          },
+          {
+            "name": "no_duplicate_tasks_created",
+            "passed": true,
+            "detail": "Strictly 1 matching task persisted in company (e9440797-5b9f-4895-914e-229d54a39b62) with 0 newly created extra tasks"
+          },
+          {
+            "name": "bound_ui_post_revision_task_detail_shows_updated_step",
+            "passed": true,
+            "detail": "Bound UI snapshot on #/tasks/e9440797-5b9f-4895-914e-229d54a39b62 shows exact \"华东区渠道复盘\" step and upgraded plan version v2"
+          },
+          {
+            "name": "bound_ui_ops_governance_budgets_ledger_verified",
+            "passed": true,
+            "detail": "Verified #/ops/governance?subTab=budgets displays Budget Ledger and seeded envelope \"QA 演进增长专项预算包\""
+          }
+        ],
+        "failureReasons": []
+      }
+    }
+  ],
+  "routeCoverage": {
+    "totalNamedRoutes": 16,
+    "coveredRoutes": [
+      "home",
+      "conversations",
+      "conversation-thread",
+      "tasks",
+      "task-detail",
+      "approvals",
+      "deliverables",
+      "ops-agents",
+      "ops-capabilities",
+      "ops-models",
+      "ops-memory",
+      "ops-execution",
+      "ops-governance",
+      "ops-evolution",
+      "ops-system"
+    ],
+    "missingRoutes": [
+      "settings"
+    ],
+    "perRouteEvidence": {
+      "home": {
+        "routeId": "home",
+        "canonicalRoute": "#/home",
+        "displayName": "工作台首页",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "C",
+          "F",
+          "H",
+          "I"
+        ],
+        "samplePageKey": "#/home",
+        "sampleScreenshotCallId": "tool:de0b6cb0-6947-4424-ae9e-56f96a8df4d8:6af0b95d-0f81-4a77-a8e7-f82208dee35c:1:1"
+      },
+      "conversations": {
+        "routeId": "conversations",
+        "canonicalRoute": "#/conversations",
+        "displayName": "AI 总台对话工作区",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/conversations/732efd93-d572-480e-b5c5-746292a5ee9c",
+        "sampleScreenshotCallId": "tool:de0b6cb0-6947-4424-ae9e-56f96a8df4d8:6af0b95d-0f81-4a77-a8e7-f82208dee35c:1:4"
+      },
+      "conversation-thread": {
+        "routeId": "conversation-thread",
+        "canonicalRoute": "#/conversations/:threadId",
+        "displayName": "任务/会话对话线程",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "K"
+        ],
+        "samplePageKey": "#/conversations/931fced5-2a89-4cc9-b3a3-36bb06861924",
+        "sampleScreenshotCallId": "tool:de0b6cb0-6947-4424-ae9e-56f96a8df4d8:6af0b95d-0f81-4a77-a8e7-f82208dee35c:1:10"
+      },
+      "tasks": {
+        "routeId": "tasks",
+        "canonicalRoute": "#/tasks",
+        "displayName": "我的任务列表",
+        "covered": true,
+        "goalIds": [
+          "E",
+          "K"
+        ],
+        "samplePageKey": "#/tasks",
+        "sampleScreenshotCallId": "tool:eabd61d9-c694-4100-a615-4048850098b5:ee2277b4-c6df-4f1f-a17b-082f9164390a:1:3"
+      },
+      "task-detail": {
+        "routeId": "task-detail",
+        "canonicalRoute": "#/tasks/:id",
+        "displayName": "任务详情与进展时间线",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "E",
+          "K"
+        ],
+        "samplePageKey": "#/tasks/96f26621-b545-4d35-8594-1243ff5cd0fe",
+        "sampleScreenshotCallId": "tool:de0b6cb0-6947-4424-ae9e-56f96a8df4d8:6af0b95d-0f81-4a77-a8e7-f82208dee35c:1:14"
+      },
+      "approvals": {
+        "routeId": "approvals",
+        "canonicalRoute": "#/approvals",
+        "displayName": "待我审批中心",
+        "covered": true,
+        "goalIds": [
+          "C"
+        ],
+        "samplePageKey": "#/approvals",
+        "sampleScreenshotCallId": "tool:1da77397-95e3-4ed2-bb3d-5b1e0ba163d9:985bd996-d1d3-454f-98fe-6e4d65d5c462:1:4"
+      },
+      "deliverables": {
+        "routeId": "deliverables",
+        "canonicalRoute": "#/deliverables",
+        "displayName": "交付中心",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/deliverables",
+        "sampleScreenshotCallId": "tool:de0b6cb0-6947-4424-ae9e-56f96a8df4d8:6af0b95d-0f81-4a77-a8e7-f82208dee35c:1:17"
+      },
+      "settings": {
+        "routeId": "settings",
+        "canonicalRoute": "#/settings",
+        "displayName": "系统设置",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-agents": {
+        "routeId": "ops-agents",
+        "canonicalRoute": "#/ops/agents",
+        "displayName": "运维：智能体与组织架构",
+        "covered": true,
+        "goalIds": [
+          "H"
+        ],
+        "samplePageKey": "#/ops/agents?subTab=hr",
+        "sampleScreenshotCallId": "tool:8a1258b4-0713-49ad-a972-949c02beeb3b:43088c98-9faf-4ed8-becc-545e4cb63fa3:1:4"
+      },
+      "ops-capabilities": {
+        "routeId": "ops-capabilities",
+        "canonicalRoute": "#/ops/capabilities",
+        "displayName": "运维：能力注册表与外部 MCP",
+        "covered": true,
+        "goalIds": [
+          "F",
+          "I"
+        ],
+        "samplePageKey": "#/ops/capabilities",
+        "sampleScreenshotCallId": "tool:a3074c68-8353-4493-ac55-8c6b3daa7d85:7c981fbe-117f-4d2c-bdba-cf39a1a128e0:1:4"
+      },
+      "ops-models": {
+        "routeId": "ops-models",
+        "canonicalRoute": "#/ops/models",
+        "displayName": "运维：模型与智能路由",
+        "covered": true,
+        "goalIds": [
+          "J"
+        ],
+        "samplePageKey": "#/ops/models",
+        "sampleScreenshotCallId": "tool:5287523f-e70a-4fc1-90da-3463e3e630e5:2c364e2a-f6d1-45f2-9c5b-09399dbf0faa:1:3"
+      },
+      "ops-memory": {
+        "routeId": "ops-memory",
+        "canonicalRoute": "#/ops/memory",
+        "displayName": "运维：记忆与知识库",
+        "covered": true,
+        "goalIds": [
+          "J"
+        ],
+        "samplePageKey": "#/ops/memory",
+        "sampleScreenshotCallId": "tool:5287523f-e70a-4fc1-90da-3463e3e630e5:2c364e2a-f6d1-45f2-9c5b-09399dbf0faa:1:9"
+      },
+      "ops-execution": {
+        "routeId": "ops-execution",
+        "canonicalRoute": "#/ops/execution",
+        "displayName": "运维：执行与运行时",
+        "covered": true,
+        "goalIds": [
+          "E"
+        ],
+        "samplePageKey": "#/ops/execution",
+        "sampleScreenshotCallId": "tool:eabd61d9-c694-4100-a615-4048850098b5:ee2277b4-c6df-4f1f-a17b-082f9164390a:1:9"
+      },
+      "ops-governance": {
+        "routeId": "ops-governance",
+        "canonicalRoute": "#/ops/governance",
+        "displayName": "运维：治理与安全控制",
+        "covered": true,
+        "goalIds": [
+          "C",
+          "K"
+        ],
+        "samplePageKey": "#/ops/governance",
+        "sampleScreenshotCallId": "tool:1da77397-95e3-4ed2-bb3d-5b1e0ba163d9:985bd996-d1d3-454f-98fe-6e4d65d5c462:1:19"
+      },
+      "ops-evolution": {
+        "routeId": "ops-evolution",
+        "canonicalRoute": "#/ops/evolution",
+        "displayName": "运维：演进实验室",
+        "covered": true,
+        "goalIds": [
+          "F",
+          "K"
+        ],
+        "samplePageKey": "#/ops/evolution",
+        "sampleScreenshotCallId": "tool:a3074c68-8353-4493-ac55-8c6b3daa7d85:7c981fbe-117f-4d2c-bdba-cf39a1a128e0:1:15"
+      },
+      "ops-system": {
+        "routeId": "ops-system",
+        "canonicalRoute": "#/ops/system",
+        "displayName": "运维：系统可靠与运营",
+        "covered": true,
+        "goalIds": [
+          "E"
+        ],
+        "samplePageKey": "#/ops/system",
+        "sampleScreenshotCallId": "tool:eabd61d9-c694-4100-a615-4048850098b5:ee2277b4-c6df-4f1f-a17b-082f9164390a:1:12"
+      }
+    }
+  },
+  "findings": [],
+  "findingReviewSummary": {
+    "reviewerType": "deterministic-evidence-auditor",
+    "totalCandidates": 23,
+    "verifiedCount": 0,
+    "needsHumanReviewCount": 23,
+    "rejectedCount": 0
+  }
+}

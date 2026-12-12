@@ -134,7 +134,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
     const allMigrationFiles = (await readdir(REPO_MIGRATIONS_DIR))
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    const pre0008Files = allMigrationFiles.filter((f) => !f.startsWith('0008_'));
+    const pre0008Files = allMigrationFiles.filter((f) => f < '0008_');
     for (const file of pre0008Files) {
       await copyFile(join(REPO_MIGRATIONS_DIR, file), join(pre0008Dir, file));
     }
@@ -200,7 +200,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
 
         // Apply 0008 via runMigrations (verifies 0000-0007 checksums preserved!)
         const migRes = await runMigrations(pool, REPO_MIGRATIONS_DIR);
-        expect(migRes.applied).toEqual(['0008_tier1_tier2_hardening.sql']);
+        expect(migRes.applied[0]).toBe('0008_tier1_tier2_hardening.sql');
 
         // Re-execute raw 0008 SQL directly to prove 100% DDL idempotency
         await pool.query(sql0008);
@@ -1097,7 +1097,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           idempotencyKey: 'b2-site-a-active-task',
           title: 'Active Site A Task',
           goal: 'Verify Site A writes succeed while owning external authority',
-          steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
         });
         expect(siteATask.result.status).toBe('DRAFT');
 
@@ -1145,7 +1153,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             idempotencyKey: 'b2-site-a-split-brain-blocked',
             title: 'Split-Brain Task Attempt',
             goal: 'Must fail FENCING_EPOCH_STALE after external authority moved',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );
@@ -1198,7 +1214,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           idempotencyKey: 'b2-site-c-active-task',
           title: 'Active Site C Task',
           goal: 'Verify new authoritative owner runs cleanly',
-          steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
         });
         expect(siteCTask.result.status).toBe('DRAFT');
 
@@ -1210,7 +1234,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             actorPrincipalId: seeded.founderPrincipalId,
             idempotencyKey: 'b2-site-c-unanchored-blocked',
             title: 'Unanchored Failover Mutation',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );
@@ -1418,7 +1450,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             actorPrincipalId: seeded.founderPrincipalId,
             idempotencyKey: 'b2-s2r2-post-advance-blocked',
             title: 'Blocked after authority advance',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );
@@ -1516,11 +1556,11 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
 
       // F-003: Live lock holder keeps fence exclusive well beyond lockLeaseMs via heartbeat + PID liveness
       const shortLeaseAnchorA = new FileExternalEpochAnchor(anchorDir, {
-        lockLeaseMs: 120,
+        lockLeaseMs: 300,
         lockAcquireTimeoutMs: 5_000,
       });
       const shortLeaseAnchorB = new FileExternalEpochAnchor(anchorDir, {
-        lockLeaseMs: 120,
+        lockLeaseMs: 300,
         lockAcquireTimeoutMs: 5_000,
       });
       const fakeCid = randomUUID() as CompanyId;
@@ -1532,13 +1572,13 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
       const longHolder = shortLeaseAnchorA.withCompanyFence(fakeCid, async () => {
         order.push('holder_start');
         holderEntered();
-        // Hold > 3x past lockLeaseMs (120ms -> 380ms) while contender tries to advance authority
-        await new Promise((r) => setTimeout(r, 380));
+        // Hold well past lockLeaseMs (300ms -> 750ms) while contender tries to advance authority
+        await new Promise((r) => setTimeout(r, 750));
         order.push('holder_end');
         return 'ok';
       });
       await enteredPromise;
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 100));
       const contender = shortLeaseAnchorB.advanceAnchorEpoch(fakeCid, 5).then((ep) => {
         order.push('contender_advanced');
         return ep;
@@ -1557,7 +1597,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           token: 'dead-holder-token',
           pid: 999_999_999,
           host: hostname(),
-          leaseMs: 120,
+          leaseMs: 300,
           acquiredAtIso: new Date(Date.now() - 60_000).toISOString(),
         }),
         'utf8',
@@ -1570,13 +1610,13 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
       await Promise.all(
         Array.from({ length: 4 }, (_, idx) => {
           const inst = new FileExternalEpochAnchor(anchorDir, {
-            lockLeaseMs: 120,
+            lockLeaseMs: 300,
             lockAcquireTimeoutMs: 5_000,
           });
           return inst.withCompanyFence(deadLockCid, async () => {
             activeHolders += 1;
             maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
-            await new Promise((r) => setTimeout(r, 25 + idx * 5));
+            await new Promise((r) => setTimeout(r, 40 + idx * 10));
             activeHolders -= 1;
           });
         }),

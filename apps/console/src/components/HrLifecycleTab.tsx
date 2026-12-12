@@ -8,6 +8,7 @@ import {
   type OrgTreeSnapshotDto,
 } from '../api';
 import { parseOptionalMicroUsdInput, parseOptionalNonNegSafeIntInput } from '../form-utils';
+import { ConfirmDialog } from '../design-system/components';
 
 export interface HrLifecycleTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -16,6 +17,7 @@ export interface HrLifecycleTabProps {
   readonly knownAgentIds: readonly string[];
   readonly retirementReadiness: AgentRetirementReadinessDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onProposeBlueprint: (input: {
     readonly blueprintKey: string;
@@ -79,6 +81,86 @@ const BLOCKER_LABELS: Readonly<Record<(typeof RETIREMENT_BLOCKER_CATEGORIES)[num
   unknownDependencies: 'Unknown Dependencies',
 };
 
+type HrPendingConfirm =
+  | {
+      readonly kind: 'reject_blueprint';
+      readonly blueprintId: string;
+      readonly label: string;
+      readonly expectedStateVersion: number;
+    }
+  | {
+      readonly kind: 'reject_manifest';
+      readonly manifestId: string;
+      readonly label: string;
+      readonly expectedStateVersion: number;
+      readonly rubricRef: string;
+    }
+  | {
+      readonly kind: 'deprecate_manifest' | 'retire_manifest' | 'revoke_manifest';
+      readonly manifestId: string;
+      readonly label: string;
+      readonly expectedStateVersion: number;
+    }
+  | {
+      readonly kind: 'suspend_agent' | 'retire_agent';
+      readonly agentPrincipalId: string;
+      readonly unknownDependencies: number;
+    };
+
+function buildHrConfirmCopy(target: HrPendingConfirm | null): {
+  readonly title: string;
+  readonly description: string;
+  readonly confirmLabel: string;
+} {
+  if (target === null) {
+    return { title: '', description: '', confirmLabel: '确认' };
+  }
+  switch (target.kind) {
+    case 'reject_blueprint':
+      return {
+        title: '确认驳回智能体蓝图（Reject Blueprint）？',
+        description: `即将驳回蓝图「${target.label}」（v${target.expectedStateVersion}），驳回后该版本蓝图不可再编译生效。`,
+        confirmLabel: '确认驳回',
+      };
+    case 'reject_manifest':
+      return {
+        title: '确认驳回编译清单（Reject Manifest）？',
+        description: `即将按评审标准 ${target.rubricRef} 驳回编译清单「${target.label}」（v${target.expectedStateVersion}），驳回后将终止该清单上线路径。`,
+        confirmLabel: '确认驳回',
+      };
+    case 'deprecate_manifest':
+      return {
+        title: '确认弃用激活清单（Deprecate Manifest）？',
+        description: `即将将清单「${target.label}」（v${target.expectedStateVersion}）标记为 DEPRECATED，停止新实例绑定并进入退役过渡期。`,
+        confirmLabel: '确认弃用',
+      };
+    case 'retire_manifest':
+      return {
+        title: '确认退役清单（Retire Manifest）？',
+        description: `即将永久退役清单「${target.label}」（v${target.expectedStateVersion}），退役后不可恢复使用。`,
+        confirmLabel: '确认退役',
+      };
+    case 'revoke_manifest':
+      return {
+        title: '确认永久吊销清单（Revoke Manifest）？',
+        description: `即将不可逆吊销清单「${target.label}」（v${target.expectedStateVersion}），立即阻断其所有运行与发布权限。`,
+        confirmLabel: '确认吊销',
+      };
+    case 'suspend_agent':
+      return {
+        title: '确认暂停智能体（Suspend Agent）？',
+        description: `即将暂停智能体 ${target.agentPrincipalId} 的调度执行权限（unknownDependencies=${target.unknownDependencies}）。`,
+        confirmLabel: '确认暂停智能体',
+      };
+    case 'retire_agent':
+      return {
+        title: '确认永久退役智能体（Retire Agent）？',
+        description: `即将永久退役智能体 ${target.agentPrincipalId}（unknownDependencies=${target.unknownDependencies}），退役后无法再次激活。`,
+        confirmLabel: '确认退役智能体',
+      };
+  }
+}
+
 function splitCsv(raw: string): readonly string[] {
   return raw
     .split(',')
@@ -94,6 +176,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     knownAgentIds,
     retirementReadiness,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onProposeBlueprint,
     onReviewBlueprint,
@@ -107,6 +190,8 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     onInspectRetirement,
     onTransitionAgentLifecycle,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   const activeOrgs = useMemo(
     () => (orgTree?.nodes ?? []).filter((n) => n.status === 'ACTIVE'),
@@ -138,6 +223,8 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
   // Retirement inspector state
   const [agentIdInput, setAgentIdInput] = useState<string>('');
   const [unknownDepsInput, setUnknownDepsInput] = useState<string>('0');
+  const [pendingConfirm, setPendingConfirm] = useState<HrPendingConfirm | null>(null);
+  const confirmCopy = buildHrConfirmCopy(pendingConfirm);
 
   const resolvedBpOrgId =
     bpOrgId.length > 0 && activeOrgs.some((o) => o.id === bpOrgId)
@@ -146,7 +233,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (resolvedBpOrgId.length === 0 || bpKey.trim().length === 0) {
+    if (ordinaryMutationDisabled || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0) {
       return;
     }
     const parsedCap = parseOptionalMicroUsdInput(bpTrialCap);
@@ -193,17 +280,21 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     await onInspectRetirement(agentIdInput.trim(), unknownDeps);
   };
 
-  const handleAgentLifecycleClick = async (
-    targetLifecycle: 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED',
-  ): Promise<void> => {
-    if (agentIdInput.trim().length === 0) {
+  const handleAgentLifecycleClick = (
+    targetLifecycle: 'SUSPENDED' | 'RETIRED',
+  ): void => {
+    if (ordinaryMutationDisabled || agentIdInput.trim().length === 0) {
       return;
     }
     const unknownDeps = resolveValidatedUnknownDeps();
     if (unknownDeps === null) {
       return;
     }
-    await onTransitionAgentLifecycle(agentIdInput.trim(), targetLifecycle, unknownDeps);
+    setPendingConfirm({
+      kind: targetLifecycle === 'RETIRED' ? 'retire_agent' : 'suspend_agent',
+      agentPrincipalId: agentIdInput.trim(),
+      unknownDependencies: unknownDeps,
+    });
   };
 
   return (
@@ -281,7 +372,9 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busyAction || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0}
+            disabled={
+              ordinaryMutationDisabled || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0
+            }
           >
             Propose Blueprint
           </button>
@@ -340,7 +433,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onReviewBlueprint(bp.blueprintId, 'APPROVE', bp.stateVersion)
                               }
@@ -350,9 +443,14 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
-                                void onReviewBlueprint(bp.blueprintId, 'REJECT', bp.stateVersion)
+                                setPendingConfirm({
+                                  kind: 'reject_blueprint',
+                                  blueprintId: bp.blueprintId,
+                                  label: `${bp.blueprintKey}@v${bp.versionNum}`,
+                                  expectedStateVersion: bp.stateVersion,
+                                })
                               }
                             >
                               Reject
@@ -363,7 +461,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onCompileManifest(bp.blueprintId)}
                           >
                             Compile Manifest
@@ -472,7 +570,9 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction || evalRubricRef.trim().length === 0}
+                              disabled={
+                                ordinaryMutationDisabled || evalRubricRef.trim().length === 0
+                              }
                               onClick={() =>
                                 void onEvaluateManifest(
                                   m.manifestId,
@@ -487,14 +587,17 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction || evalRubricRef.trim().length === 0}
+                              disabled={
+                                ordinaryMutationDisabled || evalRubricRef.trim().length === 0
+                              }
                               onClick={() =>
-                                void onEvaluateManifest(
-                                  m.manifestId,
-                                  'REJECT',
-                                  m.stateVersion,
-                                  evalRubricRef.trim(),
-                                )
+                                setPendingConfirm({
+                                  kind: 'reject_manifest',
+                                  manifestId: m.manifestId,
+                                  label: `${m.manifestKey}@v${m.versionNum}`,
+                                  expectedStateVersion: m.stateVersion,
+                                  rubricRef: evalRubricRef.trim(),
+                                })
                               }
                             >
                               Reject
@@ -518,7 +621,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction || trialName.trim().length === 0}
+                              disabled={ordinaryMutationDisabled || trialName.trim().length === 0}
                               onClick={() => void onStartTrial(m.manifestId, trialName.trim())}
                             >
                               Start Trial
@@ -526,7 +629,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onActivateManifest(m.manifestId, m.stateVersion)}
                             >
                               Activate
@@ -537,8 +640,15 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
-                            onClick={() => void onDeprecateManifest(m.manifestId, m.stateVersion)}
+                            disabled={ordinaryMutationDisabled}
+                            onClick={() =>
+                              setPendingConfirm({
+                                kind: 'deprecate_manifest',
+                                manifestId: m.manifestId,
+                                label: `${m.manifestKey}@v${m.versionNum}`,
+                                expectedStateVersion: m.stateVersion,
+                              })
+                            }
                           >
                             Deprecate
                           </button>
@@ -547,8 +657,15 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
-                            onClick={() => void onRetireManifest(m.manifestId, m.stateVersion)}
+                            disabled={ordinaryMutationDisabled}
+                            onClick={() =>
+                              setPendingConfirm({
+                                kind: 'retire_manifest',
+                                manifestId: m.manifestId,
+                                label: `${m.manifestKey}@v${m.versionNum}`,
+                                expectedStateVersion: m.stateVersion,
+                              })
+                            }
                           >
                             Retire
                           </button>
@@ -559,8 +676,15 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
-                              onClick={() => void onRevokeManifest(m.manifestId, m.stateVersion)}
+                              disabled={ordinaryMutationDisabled}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  kind: 'revoke_manifest',
+                                  manifestId: m.manifestId,
+                                  label: `${m.manifestKey}@v${m.versionNum}`,
+                                  expectedStateVersion: m.stateVersion,
+                                })
+                              }
                             >
                               Revoke
                             </button>
@@ -623,16 +747,16 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           <button
             type="button"
             className="btn"
-            disabled={busyAction || agentIdInput.trim().length === 0}
-            onClick={() => void handleAgentLifecycleClick('SUSPENDED')}
+            disabled={ordinaryMutationDisabled || agentIdInput.trim().length === 0}
+            onClick={() => handleAgentLifecycleClick('SUSPENDED')}
           >
             Suspend Agent
           </button>
           <button
             type="button"
             className="btn btn-danger"
-            disabled={busyAction || agentIdInput.trim().length === 0}
-            onClick={() => void handleAgentLifecycleClick('RETIRED')}
+            disabled={ordinaryMutationDisabled || agentIdInput.trim().length === 0}
+            onClick={() => handleAgentLifecycleClick('RETIRED')}
           >
             Retire Agent
           </button>
@@ -698,6 +822,60 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           </>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          if (pendingConfirm === null) {
+            return;
+          }
+          const target = pendingConfirm;
+          setPendingConfirm(null);
+          switch (target.kind) {
+            case 'reject_blueprint':
+              void onReviewBlueprint(target.blueprintId, 'REJECT', target.expectedStateVersion);
+              break;
+            case 'reject_manifest':
+              void onEvaluateManifest(
+                target.manifestId,
+                'REJECT',
+                target.expectedStateVersion,
+                target.rubricRef,
+              );
+              break;
+            case 'deprecate_manifest':
+              void onDeprecateManifest(target.manifestId, target.expectedStateVersion);
+              break;
+            case 'retire_manifest':
+              void onRetireManifest(target.manifestId, target.expectedStateVersion);
+              break;
+            case 'revoke_manifest':
+              void onRevokeManifest(target.manifestId, target.expectedStateVersion);
+              break;
+            case 'suspend_agent':
+              void onTransitionAgentLifecycle(
+                target.agentPrincipalId,
+                'SUSPENDED',
+                target.unknownDependencies,
+              );
+              break;
+            case 'retire_agent':
+              void onTransitionAgentLifecycle(
+                target.agentPrincipalId,
+                'RETIRED',
+                target.unknownDependencies,
+              );
+              break;
+          }
+        }}
+        title={confirmCopy.title}
+        description={confirmCopy.description}
+        confirmLabel={confirmCopy.confirmLabel}
+        cancelLabel="取消"
+        tone="danger"
+        busy={busyAction}
+      />
     </div>
   );
 }

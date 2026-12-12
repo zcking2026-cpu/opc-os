@@ -39,6 +39,7 @@ import {
   TRAINING_DATASET_SPLITS,
   TRAINING_DATASET_STATUSES,
   WEIGHT_POLICY_MODES,
+  type ActionIntentStatus,
   type AssetCriticalityLevel,
   type AssetRetirementDecision,
   type AttentionItemStatus,
@@ -126,13 +127,17 @@ import {
   createPgPool,
   createTask,
   getQuotaOverview,
+  parseTimestampColumn,
   rearmCompany,
+  reconcileFact,
   resolveBearerToken,
   setQuotaPolicy,
   stopCompany,
   type ExecutionTier,
   type ExternalRecoveryAuthorityReader,
   type QuotaOverview,
+  type ReconcileAttemptResolution,
+  type ReconcileIntentResolution,
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
 import {
@@ -187,6 +192,7 @@ import {
 } from '@opc/org';
 import {
   OpcError,
+  actionId,
   backupSnapshotId,
   canaryRolloutId,
   capabilityId,
@@ -198,6 +204,7 @@ import {
   diagnosisFindingId,
   distillationJobId,
   experimentId,
+  leaseId,
   memoryId,
   missionId,
   nonNegativeMicroUsd,
@@ -206,6 +213,7 @@ import {
   orgId,
   principalId,
   productId,
+  runId,
   serviceContractId,
   sloSnapshotId,
   stepId,
@@ -245,6 +253,8 @@ const HELP_TEXT = [
   '  opc quota show --token <bearer>',
   '  opc quota set --token <bearer> --expected-version <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--approval-ref <ref>] [--idempotency-key <key>]',
   '  opc task create --token <bearer> [--server-url <url>] --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--business-scope <scope>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>] [--json]',
+  '  opc action list-reconcilable --token <bearer> [--server-url <url>] [--status <UNKNOWN|HANDOFF_MARKED|ACKNOWLEDGED>] [--limit <n>] [--json]',
+  '  opc action reconcile --token <bearer> [--server-url <url>] --attempt-id <uuid> --status <EFFECT_CONFIRMED|NO_EFFECT> --evidence-ref <ref> [--intent-status <SUCCEEDED|FAILED|RETRY_READY|MANUAL_REVIEW>] [--provider-account <acct>] [--receipt-key <key>] [--notes <text>] [--no-release-reservation] [--idempotency-key <key>] [--json]',
   '  opc stop --token <bearer> [--reason <text>] [--idempotency-key <key>]',
   '  opc rearm --token <bearer> [--server-url <url>] --expected-stop-epoch <int> [--expected-recovery-epoch <int>] --approval-ref <ref> [--reconciliation-inventory-ref <ref>] [--reason <text>] [--idempotency-key <key>]',
   '  opc org install-blueprint --token <bearer> [--idempotency-key <key>]',
@@ -810,6 +820,288 @@ function resolveAssetRefFromFlags(flags: ReadonlyMap<string, string>): string {
     );
   }
   return resolved;
+}
+
+const RECONCILABLE_ATTEMPT_STATUSES = [
+  'UNKNOWN',
+  'HANDOFF_MARKED',
+  'ACKNOWLEDGED',
+] as const;
+
+type ReconcilableAttemptStatus = (typeof RECONCILABLE_ATTEMPT_STATUSES)[number];
+
+const RECONCILE_ATTEMPT_RESOLUTIONS = ['EFFECT_CONFIRMED', 'NO_EFFECT'] as const;
+const RECONCILE_INTENT_RESOLUTIONS = [
+  'SUCCEEDED',
+  'FAILED',
+  'RETRY_READY',
+  'MANUAL_REVIEW',
+] as const;
+
+function extractActionTargetRef(params: unknown, businessKey: string): string {
+  if (typeof params === 'object' && params !== null && !Array.isArray(params)) {
+    const rec = params as Record<string, unknown>;
+    for (const key of ['targetRef', 'target', 'url', 'endpoint', 'recipient']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return businessKey;
+}
+
+async function handleActionCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const sub = argv[1];
+
+  if (sub === 'list-reconcilable') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set(['token', 'server-url', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    optionalBooleanFlag(flags, 'json');
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<ReconcilableAttemptStatus>(
+            rawStatus,
+            RECONCILABLE_ATTEMPT_STATUSES,
+            'status',
+          )
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+    if (limit !== undefined && limit > 200) {
+      throw new OpcError('VALIDATION_ERROR', 'Flag --limit must be between 1 and 200', {
+        flag: 'limit',
+        value: limit,
+      });
+    }
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/actions/reconcilable${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const effectiveLimit = limit ?? 50;
+    const execResult = await bus.execute({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: {
+        view: 'ListReconcilableActionAttempts',
+        status: status ?? null,
+        limit: effectiveLimit,
+      },
+      handler: async (tx) => {
+        const rows = (
+          await tx.client.query<{
+            readonly dispatch_attempt_id: string;
+            readonly action_intent_id: string;
+            readonly task_id: string;
+            readonly step_id: string;
+            readonly run_id: string;
+            readonly lease_id: string;
+            readonly producer_principal_id: string;
+            readonly requester_principal_id: string;
+            readonly capability_ref: string;
+            readonly business_key: string;
+            readonly params_json: unknown;
+            readonly attempt_status: ReconcilableAttemptStatus;
+            readonly intent_status: ActionIntentStatus;
+            readonly created_at: Date | string;
+            readonly updated_at: Date | string;
+          }>(
+            status !== undefined
+              ? `SELECT
+                   da.id AS dispatch_attempt_id,
+                   da.action_intent_id,
+                   da.task_id,
+                   da.step_id,
+                   da.run_id,
+                   da.lease_id,
+                   da.producer_principal_id,
+                   ai.requester_principal_id,
+                   ai.capability_ref,
+                   ai.business_key,
+                   ai.params_json,
+                   da.status AS attempt_status,
+                   ai.status AS intent_status,
+                   da.created_at,
+                   da.updated_at
+                 FROM opc.dispatch_attempt da
+                 JOIN opc.action_intent ai
+                   ON ai.company_id = da.company_id
+                  AND ai.id = da.action_intent_id
+                 WHERE da.company_id = $1
+                   AND da.status = $2
+                 ORDER BY da.created_at DESC, da.id DESC
+                 LIMIT $3`
+              : `SELECT
+                   da.id AS dispatch_attempt_id,
+                   da.action_intent_id,
+                   da.task_id,
+                   da.step_id,
+                   da.run_id,
+                   da.lease_id,
+                   da.producer_principal_id,
+                   ai.requester_principal_id,
+                   ai.capability_ref,
+                   ai.business_key,
+                   ai.params_json,
+                   da.status AS attempt_status,
+                   ai.status AS intent_status,
+                   da.created_at,
+                   da.updated_at
+                 FROM opc.dispatch_attempt da
+                 JOIN opc.action_intent ai
+                   ON ai.company_id = da.company_id
+                  AND ai.id = da.action_intent_id
+                 WHERE da.company_id = $1
+                   AND da.status IN ('UNKNOWN', 'HANDOFF_MARKED', 'ACKNOWLEDGED')
+                 ORDER BY da.created_at DESC, da.id DESC
+                 LIMIT $2`,
+            status !== undefined
+              ? [tx.companyId, status, effectiveLimit]
+              : [tx.companyId, effectiveLimit],
+          )
+        ).rows;
+
+        const attempts = rows.map((row) => ({
+          dispatchAttemptId: row.dispatch_attempt_id,
+          actionIntentId: actionId(row.action_intent_id),
+          taskId: taskId(row.task_id),
+          stepId: stepId(row.step_id),
+          runId: runId(row.run_id),
+          leaseId: leaseId(row.lease_id),
+          producerPrincipalId: principalId(row.producer_principal_id),
+          requesterPrincipalId: principalId(row.requester_principal_id),
+          capabilityRef: row.capability_ref,
+          businessKey: row.business_key,
+          targetRef: extractActionTargetRef(row.params_json, row.business_key),
+          attemptStatus: row.attempt_status,
+          intentStatus: row.intent_status,
+          createdAt: parseTimestampColumn(row.created_at, 'dispatch_attempt.created_at').iso,
+          updatedAt: parseTimestampColumn(row.updated_at, 'dispatch_attempt.updated_at').iso,
+        }));
+
+        return {
+          result: { attempts },
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary: `Listed ${attempts.length} reconcilable action dispatch attempt(s)`,
+        };
+      },
+    });
+
+    return okCliResult(execResult.result);
+  }
+
+  if (sub === 'reconcile') {
+    const { id: attemptId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(2),
+      'attempt-id',
+      'attemptId',
+      new Set([
+        'token',
+        'server-url',
+        'attempt-id',
+        'status',
+        'evidence-ref',
+        'intent-status',
+        'provider-account',
+        'receipt-key',
+        'notes',
+        'no-release-reservation',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['no-release-reservation', 'json']),
+    );
+    optionalBooleanFlag(flags, 'json');
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const resolvedAttemptStatus = assertCliEnum<ReconcileAttemptResolution>(
+      requireStringFlag(flags, 'status'),
+      RECONCILE_ATTEMPT_RESOLUTIONS,
+      'status',
+    );
+    const rawIntentStatus = optionalStringFlag(flags, 'intent-status');
+    const resolvedIntentStatus =
+      rawIntentStatus !== undefined
+        ? assertCliEnum<ReconcileIntentResolution>(
+            rawIntentStatus,
+            RECONCILE_INTENT_RESOLUTIONS,
+            'intent-status',
+          )
+        : undefined;
+    const evidenceRef = requireStringFlag(flags, 'evidence-ref');
+    const providerAccount = optionalStringFlag(flags, 'provider-account');
+    const receiptKey = optionalStringFlag(flags, 'receipt-key');
+    const notes = optionalStringFlag(flags, 'notes');
+    const noReleaseReservation = optionalBooleanFlag(flags, 'no-release-reservation') === true;
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/actions/attempts/${encodeURIComponent(attemptId)}/reconcile`,
+          {
+            resolvedAttemptStatus,
+            ...(resolvedIntentStatus !== undefined ? { resolvedIntentStatus } : {}),
+            evidenceRef,
+            ...(notes !== undefined ? { notes } : {}),
+            ...(providerAccount !== undefined ? { providerAccount } : {}),
+            ...(receiptKey !== undefined ? { receiptKey } : {}),
+            ...(noReleaseReservation ? { releaseReservationOnNoEffect: false } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await reconcileFact(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      dispatchAttemptId: attemptId,
+      resolvedAttemptStatus,
+      ...(resolvedIntentStatus !== undefined ? { resolvedIntentStatus } : {}),
+      evidenceRef,
+      ...(notes !== undefined ? { notes } : {}),
+      ...(providerAccount !== undefined ? { providerAccount } : {}),
+      ...(receiptKey !== undefined ? { receiptKey } : {}),
+      ...(noReleaseReservation ? { releaseReservationOnNoEffect: false } : {}),
+    });
+
+    return okCliResult({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  }
+
+  throw new OpcError('VALIDATION_ERROR', `Unknown action subcommand: ${String(sub)}`);
 }
 
 async function handleMaturityCli(
@@ -3250,7 +3542,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         const businessScope = optionalStringFlag(flags, 'business-scope');
         const stepKey = optionalStringFlag(flags, 'step-key') ?? 'step-1';
         const stepTitle = optionalStringFlag(flags, 'step-title') ?? title;
-        const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T0';
+        const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T1';
         if (!EXECUTION_TIERS.includes(rawTier as ExecutionTier)) {
           throw new OpcError('VALIDATION_ERROR', `Invalid --execution-tier: ${rawTier}`);
         }
@@ -4978,6 +5270,10 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       }
 
       throw new OpcError('VALIDATION_ERROR', `Unknown dr subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'action') {
+      return await handleActionCli(argv, deps, bus);
     }
 
     if (cmd === 'maturity') {

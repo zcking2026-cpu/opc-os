@@ -13,6 +13,7 @@ import {
 } from '@opc/domain';
 import {
   CommandBus,
+  executeWithDeniedAudit,
   assertNonEmptyText,
   assertNonNegativeSafeInt,
   assertPositiveSafeInt,
@@ -739,23 +740,6 @@ async function collectNestedCompanyContext(
       nestedCompanyIds,
     },
   };
-}
-
-async function executeWithDeniedAudit<TResult>(
-  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
-  bus: CommandBus,
-): Promise<CommandExecutionResult<TResult>> {
-  let deniedAuditEntry: DeniedAuditEntry | null = null;
-  try {
-    return await fn((entry) => {
-      deniedAuditEntry = entry;
-    });
-  } catch (error) {
-    if (deniedAuditEntry !== null) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
-    }
-    throw error;
-  }
 }
 
 // ============================================================================

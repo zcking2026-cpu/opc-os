@@ -1517,7 +1517,11 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(promoteRes.json.capabilityPublishResult.head).toEqual(
           expect.objectContaining({ enabled: true, quarantined: false }),
         );
-        expect(mcpGateway.hasTool('news.dedupe_e2e')).toBe(true);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.dedupe_e2e')).toBe(true);
+        expect(mcpGateway.hasTool('news.dedupe_e2e')).toBe(false);
+        expect(
+          mcpGateway.hasCompanyTool('00000000-0000-4000-8000-000000000999', 'news.dedupe_e2e'),
+        ).toBe(false);
 
         const resolveActiveRes = await httpJson<{ dispatchAllowed: boolean }>(
           `${baseUrl}/api/capabilities/${capId}/resolve`,
@@ -1528,7 +1532,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
 
         // Next-round reuse: call promoted deterministic MCP tool via ManagedMcpGateway at 0n LLM cost
         const strippedItems = stripHoldoutLabels();
-        const reuseRes = await mcpGateway.callTool({
+        const reuseRes = await mcpGateway.callToolForCompany(seeded.companyId, {
           callId: `s2-reuse-${randomUUID().slice(0, 8)}`,
           toolName: 'news.dedupe_e2e',
           arguments: {
@@ -1562,10 +1566,10 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(revokeRes.json.capabilityRevokeResult.head).toEqual(
           expect.objectContaining({ enabled: false, quarantined: true }),
         );
-        expect(mcpGateway.hasTool('news.dedupe_e2e')).toBe(false);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'news.dedupe_e2e')).toBe(false);
 
         await expectOpcErrorCode(
-          mcpGateway.callTool({
+          mcpGateway.callToolForCompany(seeded.companyId, {
             callId: 's2-call-after-revoke',
             toolName: 'news.dedupe_e2e',
             arguments: {
@@ -1959,7 +1963,9 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           experimentArmRunner: {
             executeArm: async (req) => {
               if (req.armCode === 'ARM_A') {
-                expect(armAMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                expect(armAMcpGateway.hasCompanyTool(seeded.companyId, 'tools.arm_c_deduper')).toBe(
+                  false,
+                );
                 const runOut = await executeRealHarnessForArm({
                   armCode: 'ARM_A',
                   sampleKey: req.sampleKey,
@@ -1979,7 +1985,9 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                 if (s3HarnessCtx === null) {
                   throw new Error('Scenario 3 harness context not initialized');
                 }
-                expect(armBMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                expect(armBMcpGateway.hasCompanyTool(seeded.companyId, 'tools.arm_c_deduper')).toBe(
+                  false,
+                );
                 const armBRagQuery = await httpJson<{
                   hits: Array<{ summaryText: string; advisoryOnly: boolean }>;
                 }>(`${s3HarnessCtx.baseUrl}/api/execution-rag/query`, {
@@ -2016,7 +2024,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                 };
               }
               if (req.armCode === 'ARM_C') {
-                const toolRes = await mcpGateway.callTool({
+                const toolRes = await mcpGateway.callToolForCompany(seeded.companyId, {
                   callId: `exp-armc-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
                   toolName: 'tools.arm_c_deduper',
                   arguments: req.sampleInput,
@@ -2031,7 +2039,9 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                 };
               }
               if (req.armCode === 'FROZEN_C') {
-                expect(frozenMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                expect(
+                  frozenMcpGateway.hasCompanyTool(seeded.companyId, 'tools.arm_c_deduper'),
+                ).toBe(false);
                 const runOut = await executeRealHarnessForArm({
                   armCode: 'FROZEN_C',
                   sampleKey: req.sampleKey,
@@ -2067,7 +2077,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                   verificationMicroUsd: microUsd(500n),
                 };
               }
-              const toolRes = await mcpGateway.callTool({
+              const toolRes = await mcpGateway.callToolForCompany(seeded.companyId, {
                 callId: `exp-reg-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
                 toolName: 'tools.arm_c_deduper',
                 arguments: req.sampleInput,
@@ -2470,8 +2480,14 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         });
         expect(armCPromoteRes.status).toBe(200);
         expect(armCPromoteRes.json.registeredToolName).toBe('tools.arm_c_deduper');
-        expect(mcpGateway.hasTool('tools.arm_c_deduper')).toBe(true);
-        expect(frozenMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+        expect(mcpGateway.hasCompanyTool(seeded.companyId, 'tools.arm_c_deduper')).toBe(true);
+        expect(mcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+        expect(
+          mcpGateway.hasCompanyTool('00000000-0000-4000-8000-000000000999', 'tools.arm_c_deduper'),
+        ).toBe(false);
+        expect(frozenMcpGateway.hasCompanyTool(seeded.companyId, 'tools.arm_c_deduper')).toBe(
+          false,
+        );
 
         // --------------------------------------------------------------------
         // Part C: Controlled 5-Arm Experiment on Frozen HOLDOUT_NEWS_BATCH_V1 (G20)

@@ -1,0 +1,545 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - fix/core-reliability-remediation
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
+      - fix/core-reliability-remediation
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  OPC_PROBE_ALLOW_LIVE_MODEL: '0'
+  OPC_SANDBOX_IMAGE: python:3.11-alpine
+
+jobs:
+  typecheck:
+    name: typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck workspace packages, apps, and tests
+        run: pnpm typecheck
+
+      - name: Typecheck Founder Console (@opc/console)
+        run: pnpm typecheck:console
+
+  console:
+    name: console
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and verify Founder Console bundle contracts
+        run: pnpm verify:console
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Pre-pull Docker sandbox image (python:3.11-alpine)
+        run: docker pull python:3.11-alpine
+
+      - name: Verify all integration test files are covered by CI shards
+        run: node scripts/verify-ci-integration-coverage.mjs
+
+      - name: Run unit test suites (strict, zero passWithNoTests)
+        run: pnpm test:unit
+
+  migrations:
+    name: migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Wait for PostgreSQL 16 readiness
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Verify clean migrations, idempotency, and schema invariants on ephemeral DB
+        run: pnpm test:migrations
+
+  docker-sandbox:
+    name: docker-sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Docker daemon and pull sandbox image
+        run: |
+          docker version
+          docker pull python:3.11-alpine
+
+      - name: Run Docker sandbox security and coding runtime suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQUIRED_SANDBOX_TESTS=(
+            "packages/gateway/test/sandbox-and-probes.test.ts"
+            "packages/gateway/test/docker-sandbox.test.ts"
+            "packages/gateway/test/sandboxed-coding-runtime.test.ts"
+            "tests/integration/sandbox-security.test.ts"
+          )
+          for f in "${REQUIRED_SANDBOX_TESTS[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Required sandbox test file missing: $f" >&2
+              exit 1
+            fi
+          done
+          pnpm test:sandbox
+
+  pg-integration:
+    name: pg-integration (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core-governance-and-batch5
+            files: >-
+              tests/integration/db-harness.test.ts
+              tests/integration/m0-rls-isolation-prototype.test.ts
+              tests/integration/ft-01-to-09-fault-matrix.test.ts
+              tests/integration/founder-desk.test.ts
+              tests/integration/founder-threads-media.test.ts
+              tests/integration/orchestration-e2e.test.ts
+              tests/integration/batch1-hardening.test.ts
+              tests/integration/batch2-hardening.test.ts
+              tests/integration/batch2-tenant-mcp-hydration-reconcile.test.ts
+              tests/integration/batch3-auth-embedding-f001.test.ts
+              tests/integration/batch3-m5-hardening.test.ts
+              tests/integration/batch3-m6-hardening.test.ts
+              tests/integration/batch3-runtime-org-ops-canary.test.ts
+              tests/integration/batch4-canary-cost-hardening.test.ts
+              tests/integration/batch4-ci-firewall-hardening.test.ts
+              tests/integration/batch5-rls-migration-readiness.test.ts
+              tests/integration/batch5-api-auth-matrix.test.ts
+              tests/integration/approval-history-api.test.ts
+              tests/integration/batch5-multi-instance-fairness.test.ts
+              tests/integration/batch5-embedding-mcp-hardening.test.ts
+              tests/integration/batch5-deny-audit-security.test.ts
+          - shard: m1-to-m7-suites
+            files: >-
+              tests/integration/m1-*.test.ts
+              tests/integration/m2-*.test.ts
+              tests/integration/m3-*.test.ts
+              tests/integration/m4-*.test.ts
+              tests/integration/m5-*.test.ts
+              tests/integration/m6-*.test.ts
+              tests/integration/m7-*.test.ts
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Pre-pull Docker sandbox images (python:3.11-alpine & node:22-alpine)
+        run: |
+          docker pull python:3.11-alpine
+          docker pull node:22-alpine
+
+      - name: Wait for PostgreSQL 16 readiness
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Build FFmpeg media sandbox image (opc-media-sandbox:local)
+        if: matrix.shard == 'core-governance-and-batch5'
+        run: docker build --file docker/media-sandbox.Dockerfile --tag opc-media-sandbox:local .
+
+      - name: Run integration shard (${{ matrix.shard }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s failglob
+          for f in ${{ matrix.files }}; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Required integration test file missing: $f" >&2
+              exit 1
+            fi
+          done
+          pnpm exec vitest run --fileParallelism=false ${{ matrix.files }}
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Pre-pull Docker sandbox images (python:3.11-alpine & node:22-alpine)
+        run: |
+          docker pull python:3.11-alpine
+          docker pull node:22-alpine
+
+      - name: Wait for PostgreSQL 16 readiness
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Run Phase 1-7 E2E acceptance suites (strict, zero passWithNoTests)
+        run: pnpm test:e2e
+
+  ui-e2e:
+    name: ui-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_AI_QA_LIVE: '0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache Playwright Chromium binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium & system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Configure Ubuntu 24.04 AppArmor userns profile for Playwright Chromium sandbox
+        run: |
+          CHROME_BIN="$(node --input-type=module -e "import { chromium } from '@playwright/test'; console.log(chromium.executablePath());")"
+          test -x "$CHROME_BIN"
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo tee /etc/apparmor.d/playwright-chromium >/dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile playwright-chromium "$CHROME_BIN" flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chromium>
+          }
+
+          profile playwright-chrome-headless-shell /home/*/.cache/ms-playwright/**/chrome-headless-shell flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chrome-headless-shell>
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium
+          fi
+          "$CHROME_BIN" --headless --dump-dom about:blank >/dev/null
+
+      - name: Build and verify Founder Console bundle
+        run: pnpm verify:console
+
+      - name: Wait for PostgreSQL 16 readiness
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Run Browser E2E, Multi-Viewport/WCAG 2.1 AA, and AI Browser QA suites
+        env:
+          npm_config_offline: 'true'
+        run: pnpm test:browser
+
+      - name: Upload Playwright reports, screenshots, and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e-playwright-report
+          path: |
+            test-results/playwright-report
+            test-results/playwright-artifacts
+          retention-days: 14
+          if-no-files-found: warn

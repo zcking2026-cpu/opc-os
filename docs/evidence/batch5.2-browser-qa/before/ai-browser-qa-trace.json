@@ -1,0 +1,189 @@
+{
+  "mode": "deterministic-snapshot",
+  "modelId": "qa/snapshot-explorer-v1",
+  "goalPrompt": "作为第一次使用 OPC OS 的负责人，请浏览工作台首页、查看我的任务与待审批队列、巡检 AI 运维空间的 Agent 组织管理，并结合真实页面快照与截图记录人机交互问题。",
+  "harnessStatus": "SUBMITTED_FOR_VERIFICATION",
+  "stepResultId": "e9e32798-a3d9-4826-aba7-9f37749b559e",
+  "artifactId": "e8053bd3-6fc6-41d3-a270-0282b44adeae",
+  "storageRef": "blobs/79/79d9a0a91676d12faf0da5496439d8a07d2bcb0d777792ea03de6fe1932ff746",
+  "contentHash": "79d9a0a91676d12faf0da5496439d8a07d2bcb0d777792ea03de6fe1932ff746",
+  "verifiedArtifactBytes": 2152,
+  "toolCalls": [
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:0",
+      "toolName": "mcp.qa_browser.browser_snapshot",
+      "arguments": {},
+      "durationMs": 13,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Page\n- Page URL: http://127.0.0.1:54095/#/home\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n```yaml\n- generic [ref=f1e12]:\n  - complementary \"主导航\" [ref=f1e13]:\n    - generic [ref=f1e21]:\n      - generic [ref=f1e22]: OPC OS\n      - generic [ref=f1e23]: 智能工作空间\n    - navigation \"工作空间页面\" [ref=f1e24]:\n      - link \"工作台\" [ref=f1e25] [cursor=pointer]:\n        - /url: \"#/home\"\n      - link \"我的任务\" [ref=f1e32] [cursor=pointer]:\n        - /url: \"#/tasks\"\n      - link \"待我审批 1\" [ref=f1e39] [cursor=pointer]:\n        - /url: \"#/approvals\"\n        - generic [ref=f1e40]: 待我审批\n        - generic [ref=f1e46]: \"1\"\n      - link \"交付中心\" [ref=f1e47] [cursor=pointer]:\n        - /url: \"#/deliverables\"\n      - link \"系统设置\" [ref=f1e53] [cursor=pointer]:\n        - /url: \"#/settings\"\n    - generic [ref=f1e60]:\n      - button \"切换至深色模式\" [ref=f1e61] [cursor=pointer]:\n        - generic [ref=f1e62]: 深色模式\n      - link \"AI 运维空间\" [ref=f1e66] [cursor=pointer]:\n        - /url: \"#/ops/execution\"\n  - generic [ref=f1e77]:\n    - banner [ref=f1e78]:\n      - generic [ref=f1e79]:\n        - heading \"OPC Browser QA Co\" [level=1] [ref=f1e81]\n        - generic \"最近同步：刚刚\" [ref=f1e82]: 运行中\n      - generic [ref=f1e88]:\n        - button \"刷新工作区状态\" [ref=f1e89] [cursor=pointer]:\n          - generic [ref=f1e93]: 刷新\n        - button \"账号菜单：Founder QA\" [ref=f1e95] [cursor=pointer]:\n          - generic [ref=f1e96]:\n            - img \"Founder QA\" [ref=f1e97]: FQ\n            - generic [ref=f1e98]: Founder QA\n    - main [ref=f1e102]:\n      - generic [ref=f1e103]:\n        - region \"欢迎概览\" [ref=f1e104]:\n          - generic [ref=f1e105]:\n            - heading \"你好，Founder QA\" [level=2] [ref=f1e106]\n            - generic [ref=f1e107]: AI 团队运行正常\n          - button \"继续最近对话\" [ref=f1e113] [cursor=pointer]\n        - form \"向 AI 团队发起新工作\" [ref=f1e118]:\n          - generic [ref=f1e119]:\n            - generic [ref=f1e120]: 新建工作需求\n            - button \"继续现有任务对话\" [ref=f1e126] [cursor=pointer]:\n              - generic [ref=f1e127]: 继续现有任务 (2)\n          - generic [ref=f1e131]:\n            - textbox \"描述你想交给 AI 团队完成的工作\" [ref=f1e132]:\n              - /placeholder: 告诉 AI 团队你想完成什么工作...\n            - button \"Choose File\" [ref=f1e133]\n          - generic [ref=f1e134]:\n            - generic [ref=f1e135]:\n              - button \"上传文件 / 图片 / 音视频\" [ref=f1e136] [cursor=pointer]\n              - group \"执行强度\" [ref=f1e141]:\n                - button \"轻度\" [ref=f1e142] [cursor=pointer]\n                - button \"标准\" [pressed] [ref=f1e143] [cursor=pointer]\n                - button \"深度\" [ref=f1e144] [cursor=pointer]\n            - generic [ref=f1e145]:\n              - generic [ref=f1e146]: 支持拖拽附件 · Ctrl+Enter 提交\n              - button \"交给 AI 团队规划\" [disabled]\n          - generic [ref=f1e148]:\n            - generic [ref=f1e149]: 参考思路（可选）：\n            - button \"调研近三个月行业动态并输出结构化对比简报\" [ref=f1e150] [cursor=pointer]\n            - button \"基于我上传的资料整理一份本周项目进展周报\" [ref=f1e151] [cursor=pointer]\n            - button \"排查当前进行中任务的卡点并给出推进建议\" [ref=f1e152] [cursor=pointer]\n            - button \"起草一份面向客户的新功能发布说明与常见问题\" [ref=f1e153] [cursor=pointer]\n        - generic [ref=f1e154]:\n          - region \"工作进展\" [ref=f1e155]:\n            - generic [ref=f1e156]:\n              - generic [ref=f1e157]:\n                - heading \"工作进展\" [level=3] [ref=f1e158]\n                - generic [ref=f1e159]: \"2\"\n              - button \"查看全部任务\" [ref=f1e160] [cursor=pointer]\n            - generic [ref=f1e162]:\n              - article [ref=f1e163]:\n                - generic [ref=f1e164]:\n                  - button \"AI 探索审批：对外合作邮件确认\" [ref=f1e165] [cursor=pointer]\n                  - generic [ref=f1e166]:\n                    - generic [ref=f1e167]: 等待审批\n                    - generic [ref=f1e172]: 1 项待审批\n                - paragraph [ref=f1e173]: 将经审核的调研摘要通过受控邮件能力发送给合作方\n                - generic [ref=f1e175]:\n                  - generic [ref=f1e176]:\n                    - generic [ref=f1e177]: 步骤进度\n                    - generic [ref=f1e178]:\n                      - generi",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:1",
+      "toolName": "mcp.qa_browser.browser_take_screenshot",
+      "arguments": {},
+      "durationMs": 55,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Result\n- [Screenshot of viewport](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-20-646Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-20-646Z.png\nawait page.screenshot({\n  path: 'C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\opc-browser-qa-VvWFwd\\\\pw-mcp-output-35437162\\\\page-2026-12-08T13-20-20-646Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```\n[image: image/png, 148352 base64 chars]",
+      "capturedImageCount": 1
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:2",
+      "toolName": "mcp.qa_browser.browser_navigate",
+      "arguments": {
+        "url": "http://127.0.0.1:54095/#/tasks"
+      },
+      "durationMs": 40,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Ran Playwright code\n```js\nawait page.goto('http://127.0.0.1:54095/#/tasks');\n```\n### Page\n- Page URL: http://127.0.0.1:54095/#/tasks\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n- [Snapshot](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-20-843Z.yml)",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:3",
+      "toolName": "mcp.qa_browser.browser_snapshot",
+      "arguments": {},
+      "durationMs": 14,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Page\n- Page URL: http://127.0.0.1:54095/#/tasks\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n```yaml\n- generic [ref=f1e12]:\n  - complementary \"主导航\" [ref=f1e13]:\n    - generic [ref=f1e21]:\n      - generic [ref=f1e22]: OPC OS\n      - generic [ref=f1e23]: 智能工作空间\n    - navigation \"工作空间页面\" [ref=f1e24]:\n      - link \"工作台\" [ref=f1e25] [cursor=pointer]:\n        - /url: \"#/home\"\n      - link \"我的任务\" [ref=f1e32] [cursor=pointer]:\n        - /url: \"#/tasks\"\n      - link \"待我审批 1\" [ref=f1e39] [cursor=pointer]:\n        - /url: \"#/approvals\"\n        - generic [ref=f1e40]: 待我审批\n        - generic [ref=f1e46]: \"1\"\n      - link \"交付中心\" [ref=f1e47] [cursor=pointer]:\n        - /url: \"#/deliverables\"\n      - link \"系统设置\" [ref=f1e53] [cursor=pointer]:\n        - /url: \"#/settings\"\n    - generic [ref=f1e60]:\n      - button \"切换至深色模式\" [ref=f1e61] [cursor=pointer]:\n        - generic [ref=f1e62]: 深色模式\n      - link \"AI 运维空间\" [ref=f1e66] [cursor=pointer]:\n        - /url: \"#/ops/execution\"\n  - generic [ref=f1e77]:\n    - banner [ref=f1e78]:\n      - generic [ref=f1e79]:\n        - heading \"OPC Browser QA Co\" [level=1] [ref=f1e81]\n        - generic \"最近同步：刚刚\" [ref=f1e82]: 运行中\n      - generic [ref=f1e88]:\n        - button \"刷新工作区状态\" [ref=f1e89] [cursor=pointer]:\n          - generic [ref=f1e93]: 刷新\n        - button \"账号菜单：Founder QA\" [ref=f1e95] [cursor=pointer]:\n          - generic [ref=f1e96]:\n            - img \"Founder QA\" [ref=f1e97]: FQ\n            - generic [ref=f1e98]: Founder QA\n    - main [ref=f1e102]:\n      - generic [ref=f1e250]:\n        - generic [ref=f1e251]:\n          - generic [ref=f1e252]:\n            - heading \"我的任务\" [level=1] [ref=f1e253]\n            - paragraph [ref=f1e254]: 按业务状态追踪所有 AI 工作委托的执行进度、待补充信息与成果验收。\n          - generic [ref=f1e255]:\n            - button \"刷新\" [ref=f1e256] [cursor=pointer]\n            - button \"新建 AI 工作委托\" [ref=f1e258] [cursor=pointer]\n        - region \"任务筛选与检索\" [ref=f1e260]:\n          - tablist \"任务状态分类筛选\" [ref=f1e263]:\n            - tab \"全部任务 2\" [selected] [ref=f1e264] [cursor=pointer]:\n              - generic [ref=f1e265]: 全部任务\n              - generic [ref=f1e266]: \"2\"\n            - tab \"正在执行 0\" [ref=f1e267] [cursor=pointer]:\n              - generic [ref=f1e268]: 正在执行\n              - generic [ref=f1e269]: \"0\"\n            - tab \"等待用户 1\" [ref=f1e270] [cursor=pointer]:\n              - generic [ref=f1e271]: 等待用户\n              - generic [ref=f1e272]: \"1\"\n            - tab \"等待审批 1\" [ref=f1e273] [cursor=pointer]:\n              - generic [ref=f1e274]: 等待审批\n              - generic [ref=f1e275]: \"1\"\n            - tab \"已完成 0\" [ref=f1e276] [cursor=pointer]:\n              - generic [ref=f1e277]: 已完成\n              - generic [ref=f1e278]: \"0\"\n            - tab \"已失败 0\" [ref=f1e279] [cursor=pointer]:\n              - generic [ref=f1e280]: 已失败\n              - generic [ref=f1e281]: \"0\"\n            - tab \"已取消 0\" [ref=f1e282] [cursor=pointer]:\n              - generic [ref=f1e283]: 已取消\n              - generic [ref=f1e284]: \"0\"\n          - generic [ref=f1e285]:\n            - generic [ref=f1e287]:\n              - generic [ref=f1e288]: 搜索任务\n              - searchbox \"搜索任务标题、目标或步骤名称\" [ref=f1e295]\n            - generic [ref=f1e297]:\n              - generic [ref=f1e298]: 排序方式\n              - combobox \"排序方式\" [ref=f1e301] [cursor=pointer]:\n                - option \"最近更新\" [selected]\n                - option \"创建时间\"\n                - option \"优先级\"\n                - option \"状态\"\n            - button \"按任务 ID 直达\" [ref=f1e303] [cursor=pointer]\n        - region \"跨全量任务会话分页检索\" [ref=f1e305]:\n          - generic [ref=f1e307]:\n            - heading \"跨全量任务会话分页检索\" [level=2] [ref=f1e308]\n            - paragraph [ref=f1e309]: 支持按标题或目标关键词检索超出前 100 项快照范围的全部历史任务并分页加载（每页 20 项）。\n          - generic [ref=f1e310]:\n            - generic [ref=f1e312]:\n              - generic [ref=f1e313]: 全量任务关键词\n              - searchbox \"跨全量任务会话分页检索关键词\" [ref=f1e316]\n            - button \"搜索全量任务\" [ref=f1e317] [cursor=pointer]\n            - button \"清空\" [disabled]\n        - generic [re",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:4",
+      "toolName": "mcp.qa_browser.browser_navigate",
+      "arguments": {
+        "url": "http://127.0.0.1:54095/#/approvals"
+      },
+      "durationMs": 55,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Ran Playwright code\n```js\nawait page.goto('http://127.0.0.1:54095/#/approvals');\n```\n### Page\n- Page URL: http://127.0.0.1:54095/#/approvals\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n- [Snapshot](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-21-215Z.yml)",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:5",
+      "toolName": "mcp.qa_browser.browser_snapshot",
+      "arguments": {},
+      "durationMs": 12,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Page\n- Page URL: http://127.0.0.1:54095/#/approvals\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n```yaml\n- generic [ref=f1e12]:\n  - complementary \"主导航\" [ref=f1e13]:\n    - generic [ref=f1e21]:\n      - generic [ref=f1e22]: OPC OS\n      - generic [ref=f1e23]: 智能工作空间\n    - navigation \"工作空间页面\" [ref=f1e24]:\n      - link \"工作台\" [ref=f1e25] [cursor=pointer]:\n        - /url: \"#/home\"\n      - link \"我的任务\" [ref=f1e32] [cursor=pointer]:\n        - /url: \"#/tasks\"\n      - link \"待我审批 1\" [ref=f1e39] [cursor=pointer]:\n        - /url: \"#/approvals\"\n        - generic [ref=f1e40]: 待我审批\n        - generic [ref=f1e46]: \"1\"\n      - link \"交付中心\" [ref=f1e47] [cursor=pointer]:\n        - /url: \"#/deliverables\"\n      - link \"系统设置\" [ref=f1e53] [cursor=pointer]:\n        - /url: \"#/settings\"\n    - generic [ref=f1e60]:\n      - button \"切换至深色模式\" [ref=f1e61] [cursor=pointer]:\n        - generic [ref=f1e62]: 深色模式\n      - link \"AI 运维空间\" [ref=f1e66] [cursor=pointer]:\n        - /url: \"#/ops/execution\"\n  - generic [ref=f1e77]:\n    - banner [ref=f1e78]:\n      - generic [ref=f1e79]:\n        - heading \"OPC Browser QA Co\" [level=1] [ref=f1e81]\n        - generic \"最近同步：刚刚\" [ref=f1e82]: 运行中\n      - generic [ref=f1e88]:\n        - button \"刷新工作区状态\" [ref=f1e89] [cursor=pointer]:\n          - generic [ref=f1e93]: 刷新\n        - button \"账号菜单：Founder QA\" [ref=f1e95] [cursor=pointer]:\n          - generic [ref=f1e96]:\n            - img \"Founder QA\" [ref=f1e97]: FQ\n            - generic [ref=f1e98]: Founder QA\n    - main [ref=f1e102]:\n      - generic [ref=f1e377]:\n        - generic [ref=f1e378]:\n          - generic [ref=f1e379]:\n            - generic [ref=f1e380]:\n              - heading \"待我审批\" [level=1] [ref=f1e381]\n              - generic [ref=f1e382]: 共 2 项待处理\n            - paragraph [ref=f1e384]: 统一处理外部高风险动作授权、阶段交付成果验收与 AI 团队待澄清问题，所有状态实时与服务端保持一致。\n          - button \"刷新待办队列\" [ref=f1e434] [cursor=pointer]\n        - tablist \"待我审批队列分类\" [ref=f1e387]:\n          - tab \"外部动作授权 1\" [selected] [ref=f1e388] [cursor=pointer]:\n            - generic [ref=f1e389]: 外部动作授权\n            - generic [ref=f1e390]: \"1\"\n          - tab \"待验收成果 0\" [ref=f1e391] [cursor=pointer]:\n            - generic [ref=f1e392]: 待验收成果\n            - generic [ref=f1e393]: \"0\"\n          - tab \"待澄清问题 1\" [ref=f1e394] [cursor=pointer]:\n            - generic [ref=f1e395]: 待澄清问题\n            - generic [ref=f1e396]: \"1\"\n        - tabpanel \"外部动作授权\" [ref=f1e397]:\n          - article [ref=f1e399]:\n            - generic [ref=f1e400]:\n              - generic [ref=f1e401]:\n                - generic [ref=f1e402]:\n                  - generic [ref=f1e403]: 外部发送操作（中风险）\n                  - generic [ref=f1e405]: 对外邮件\n                - heading \"发送邮件：Q4 竞品调研摘要同步\" [level=3] [ref=f1e406]\n              - generic [ref=f1e407]: 有效期至 12/09 21:20:17\n            - paragraph [ref=f1e408]: 发送外部邮件（对象：partner-qa@example.invalid，预算上限约 $0.01）\n            - generic [ref=f1e409]:\n              - generic [ref=f1e410]:\n                - generic [ref=f1e411]: 发起方\n                - generic [ref=f1e412]:\n                  - img \"985f96c4-ac6a-4a0a-8a15-4591a3b9f3d1\" [ref=f1e413]: 9A\n                  - generic [ref=f1e414]: 985f96c4-ac6a-4a0a-8a15-4591a3b9f3d1\n              - generic [ref=f1e415]:\n                - generic [ref=f1e416]: 关联任务\n                - button \"AI 探索审批：对外合作邮件确认\" [ref=f1e418] [cursor=pointer]\n              - generic [ref=f1e419]:\n                - generic [ref=f1e420]: 预估成本\n                - generic [ref=f1e421]: $0.01\n              - generic [ref=f1e422]:\n                - generic [ref=f1e423]: 剩余授权名额\n                - generic [ref=f1e424]: 需 1 人确认\n            - generic [ref=f1e425]:\n              - generic [ref=f1e426]:\n                - button \"展开核对完整业务条款\" [ref=f1e427] [cursor=pointer]\n                - generic [ref=f1e429]: 请先展开核对完整业务条款后再批准执行\n              - button \"确认批准执行\" [disabled]\n        - generic [ref=f1e430]:\n          - paragraph [ref=f1e431]: 已处理的审批会即时从待办队列移除；如需追溯近期系统授权事件，可前往 AI 运维空间的「执行与运行态 · 近期授权事件」查看（历史审批归档查询将在后续版本支持）。\n ",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:6",
+      "toolName": "mcp.qa_browser.browser_take_screenshot",
+      "arguments": {},
+      "durationMs": 44,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Result\n- [Screenshot of viewport](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-21-610Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-21-610Z.png\nawait page.screenshot({\n  path: 'C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\opc-browser-qa-VvWFwd\\\\pw-mcp-output-35437162\\\\page-2026-12-08T13-20-21-610Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```\n[image: image/png, 109720 base64 chars]",
+      "capturedImageCount": 1
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:7",
+      "toolName": "mcp.qa_browser.browser_navigate",
+      "arguments": {
+        "url": "http://127.0.0.1:54095/#/ops/agents"
+      },
+      "durationMs": 48,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Ran Playwright code\n```js\nawait page.goto('http://127.0.0.1:54095/#/ops/agents');\n```\n### Page\n- Page URL: http://127.0.0.1:54095/#/ops/agents\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n- [Snapshot](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-21-786Z.yml)",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:8",
+      "toolName": "mcp.qa_browser.browser_snapshot",
+      "arguments": {},
+      "durationMs": 11,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Page\n- Page URL: http://127.0.0.1:54095/#/ops/agents\n- Page Title: OPC OS — Founder Console v1.3\n### Snapshot\n```yaml\n- generic [ref=f1e436]:\n  - complementary \"AI Operations Navigation\" [ref=f1e437]:\n    - generic [ref=f1e438]:\n      - generic [ref=f1e444]:\n        - generic [ref=f1e445]: OPC OS\n        - generic [ref=f1e446]: AI Operations Console\n      - generic \"AI Operations · Founder Console v1.3\" [ref=f1e447]\n    - navigation \"Operations Categories\" [ref=f1e450]:\n      - generic [ref=f1e451]: Operations\n      - link \"Agent & Organization\" [ref=f1e452] [cursor=pointer]:\n        - /url: \"#/ops/agents\"\n      - link \"Capabilities & MCP\" [ref=f1e461] [cursor=pointer]:\n        - /url: \"#/ops/capabilities\"\n      - link \"Models & Routing\" [ref=f1e467] [cursor=pointer]:\n        - /url: \"#/ops/models\"\n      - link \"Memory & Knowledge\" [ref=f1e474] [cursor=pointer]:\n        - /url: \"#/ops/memory\"\n      - link \"Execution & Runtime\" [ref=f1e482] [cursor=pointer]:\n        - /url: \"#/ops/execution\"\n      - link \"Governance & Security 1\" [ref=f1e489] [cursor=pointer]:\n        - /url: \"#/ops/governance\"\n        - generic [ref=f1e490]: Governance & Security\n        - generic [ref=f1e496]: \"1\"\n      - link \"Evolution Lab\" [ref=f1e497] [cursor=pointer]:\n        - /url: \"#/ops/evolution\"\n      - link \"System Operations\" [ref=f1e503] [cursor=pointer]:\n        - /url: \"#/ops/system\"\n    - generic [ref=f1e512]:\n      - link \"Design System\" [ref=f1e513] [cursor=pointer]:\n        - /url: \"#/ops/design-system\"\n      - button \"Switch to Dark theme\" [ref=f1e521] [cursor=pointer]:\n        - generic [ref=f1e522]: Dark Theme\n      - link \"返回用户工作台\" [ref=f1e526] [cursor=pointer]:\n        - /url: \"#/home\"\n  - generic [ref=f1e531]:\n    - banner [ref=f1e532]:\n      - generic [ref=f1e533]:\n        - heading \"OPC Browser QA Co\" [level=1] [ref=f1e534]\n        - 'generic \"Guard state: ACTIVE (last synced 刚刚)\" [ref=f1e535]': ACTIVE\n        - generic \"stopEpoch=0, recoveryEpoch=0, eventSeq=15\" [ref=f1e541]:\n          - generic [ref=f1e542]: \"stop #0\"\n          - generic [aria-hidden] [ref=f1e543]: /\n          - generic [ref=f1e544]: \"rec #0\"\n          - generic [aria-hidden] [ref=f1e545]: /\n          - generic [ref=f1e546]: seq 15\n      - generic [ref=f1e547]:\n        - button \"Refresh core and active operations category\" [ref=f1e548] [cursor=pointer]:\n          - generic [ref=f1e552]: Refresh\n        - button \"EMERGENCY STOP\" [ref=f1e553] [cursor=pointer]\n        - 'button \"Account menu: Founder QA\" [ref=f1e556] [cursor=pointer]':\n          - generic [ref=f1e557]:\n            - img \"Founder QA\" [ref=f1e558]: FQ\n            - generic [ref=f1e559]: Founder QA\n    - main [ref=f1e563]:\n      - generic [ref=f1e564]:\n        - generic [ref=f1e565]:\n          - generic [ref=f1e566]:\n            - generic [ref=f1e567]:\n              - heading \"Agent & Organization\" [level=2] [ref=f1e568]\n              - generic [ref=f1e569]: 1 Orgs · 0 Services\n            - paragraph [ref=f1e570]: Manage organizational hierarchy, service contracts, agent blueprints & lifecycle gates, and inter-organization routes & handoffs.\n          - button \"Reload Category\" [ref=f1e592] [cursor=pointer]\n        - tablist \"Agent and Organization sub-views\" [ref=f1e573]:\n          - tab \"Organization & Services 1\" [selected] [ref=f1e594] [cursor=pointer]:\n            - generic [ref=f1e575]: Organization & Services\n            - generic [ref=f1e576]: \"1\"\n          - tab \"HR & Lifecycle 0\" [ref=f1e577] [cursor=pointer]:\n            - generic [ref=f1e578]: HR & Lifecycle\n            - generic [ref=f1e579]: \"0\"\n          - tab \"Routes & Handoffs 0\" [ref=f1e580] [cursor=pointer]:\n            - generic [ref=f1e581]: Routes & Handoffs\n            - generic [ref=f1e582]: \"0\"\n        - generic [ref=f1e596]:\n          - generic [ref=f1e597]:\n            - generic [ref=f1e598]:\n              - heading \"Organization Tree & Hierarchy\" [level=2] [ref=f1e599]\n              - generic [ref=f1e600]:\n             ",
+      "capturedImageCount": 0
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:9",
+      "toolName": "mcp.qa_browser.browser_take_screenshot",
+      "arguments": {},
+      "durationMs": 43,
+      "outerIsError": false,
+      "remoteIsError": false,
+      "rejectedByPolicy": false,
+      "thrownError": null,
+      "outputText": "### Result\n- [Screenshot of viewport](C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-22-168Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as C:\\Users\\Administrator\\AppData\\Local\\Temp\\opc-browser-qa-VvWFwd\\pw-mcp-output-35437162\\page-2026-12-08T13-20-22-168Z.png\nawait page.screenshot({\n  path: 'C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\opc-browser-qa-VvWFwd\\\\pw-mcp-output-35437162\\\\page-2026-12-08T13-20-22-168Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```\n[image: image/png, 120236 base64 chars]",
+      "capturedImageCount": 1
+    }
+  ],
+  "savedScreenshots": [
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:1",
+      "path": "docs/evidence/batch5.2-browser-qa/before/ai-qa-screenshots/qa-shot-01-tool_85b539a1-2511-4.png",
+      "byteLength": 111264
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:6",
+      "path": "docs/evidence/batch5.2-browser-qa/before/ai-qa-screenshots/qa-shot-02-tool_85b539a1-2511-4.png",
+      "byteLength": 82289
+    },
+    {
+      "callId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:9",
+      "path": "docs/evidence/batch5.2-browser-qa/before/ai-qa-screenshots/qa-shot-03-tool_85b539a1-2511-4.png",
+      "byteLength": 90175
+    }
+  ],
+  "findings": [
+    {
+      "id": "UX-QA-NAV-01",
+      "page": "Workspace Home (#/home)",
+      "viewport": "1440x900",
+      "criterion": "用户能否快速找到主要功能（AI 总台导航直达）",
+      "severity": "P2",
+      "summary": "左侧/顶部主导航栏仅列出「工作台 / 我的任务 / 待我审批 / 交付中心 / 系统设置」，未提供「AI 总台」一级导航直达入口；首次进入用户需从工作台卡片间接寻找对话区。",
+      "evidenceCallIds": [
+        "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:0"
+      ],
+      "screenshotPath": "docs/evidence/batch5.2-browser-qa/before/ai-qa-screenshots/qa-shot-01-tool_85b539a1-2511-4.png",
+      "screenshotCallId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:1"
+    },
+    {
+      "id": "UX-QA-LANG-01",
+      "page": "Operations — Agent & Organization (#/ops/agents)",
+      "viewport": "1440x900",
+      "criterion": "中英文混用与 Workspace/Operations 信息架构一致性",
+      "severity": "P1",
+      "summary": "用户工作台全中文，但切换至 AI 运维空间后侧边栏、状态徽章与表单标题突然变为全英文（检出：Agent & Organization, Capabilities & MCP, Governance & Security, Organization Tree & Hierarchy, Create Department），造成明显的认知割裂。",
+      "evidenceCallIds": [
+        "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:9"
+      ],
+      "screenshotCallId": "tool:85b539a1-2511-4a73-a712-191c073b1b0c:71d98dba-98dd-4713-a7e4-07a639454c03:1:9",
+      "screenshotPath": "docs/evidence/batch5.2-browser-qa/before/ai-qa-screenshots/qa-shot-03-tool_85b539a1-2511-4.png"
+    }
+  ],
+  "proxyStats": {
+    "allowedCount": 20,
+    "deniedCount": 5
+  },
+  "tokenLeaked": false
+}

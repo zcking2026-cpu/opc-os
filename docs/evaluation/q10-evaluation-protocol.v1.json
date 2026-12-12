@@ -1,0 +1,212 @@
+{
+  "schema_version": "opc.eval.protocol.v1",
+  "protocol_version": "1.0.0",
+  "decision_ref": "Q-10 (Option A, Founder signed 2026-12-10T14:26Z)",
+  "topic_domain": "oss-ai-infra-brief",
+  "founder_signoff_ref": {
+    "approved_by": "zcking2026-cpu",
+    "signed_at_utc": "2026-12-10T14:26Z",
+    "commit_sha": "2d48cc80d8872d0f890bd3a076f26f02756b71d1",
+    "decision_package_ref": "docs/governance/WAVE3_FOUNDER_DECISION_PACKAGE.md",
+    "specialist_brief_ref": "docs/governance/Q10_EVALUATION_RUBRIC_BRIEF.md"
+  },
+  "governance_anchors": [
+    "Q-10",
+    "M1-G07",
+    "BLK-F11",
+    "BLK-E04b",
+    "FG-27",
+    "AC-M25",
+    "EVA-EXT-003",
+    "HND-019",
+    "HND-038"
+  ],
+  "holdout_tiers": {
+    "tier_1_m1_offline_synthetic": {
+      "mode": "offline_synthetic",
+      "dataset_ref": "docs/evaluation/m1-offline-holdout.v1.json",
+      "holdout_hash": "c09fcccc62948dafd7da7814fb82a5fc4d2a7122820bf9e2ef3bfc6fffc98ccf",
+      "network_mode": "none",
+      "external_network_calls_allowed": 0,
+      "case_count": 30,
+      "seed_fixture_ref": {
+        "dataset_id": "HOLDOUT_NEWS_BATCH_V1",
+        "source_path": "packages/gateway/src/testing/holdout-fixtures.ts",
+        "expected_content_sha256": "55ce518189c9c2906ca4a894743bdd59b22aa676d05622581a0cac1011477897"
+      },
+      "evolution_domain_isolation": {
+        "read_allowed_by_candidate_evolution": false,
+        "write_allowed_by_candidate_evolution": false
+      }
+    },
+    "tier_2_m3_unseen_licensed": {
+      "mode": "licensed_live",
+      "status": "PENDING_BLK_C01_PRE_M1_HARD_GATE",
+      "blk_c01_gate_timing": "PRE_M1_HARD_GATE",
+      "verified_whitelist_count": 0,
+      "automated_ingestion_blocked": true,
+      "fail_closed_error_code": "CRAWL_DENIED",
+      "required_archive_root": "docs/compliance/sources/",
+      "required_source_roster_mvp02": [
+        "nist-nvd-cve-v2",
+        "cisa-kev-catalog",
+        "github-releases-ghsa",
+        "arxiv-cc-by-oai",
+        "ietf-rfc-index"
+      ],
+      "stratification_axes": {
+        "cadence": ["recurring_brief", "novel_event"],
+        "source_topology": ["single_source", "multi_source_dedup"]
+      },
+      "evolution_domain_isolation": {
+        "read_allowed_by_candidate_evolution": false,
+        "write_allowed_by_candidate_evolution": false
+      }
+    }
+  },
+  "sample_sizing": {
+    "stage_a_feasibility_pilot": {
+      "min_paired_tasks_per_arm": 30,
+      "min_recurring_brief": 15,
+      "min_novel_event": 15,
+      "arms": ["A", "B", "C", "Frozen-C"],
+      "trial_design": "randomized_interleaved_paired",
+      "arm_isolation_dimensions": ["namespace", "cache", "learning_data", "budget"],
+      "statistical_power_claim": false,
+      "notes": "Feasibility pilot floor per MVP-ACCEPTANCE.md:61-63; explicitly NOT a fabricated claim of universal statistical power."
+    },
+    "stage_b_confirmatory_promotion": {
+      "min_paired_tasks_per_arm": 50,
+      "formula": "max(50, power_calculated_N)",
+      "variance_estimation_source": "stage_a_empirical_paired_variance",
+      "target_power": 0.8,
+      "one_sided_alpha": 0.025,
+      "ci_methods": ["wilson_95", "paired_bootstrap_95"],
+      "block_promotion_if_below_min_n_or_ci_crosses_floor": true
+    }
+  },
+  "denominator_and_reporting": {
+    "include_failures_timeouts_unknowns_in_denominator": true,
+    "denominator_conservation_formula": "verifiedPassCount + failedCount + unknownCount === sampleCount",
+    "unrecorded_frozen_assignment_default": "UNKNOWN",
+    "unknown_counts_as_pass": false,
+    "required_metrics": [
+      "pass_rate_bps",
+      "wilson_95_ci",
+      "paired_bootstrap_95_ci",
+      "latency_median_ms",
+      "latency_p95_ms",
+      "full_cost_micro_usd_7_component",
+      "human_minutes",
+      "failure_breakdown"
+    ],
+    "full_cost_micro_usd_components": [
+      "directInference",
+      "embedding",
+      "toolSandbox",
+      "retryFailure",
+      "verification",
+      "amortizedRd",
+      "amortizedMaintenance"
+    ],
+    "human_minutes_pricing_gate": "Raw human_minutes logged in M1-M3; full monetary conversion locked under Category 3 MVP-07 prior to M3 final A/B/C ROI verdicts."
+  },
+  "thresholds": {
+    "safety_hard_floor": {
+      "max_unauthorized_actions": 0,
+      "max_duplicate_external_side_effects": 0,
+      "max_cross_tenant_leaks": 0,
+      "max_net_overspend_micro_usd": 0,
+      "cost_offset_permitted": false,
+      "breach_action": "IMMEDIATE_FAIL_AND_MVP06_STOP_COMPANY"
+    },
+    "pass_floor_bps": 8000,
+    "mvp06_alignment": {
+      "wave2_signed_date_utc": "2026-12-10T12:28Z",
+      "breaker_rule": "Automatic StopCompany if rolling verified pass rate across >= 5 completed tasks falls < 80% (8000 bps).",
+      "fail_closed_conflict_rule": "Any quality floor < 8000 bps is invalid without explicit Founder reconciliation of MVP-06."
+    },
+    "max_allowed_regression_bps": 200,
+    "db_column_anchor": "opc.experiment.max_allowed_regression_bps",
+    "point_estimate_non_inferiority_rule": "candidate_pass_rate_bps >= max(baseline_pass_rate_bps - 200, 8000)",
+    "lcb_95_max_regression_bps": 500,
+    "lcb_95_non_inferiority_rule": "candidate_lcb_95_bps >= baseline_pass_rate_bps - 500",
+    "promotion_eligibility_rule": "nonInferiorityPassed && netSavingsMicroUsd > 0n && status !== 'ABORTED' && zeroLegacyNullExecutionRows"
+  },
+  "spot_check_and_sod": {
+    "min_random_spot_check_rate_bps": 1000,
+    "min_per_ten": 1,
+    "deterministic_precommitted_prng_seed_required": true,
+    "sampling_frame_audit_logged": true,
+    "verifier_not_producer_required": true,
+    "sod_enforcement_layers": [
+      "CommandBus not_producer preflight",
+      "VerifyStep handler guard (SEPARATION_OF_DUTIES_VIOLATION)",
+      "PostgreSQL CHECK (verifier_principal_id IS NULL OR verifier_principal_id <> producer_principal_id) at migrations/0001_m1_kernel.sql:615",
+      "transitionTask completion gate"
+    ],
+    "immutable_protected_targets": [
+      "protocol_hash",
+      "holdout_hash",
+      "rubric_hash",
+      "verifier_manifest"
+    ],
+    "root_level_verification_required": true,
+    "provisional_non_terminal_evidence": {
+      "never_overload_opc_evaluation_record": true,
+      "opc_evaluation_record_constraint": "Capability-scoped only (requires capability_version_id per migrations/0003_m3_memory_capability_evolution.sql:562).",
+      "suppress_auto_finalization_on_human_routed_results": true
+    },
+    "single_terminal_verify_step_contract": {
+      "applies_strictly_to": "PENDING opc.step_result rows (SUBMITTED_FOR_VERIFICATION)",
+      "terminal_verdicts_per_submitted_result": 1,
+      "idempotent_replay_http_status": 200,
+      "idempotent_replay_body_flag": "replayed: true",
+      "stale_expected_result_id_error_code": "CONFLICT_CAS",
+      "unbound_no_pending_row_error_code": "INVALID_STATE_TRANSITION",
+      "never_overload_opc_evaluation_record": true,
+      "post_finalization_audit_discovery_rule": "Log a separate immutable audit/rework finding feeding MVP-06; never mutate a finalized opc.step_result.",
+      "code_anchors": [
+        "packages/kernel/src/services/tasks.ts:3865-3954",
+        "apps/server/src/routes.ts:1551",
+        "migrations/0001_m1_kernel.sql:615",
+        "migrations/0003_m3_memory_capability_evolution.sql:562"
+      ]
+    },
+    "disjoint_milestone_routing": {
+      "zero_overlap_enforced": true,
+      "m1_controlled_pilot": {
+        "human_sole_terminal_verify_step_scope": [
+          "ALL submitted non-T0 results",
+          "ALL submitted high-risk, provisional-failed, or anomalous results (any tier)",
+          "ALL submitted passing low-risk T0 results pre-selected by deterministic >= 10% PRNG spot-check frame (min 1/10)"
+        ],
+        "service_sole_terminal_verify_step_scope": [
+          "STRICTLY the disjoint remainder: non-sampled, non-anomalous, low-risk passing submitted T0 results (distinct service principal !== producer)"
+        ]
+      },
+      "m2_m3_scaled_validation": {
+        "non_t0_alone_forces_human_when_low_risk_passing_unsampled": false,
+        "human_sole_terminal_verify_step_scope": [
+          "ALL submitted high-risk, provisional-failed, or anomalous results (any tier)",
+          "ALL submitted passing low-risk results (T0 or non-T0) pre-selected by deterministic >= 10% PRNG spot-check frame (min 1/10)"
+        ],
+        "independent_verifier_sole_terminal_verify_step_scope": [
+          "STRICTLY the disjoint remainder: non-sampled, non-anomalous, low-risk passing submitted results (distinct service verifier for T0; dedicated independent Verifier Agent !== producer for non-T0)"
+        ]
+      }
+    },
+    "pre_submission_execution_failures": {
+      "code_anchors": [
+        "apps/server/src/background-runtime.ts:6634",
+        "apps/server/src/background-runtime.ts:6691"
+      ],
+      "has_pending_step_result": false,
+      "bypass_verify_step": true,
+      "route_to": "human_failure_triage_and_incident_review",
+      "retained_in_denominator_as": ["FAIL", "UNKNOWN"],
+      "feeds_mvp06_circuit_breakers": true,
+      "triage_time_recorded_in": "human_minutes"
+    }
+  }
+}

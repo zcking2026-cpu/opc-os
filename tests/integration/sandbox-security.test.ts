@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { lstat, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { DockerSandboxRunner, type SandboxRunnerPort } from '../../packages/gateway/src/index.js';
@@ -258,6 +260,76 @@ describe('DockerSandboxRunner live security integration tests', () => {
     expect(await listContainersByRunId(dirSymlinkRunId)).toBe('');
   }, 20_000);
 
+  it('5c. rejects cast networkMode ("host"/"bridge") pre-launch and rejects container-created file/directory symlink escapes on binaryOutputFilePaths', async () => {
+    for (const badNetworkMode of ['host', 'bridge']) {
+      let netCaught: unknown;
+      try {
+        await runner.run({
+          runId: makeRunId(`bad-net-${badNetworkMode}`),
+          networkMode: badNetworkMode as never,
+          timeoutMs: 5_000,
+          command: ['python3', '-c', 'print(1)'],
+        });
+      } catch (error: unknown) {
+        netCaught = error;
+      }
+      expect(netCaught).toBeInstanceOf(OpcError);
+      expect((netCaught as OpcError).code).toBe('VALIDATION_ERROR');
+      expect((netCaught as OpcError).message).toBe(
+        `Unsupported networkMode "${badNetworkMode}": only 'none' is supported until an egress proxy is configured`,
+      );
+    }
+
+    let binaryCallbackInvoked = false;
+    const binFileSymlinkRunId = makeRunId('binsymfile');
+    let binFileSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: binFileSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        binaryOutputFilePaths: ['leak.bin'],
+        onBinaryOutput: async () => {
+          binaryCallbackInvoked = true;
+        },
+        command: ['python3', '-c', "import os; os.symlink('/etc/passwd', '/output/leak.bin')"],
+      });
+    } catch (error: unknown) {
+      binFileSymlinkError = error;
+    }
+    expect(binFileSymlinkError).toBeInstanceOf(OpcError);
+    expect((binFileSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect((binFileSymlinkError as OpcError).message).toMatch(
+      /^(?:Refusing symlink in sandbox output path|Sandbox output path escapes staging directory): leak\.bin$/,
+    );
+    expect(binaryCallbackInvoked).toBe(false);
+    expect(await listContainersByRunId(binFileSymlinkRunId)).toBe('');
+
+    const binDirSymlinkRunId = makeRunId('binsymdir');
+    let binDirSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: binDirSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        binaryOutputFilePaths: ['dirlink/passwd'],
+        onBinaryOutput: async () => {
+          binaryCallbackInvoked = true;
+        },
+        command: ['python3', '-c', "import os; os.symlink('/etc', '/output/dirlink')"],
+      });
+    } catch (error: unknown) {
+      binDirSymlinkError = error;
+    }
+    expect(binDirSymlinkError).toBeInstanceOf(OpcError);
+    expect((binDirSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect((binDirSymlinkError as OpcError).message).toMatch(
+      /^(?:Refusing symlink in sandbox output path|Sandbox output path escapes staging directory): dirlink\/passwd$/,
+    );
+    expect(binaryCallbackInvoked).toBe(false);
+    expect(await listContainersByRunId(binDirSymlinkRunId)).toBe('');
+  }, 20_000);
+
   it('6. kills infinite loop at timeoutMs=1500 within ~3s and leaves zero orphan containers', async () => {
     const runId = makeRunId('timeout');
     const startedAt = Date.now();
@@ -274,4 +346,124 @@ describe('DockerSandboxRunner live security integration tests', () => {
     expect(wallElapsedMs).toBeLessThan(3_500);
     expect(await listContainersByRunId(runId)).toBe('');
   }, 10_000);
+
+  it('7. enforces zero effective capabilities (CapEff=0, NoNewPrivs=1) and matches host UID:GID on Linux while writing /output', async () => {
+    const runId = makeRunId('caps-uid');
+    const result = await runner.run({
+      runId,
+      networkMode: 'none',
+      timeoutMs: 15_000,
+      inputFiles: {
+        'probe.txt': 'ok',
+      },
+      outputFilePaths: ['status.json'],
+      command: [
+        'python3',
+        '-c',
+        [
+          'import json, os',
+          "status_lines = open('/proc/self/status', 'r', encoding='utf-8').read().splitlines()",
+          "status = dict(line.split(':', 1) for line in status_lines if ':' in line)",
+          "payload = {",
+          "  'uid': os.getuid(),",
+          "  'gid': os.getgid(),",
+          "  'input': open('/input/probe.txt', 'r', encoding='utf-8').read(),",
+          "  'capEff': status.get('CapEff', '').strip(),",
+          "  'capPrm': status.get('CapPrm', '').strip(),",
+          "  'noNewPrivs': status.get('NoNewPrivs', '').strip(),",
+          '}',
+          "open('/output/status.json', 'w', encoding='utf-8').write(json.dumps(payload))",
+        ].join('\n'),
+      ],
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.outputs['status.json']!) as {
+      uid: number;
+      gid: number;
+      input: string;
+      capEff: string;
+      capPrm: string;
+      noNewPrivs: string;
+    };
+    expect(parsed.input).toBe('ok');
+    expect(parsed.capEff).toBe('0000000000000000');
+    expect(parsed.capPrm).toBe('0000000000000000');
+    expect(parsed.noNewPrivs).toBe('1');
+    if (process.platform === 'linux' && typeof process.geteuid === 'function') {
+      expect(parsed.uid).toBe(process.geteuid());
+      if (typeof process.getegid === 'function') {
+        const tmpStat = await lstat(tmpdir());
+        const expectedGid = (tmpStat.mode & 0o2000) !== 0 ? tmpStat.gid : process.getegid();
+        expect(parsed.gid).toBe(expectedGid);
+      }
+    }
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 15_000);
+
+  it('8. terminates and cleans up quota-tracked runs when container chmods /output subdir unreadable on non-root Linux', async () => {
+    const runId = makeRunId('chmod-lock');
+    const startedAt = Date.now();
+    const isNonRootLinux =
+      process.platform === 'linux' &&
+      typeof process.geteuid === 'function' &&
+      process.geteuid() !== 0;
+
+    let caught: unknown;
+    let onBinaryOutputCalled = false;
+    try {
+      await runner.run({
+        runId,
+        networkMode: 'none',
+        timeoutMs: isNonRootLinux ? 10_000 : 2_000,
+        binaryOutputFilePaths: ['result.bin'],
+        maxTotalOutputBytes: 1024 * 1024,
+        onBinaryOutput: async () => {
+          onBinaryOutputCalled = true;
+        },
+        command: [
+          'python3',
+          '-c',
+          isNonRootLinux
+            ? [
+                'import os, time',
+                "os.makedirs('/output/locked/nested', exist_ok=True)",
+                "open('/output/locked/nested/payload.bin', 'wb').write(b'x' * 4096)",
+                "os.symlink('/etc/passwd', '/output/sym_outside')",
+                "os.symlink('/etc', '/output/sym_dir_outside')",
+                "os.chmod('/output/locked/nested', 0o000)",
+                "os.chmod('/output/locked', 0o000)",
+                'time.sleep(8)',
+              ].join('\n')
+            : [
+                'import os',
+                "os.makedirs('/output/locked/nested', exist_ok=True)",
+                "open('/output/locked/nested/payload.bin', 'wb').write(b'x' * 4096)",
+                "open('/output/result.bin', 'wb').write(b'ok')",
+              ].join('\n'),
+        ],
+      });
+    } catch (error: unknown) {
+      caught = error;
+    }
+
+    const wallElapsedMs = Date.now() - startedAt;
+    if (isNonRootLinux) {
+      expect(caught).toBeInstanceOf(OpcError);
+      expect((caught as OpcError).code).toBe('VALIDATION_ERROR');
+      expect((caught as OpcError).message).toContain('unreadable');
+      expect(onBinaryOutputCalled).toBe(false);
+      expect(wallElapsedMs).toBeLessThan(6_000);
+    } else {
+      expect(caught).toBeUndefined();
+      expect(onBinaryOutputCalled).toBe(true);
+    }
+
+    expect(await listContainersByRunId(runId)).toBe('');
+    const leftoverStaging = (await readdir(tmpdir())).filter((entry) =>
+      entry.startsWith(`opc-sbx-${runId}-`),
+    );
+    expect(leftoverStaging).toEqual([]);
+  }, 15_000);
 });

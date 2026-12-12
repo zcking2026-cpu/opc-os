@@ -34,6 +34,9 @@ import {
 export type WaitKind = 'EVENT' | 'TIMER';
 export type WaitRegistrationState = 'PENDING' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
 
+const UUID_STRING_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface RegisterWaitTxInput {
   readonly companyId: CompanyId;
   readonly taskId: TaskId;
@@ -304,14 +307,11 @@ export async function registerWaitInsideTx(
   const anchorRes = await client.query<RawWaitAnchorRow>(
     `SELECT id, company_id, task_id, run_id, step_id, lease_id, anchor_sequence
      FROM opc.wait_anchor
-     WHERE id = $1`,
-    [input.anchorId],
+     WHERE company_id = $1 AND id = $2`,
+    [input.companyId, input.anchorId],
   );
   const anchor = anchorRes.rows[0];
   if (anchor === undefined) {
-    throw new OpcError('VALIDATION_ERROR', 'Wait anchor not found', { anchorId: input.anchorId });
-  }
-  if (anchor.company_id !== input.companyId) {
     throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Wait anchor not found or access denied');
   }
   if (
@@ -424,7 +424,83 @@ export async function registerWaitInsideTx(
 
   if (input.waitKind === 'EVENT') {
     const matched = await findMatchingOutboxEventForWait(client, input.companyId, waitId);
+    let immediateMatchedEventId: string | null = null;
+    let shouldWakeImmediately = false;
+
     if (matched !== null) {
+      immediateMatchedEventId = matched.id;
+      shouldWakeImmediately = true;
+    } else if (
+      input.matchEventType === 'action.approved' &&
+      input.matchCorrelationKey !== null &&
+      UUID_STRING_PATTERN.test(input.matchCorrelationKey)
+    ) {
+      // Resolve approvals already revoked/cancelled or authorized between prepareAction and registerWait (B1 F-006).
+      const intentRow = (
+        await client.query<{ readonly status: string }>(
+          `SELECT status
+           FROM opc.action_intent
+           WHERE company_id = $1 AND id = $2`,
+          [input.companyId, input.matchCorrelationKey],
+        )
+      ).rows[0];
+      const latestApproval = (
+        await client.query<{ readonly status: string }>(
+          `SELECT status
+           FROM opc.approval
+           WHERE company_id = $1 AND action_intent_id = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [input.companyId, input.matchCorrelationKey],
+        )
+      ).rows[0];
+      const revokedOutboxEvent =
+        (
+          await client.query<RawMatchedOutboxRow>(
+            `SELECT id, stream_sequence
+             FROM opc.outbox_event
+             WHERE company_id = $1
+               AND event_type IN ('action.approval_revoked', 'action.cancelled')
+               AND correlation_key = $2
+               AND stream_sequence > $3
+             ORDER BY stream_sequence ASC
+             LIMIT 1`,
+            [input.companyId, input.matchCorrelationKey, input.anchorSequence.toString()],
+          )
+        ).rows[0] ?? null;
+
+      if (
+        intentRow?.status === 'CANCELLED' ||
+        intentRow?.status === 'FAILED' ||
+        latestApproval?.status === 'REVOKED' ||
+        latestApproval?.status === 'EXPIRED' ||
+        revokedOutboxEvent !== null
+      ) {
+        immediateMatchedEventId = revokedOutboxEvent?.id ?? null;
+        shouldWakeImmediately = true;
+      } else if (
+        intentRow?.status === 'AUTHORIZED' &&
+        latestApproval?.status === 'ACTIVE'
+      ) {
+        const approvedOutboxEvent =
+          (
+            await client.query<RawMatchedOutboxRow>(
+              `SELECT id, stream_sequence
+               FROM opc.outbox_event
+               WHERE company_id = $1
+                 AND event_type = 'action.approved'
+                 AND correlation_key = $2
+               ORDER BY stream_sequence DESC
+               LIMIT 1`,
+              [input.companyId, input.matchCorrelationKey],
+            )
+          ).rows[0] ?? null;
+        immediateMatchedEventId = approvedOutboxEvent?.id ?? null;
+        shouldWakeImmediately = true;
+      }
+    }
+
+    if (shouldWakeImmediately) {
       const woken = await consumeWaitAndWakeStep(client, {
         companyId: input.companyId,
         waitId,
@@ -432,7 +508,7 @@ export async function registerWaitInsideTx(
         runId: input.runId,
         currentStepStatus: 'WAITING',
         currentRunStatus: 'WAITING',
-        matchedEventId: matched.id,
+        matchedEventId: immediateMatchedEventId,
       });
       if (woken) {
         events.push({
@@ -446,7 +522,7 @@ export async function registerWaitInsideTx(
             stepId: input.stepId,
             runId: input.runId,
             waitKind: 'EVENT',
-            matchedEventId: matched.id,
+            matchedEventId: immediateMatchedEventId,
             wokenImmediately: true,
           },
         });
@@ -461,7 +537,7 @@ export async function registerWaitInsideTx(
           waitState: 'CONSUMED',
           stepStatus: 'READY_TO_RESUME',
           runStatus: 'CHECKPOINTED',
-          matchedEventId: matched.id,
+          matchedEventId: immediateMatchedEventId,
           wokenImmediately: true,
           events,
         };
@@ -509,6 +585,32 @@ export async function wakeDueWaits(
         wokenCount: 0,
         expiredCount: 0,
       };
+    }
+
+    const continuityRegRes = await client.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+    );
+    if (
+      continuityRegRes.rows[0]?.exists !== null &&
+      continuityRegRes.rows[0]?.exists !== undefined
+    ) {
+      const continuityTierRes = await client.query<{ readonly degradation_tier: string }>(
+        `SELECT degradation_tier
+         FROM opc.provider_continuity_plan
+         WHERE company_id = $1
+           AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+         LIMIT 1`,
+        [validCompanyId],
+      );
+      if (continuityTierRes.rows.length > 0) {
+        return {
+          companyId: validCompanyId,
+          woken: [],
+          expired: [],
+          wokenCount: 0,
+          expiredCount: 0,
+        };
+      }
     }
 
     const pendingRes = await client.query<RawPendingWaitRow>(

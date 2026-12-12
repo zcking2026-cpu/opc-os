@@ -1049,7 +1049,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           orgId: media.id,
           title: 'FT-11 Reorg Route Task',
           idempotencyKey: 's2-route-task',
-          steps: [{ stepKey: 'lint', title: 'Lint assets', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'lint',
+              title: 'Lint assets',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         },
       });
       expect(routeTaskRes.status).toBe(201);
@@ -1232,7 +1240,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           orgId: media.id,
           title: 'Two-Party Handoff Active Task',
           idempotencyKey: 's2-handoff-task',
-          steps: [{ stepKey: 'work', title: 'Execute handoff unit', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'work',
+              title: 'Execute handoff unit',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         },
       });
       expect(handoffTaskRes.status).toBe(201);
@@ -1420,7 +1436,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           orgId: toolingOrgId,
           title: 'Shared Upstream Producer Task',
           idempotencyKey: 's2-ft12-prod',
-          steps: [{ stepKey: 'produce', title: 'Produce shared artifact', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'produce',
+              title: 'Produce shared artifact',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         },
       });
       expect(prodRes.status).toBe(201);
@@ -1444,7 +1468,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           orgId: media.id,
           title: 'Consumer A Task',
           idempotencyKey: 's2-ft12-cons-a',
-          steps: [{ stepKey: 'consume-a', title: 'Consume A', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'consume-a',
+              title: 'Consume A',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         },
       });
       const consBRes = await httpJson<{ taskId: string }>(`${baseUrl}/api/tasks`, {
@@ -1454,7 +1486,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           orgId: finance.id,
           title: 'Consumer B Task',
           idempotencyKey: 's2-ft12-cons-b',
-          steps: [{ stepKey: 'consume-b', title: 'Consume B', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'consume-b',
+              title: 'Consume B',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         },
       });
       const consumerATaskId = toTaskId(consARes.json.taskId);

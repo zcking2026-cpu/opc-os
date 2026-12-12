@@ -1,0 +1,989 @@
+{
+  "generatedAtIso": "2026-12-08T13:17:17.696Z",
+  "mode": "baseline",
+  "axeSeriousOrCritical": [
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1440",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        "button[aria-label=\"账号菜单：Founder QA\"]"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1440",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "conversations",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "tasks",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".td-meta-item:nth-child(1) > .td-meta-label",
+        ".td-meta-item:nth-child(2) > .td-meta-label",
+        ".td-meta-sub",
+        ".td-meta-item:nth-child(3) > .td-meta-label",
+        ".td-meta-item:nth-child(4) > .td-meta-label",
+        ".td-narrative-item:nth-child(1) > .td-narrative-label",
+        ".td-narrative-item:nth-child(3) > .td-narrative-label",
+        ".td-clarification-head-left > .ds-badge.ds-badge--warning.ds-badge--sm",
+        ".td-clarification-head > .td-section-meta",
+        "article > .td-stage-block > .td-section-kicker"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1440",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".appr-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1440",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".settings-priority-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-agents",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "desktop-1440",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".btn-emerald"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-governance",
+      "viewportId": "desktop-1440",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1280",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        "button[aria-label=\"账号菜单：Founder QA\"]"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "desktop-1280",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "conversations",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "tasks",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".td-meta-item:nth-child(1) > .td-meta-label",
+        ".td-meta-item:nth-child(2) > .td-meta-label",
+        ".td-meta-sub",
+        ".td-meta-item:nth-child(3) > .td-meta-label",
+        ".td-meta-item:nth-child(4) > .td-meta-label",
+        ".td-narrative-item:nth-child(1) > .td-narrative-label",
+        ".td-narrative-item:nth-child(3) > .td-narrative-label",
+        ".td-clarification-head-left > .ds-badge.ds-badge--warning.ds-badge--sm",
+        ".td-clarification-head > .td-section-meta",
+        "article > .td-stage-block > .td-section-kicker"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1280",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".appr-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1280",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".settings-priority-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-agents",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "desktop-1280",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".btn-emerald"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-governance",
+      "viewportId": "desktop-1280",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "tablet-768",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        "button[aria-label=\"账号菜单：Founder QA\"]"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "tablet-768",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "conversations",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "tasks",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".td-meta-item:nth-child(1) > .td-meta-label",
+        ".td-meta-item:nth-child(2) > .td-meta-label",
+        ".td-meta-sub",
+        ".td-meta-item:nth-child(3) > .td-meta-label",
+        ".td-meta-item:nth-child(4) > .td-meta-label",
+        ".td-narrative-item:nth-child(1) > .td-narrative-label",
+        ".td-narrative-item:nth-child(3) > .td-narrative-label",
+        ".td-clarification-head-left > .ds-badge.ds-badge--warning.ds-badge--sm",
+        ".td-clarification-head > .td-section-meta",
+        "article > .td-stage-block > .td-section-kicker"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "tablet-768",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".appr-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "tablet-768",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".settings-priority-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-agents",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "tablet-768",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".btn-emerald"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "tablet-768",
+      "ruleId": "scrollable-region-focusable",
+      "impact": "serious",
+      "help": "Scrollable region must have keyboard access",
+      "selectors": [
+        ".ds-table-scroll"
+      ]
+    },
+    {
+      "routeId": "ops-governance",
+      "viewportId": "tablet-768",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        "button[aria-label=\"账号菜单：Founder QA\"]"
+      ]
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "conversations",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "tasks",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".td-meta-item:nth-child(1) > .td-meta-label",
+        ".td-meta-item:nth-child(2) > .td-meta-label",
+        ".td-meta-sub",
+        ".td-meta-item:nth-child(3) > .td-meta-label",
+        ".td-meta-item:nth-child(4) > .td-meta-label",
+        ".td-narrative-item:nth-child(1) > .td-narrative-label",
+        ".td-narrative-item:nth-child(3) > .td-narrative-label",
+        ".td-clarification-head-left > .ds-badge.ds-badge--warning.ds-badge--sm",
+        ".td-clarification-head > .td-section-meta",
+        "article > .td-stage-block > .td-section-kicker"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "task-detail",
+      "viewportId": "mobile-390",
+      "ruleId": "label",
+      "impact": "critical",
+      "help": "Form elements must have labels",
+      "selectors": [
+        "input"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".appr-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "mobile-390",
+      "ruleId": "aria-prohibited-attr",
+      "impact": "serious",
+      "help": "Elements must only use permitted ARIA attributes",
+      "selectors": [
+        ".ds-deliverable-icon"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".ds-deliverable-version"
+      ]
+    },
+    {
+      "routeId": "deliverables",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".settings-priority-title-row > .ds-badge--warning.ds-badge.ds-badge--sm"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-agents",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "mobile-390",
+      "ruleId": "color-contrast",
+      "impact": "serious",
+      "help": "Elements must meet minimum color contrast ratio thresholds",
+      "selectors": [
+        ".btn-emerald"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "viewportId": "mobile-390",
+      "ruleId": "scrollable-region-focusable",
+      "impact": "serious",
+      "help": "Scrollable region must have keyboard access",
+      "selectors": [
+        ".ds-table-scroll"
+      ]
+    },
+    {
+      "routeId": "ops-governance",
+      "viewportId": "mobile-390",
+      "ruleId": "label-content-name-mismatch",
+      "impact": "serious",
+      "help": "Elements must have their visible text as part of their accessible name",
+      "selectors": [
+        ".ds-dropdown-trigger"
+      ]
+    }
+  ],
+  "overflowFindings": [],
+  "touchTargetFindings": [
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "label": "打开导航菜单",
+      "width": 34,
+      "height": 34
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "label": "刷新工作区状态",
+      "width": 46,
+      "height": 30
+    },
+    {
+      "routeId": "home",
+      "viewportId": "mobile-390",
+      "label": "账号菜单：Founder QA",
+      "width": 82,
+      "height": 34
+    }
+  ],
+  "workspaceJargonFindings": [
+    {
+      "routeId": "task-detail",
+      "viewportId": "desktop-1440",
+      "matches": [
+        "9c0b24e3-ad91-422a-99b2-61200ba046e8"
+      ]
+    },
+    {
+      "routeId": "approvals",
+      "viewportId": "desktop-1440",
+      "matches": [
+        "f789d1ed-127d-4ed0-bc48-7b631a3cd72d"
+      ]
+    },
+    {
+      "routeId": "settings",
+      "viewportId": "desktop-1440",
+      "matches": [
+        "c910d34d-2020-47bf-afa3-26e08429dc1a",
+        "d5d41a90-6ab4-4c67-8d3f-9be570c847c2"
+      ]
+    }
+  ],
+  "mixedLanguageOpsRoutes": [
+    {
+      "routeId": "ops-agents",
+      "englishHeadingOrNavMatches": [
+        "Agent & Organization",
+        "Capabilities & MCP",
+        "Governance & Security",
+        "Create Department",
+        "AI Operations"
+      ]
+    },
+    {
+      "routeId": "ops-capabilities",
+      "englishHeadingOrNavMatches": [
+        "Agent & Organization",
+        "Capabilities & MCP",
+        "Governance & Security",
+        "AI Operations"
+      ]
+    },
+    {
+      "routeId": "ops-models",
+      "englishHeadingOrNavMatches": [
+        "Agent & Organization",
+        "Capabilities & MCP",
+        "Governance & Security",
+        "AI Operations"
+      ]
+    },
+    {
+      "routeId": "ops-governance",
+      "englishHeadingOrNavMatches": [
+        "Agent & Organization",
+        "Capabilities & MCP",
+        "Governance & Security",
+        "AI Operations"
+      ]
+    }
+  ]
+}

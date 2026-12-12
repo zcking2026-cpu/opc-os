@@ -1,0 +1,297 @@
+{
+  "suiteStatus": "PASSED",
+  "mode": "live-multimodal",
+  "requestedGoals": [
+    "A"
+  ],
+  "invocationMaxBudgetMicroUsd": "5000000",
+  "totalSpendMicroUsd": "964364",
+  "remainingBudgetMicroUsd": "4035636",
+  "haltedReason": null,
+  "tokenLeakedAny": false,
+  "goalOutcomes": [
+    {
+      "goalId": "A",
+      "title": "从自然语言交办新任务到查看交付成果",
+      "status": "passed",
+      "spendMicroUsd": "964364",
+      "findingsCount": 4,
+      "visitedPages": [
+        "#/home",
+        "#/conversations/8d88f9d5-dce1-46f2-a04c-b9f99a8ffdd0",
+        "#/conversations/5284d0d4-a70c-4e6e-8a0a-b46d128b808c",
+        "#/tasks/ccc1358b-61e9-49bc-8866-9bc9a3ffd766",
+        "#/deliverables"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "ui_created_task_progressed",
+            "passed": true,
+            "detail": "Found UI-created task \"AI 竞品深度调研\" (ccc1358b-61e9-49bc-8866-9bc9a3ffd766) in status VERIFYING"
+          },
+          {
+            "name": "persisted_artifact_verified",
+            "passed": true,
+            "detail": "Verified artifact bytes via LocalArtifactStore (8 distinctive lines, sample: \"AI 竞品深度调研报告\")"
+          },
+          {
+            "name": "bound_ui_deliverable_evidence",
+            "passed": true,
+            "detail": "Verified bound UI snapshot on #/tasks/ccc1358b-61e9-49bc-8866-9bc9a3ffd766 contains task title and persisted artifact content"
+          }
+        ],
+        "failureReasons": []
+      }
+    }
+  ],
+  "routeCoverage": {
+    "totalNamedRoutes": 16,
+    "coveredRoutes": [
+      "home",
+      "conversations",
+      "conversation-thread",
+      "task-detail"
+    ],
+    "missingRoutes": [
+      "tasks",
+      "approvals",
+      "deliverables",
+      "settings",
+      "ops-agents",
+      "ops-capabilities",
+      "ops-models",
+      "ops-memory",
+      "ops-execution",
+      "ops-governance",
+      "ops-evolution",
+      "ops-system"
+    ],
+    "perRouteEvidence": {
+      "home": {
+        "routeId": "home",
+        "canonicalRoute": "#/home",
+        "displayName": "工作台首页",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/home",
+        "sampleScreenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:1"
+      },
+      "conversations": {
+        "routeId": "conversations",
+        "canonicalRoute": "#/conversations",
+        "displayName": "AI 总台对话工作区",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/conversations/8d88f9d5-dce1-46f2-a04c-b9f99a8ffdd0",
+        "sampleScreenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:5"
+      },
+      "conversation-thread": {
+        "routeId": "conversation-thread",
+        "canonicalRoute": "#/conversations/:threadId",
+        "displayName": "任务/会话对话线程",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/conversations/8d88f9d5-dce1-46f2-a04c-b9f99a8ffdd0",
+        "sampleScreenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:5"
+      },
+      "tasks": {
+        "routeId": "tasks",
+        "canonicalRoute": "#/tasks",
+        "displayName": "我的任务列表",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "task-detail": {
+        "routeId": "task-detail",
+        "canonicalRoute": "#/tasks/:id",
+        "displayName": "任务详情与进展时间线",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/tasks/ccc1358b-61e9-49bc-8866-9bc9a3ffd766",
+        "sampleScreenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:14"
+      },
+      "approvals": {
+        "routeId": "approvals",
+        "canonicalRoute": "#/approvals",
+        "displayName": "待我审批中心",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "deliverables": {
+        "routeId": "deliverables",
+        "canonicalRoute": "#/deliverables",
+        "displayName": "交付中心",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "settings": {
+        "routeId": "settings",
+        "canonicalRoute": "#/settings",
+        "displayName": "系统设置",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-agents": {
+        "routeId": "ops-agents",
+        "canonicalRoute": "#/ops/agents",
+        "displayName": "运维：智能体与组织架构",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-capabilities": {
+        "routeId": "ops-capabilities",
+        "canonicalRoute": "#/ops/capabilities",
+        "displayName": "运维：能力注册表与外部 MCP",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-models": {
+        "routeId": "ops-models",
+        "canonicalRoute": "#/ops/models",
+        "displayName": "运维：模型与智能路由",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-memory": {
+        "routeId": "ops-memory",
+        "canonicalRoute": "#/ops/memory",
+        "displayName": "运维：记忆与知识库",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-execution": {
+        "routeId": "ops-execution",
+        "canonicalRoute": "#/ops/execution",
+        "displayName": "运维：执行与运行时",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-governance": {
+        "routeId": "ops-governance",
+        "canonicalRoute": "#/ops/governance",
+        "displayName": "运维：治理与安全控制",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-evolution": {
+        "routeId": "ops-evolution",
+        "canonicalRoute": "#/ops/evolution",
+        "displayName": "运维：演进实验室",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-system": {
+        "routeId": "ops-system",
+        "canonicalRoute": "#/ops/system",
+        "displayName": "运维：系统可靠与运营",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      }
+    }
+  },
+  "findings": [
+    {
+      "id": "F01",
+      "page": "#/conversations/5284d0d4-a70c-4e6e-8a0a-b46d128b808c",
+      "viewport": "1440x900",
+      "criterion": "任务闭环连贯性与下一步行动引导",
+      "severity": "P2",
+      "summary": "任务已待验收，对话仍突出显示启动操作。",
+      "userAction": "确认启动方案，等待产物生成后查看任务对话。",
+      "expectedBehavior": "已启动的方案应标明已确认，当前主要操作应引导用户核对交付。",
+      "actualBehavior": "标题和右栏均显示「等待验收」，右栏也提示核对交付，中央方案卡仍标为「可编辑确认」，并显示蓝色「确认并启动任务」按钮。",
+      "evidenceCallIds": [
+        "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:11"
+      ],
+      "screenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:11",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-qa-screenshots/qa-shot-03-tool_db668183-4d03-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "F02",
+      "page": "#/tasks/ccc1358b-61e9-49bc-8866-9bc9a3ffd766",
+      "viewport": "1440x900",
+      "criterion": "状态反馈准确性与实时同步清晰度",
+      "severity": "P2",
+      "summary": "成果已产出，执行进度仍显示 0%。",
+      "userAction": "在任务转为「等待验收」后打开任务详情。",
+      "expectedBehavior": "进度区应让用户一眼区分已经产出的执行阶段和已经通过的验收阶段。",
+      "actualBehavior": "任务状态说明写着「成果已产出」，同一概况卡的「执行进度」显示「已完成 0 / 1 个执行阶段 · 1 个待验收」和「0%」。下方「已完成」卡片说明暂无已验收通过的步骤。",
+      "evidenceCallIds": [
+        "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:13",
+        "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:14"
+      ],
+      "screenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:14",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-qa-screenshots/qa-shot-04-tool_db668183-4d03-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "F03",
+      "page": "#/conversations/5284d0d4-a70c-4e6e-8a0a-b46d128b808c",
+      "viewport": "1440x900",
+      "criterion": "交互控件可达性、防溢出与防裁切",
+      "severity": "P3",
+      "summary": "对话右栏的验收区在当前视口底部只露出一部分。",
+      "userAction": "在任务对话中查看已展开的待验收正文。",
+      "expectedBehavior": "用户应能从预览区域清楚识别如何继续阅读正文并作出验收决定。",
+      "actualBehavior": "右栏正文只显示到竞品 C 的部分文字。下方可见验收意见标签和输入框顶部，验收操作按钮未出现在当前截图范围内。",
+      "evidenceCallIds": [
+        "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:11"
+      ],
+      "screenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:11",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-qa-screenshots/qa-shot-03-tool_db668183-4d03-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "F04",
+      "page": "#/tasks/ccc1358b-61e9-49bc-8866-9bc9a3ffd766",
+      "viewport": "1440x900",
+      "criterion": "业务语言友好度",
+      "severity": "P3",
+      "summary": "任务概况以「P0」显示优先级，卡片未解释其含义。",
+      "userAction": "打开任务详情并阅读概况中的优先级卡片。",
+      "expectedBehavior": "优先级应以业务负责人可以直接理解的名称呈现。",
+      "actualBehavior": "「优先级」卡片的值仅为「P0」，卡片内无中文等级或说明。",
+      "evidenceCallIds": [
+        "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:14"
+      ],
+      "screenshotCallId": "tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:14",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-qa-screenshots/qa-shot-04-tool_db668183-4d03-4.png",
+      "goalId": "A"
+    }
+  ]
+}
