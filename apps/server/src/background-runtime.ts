@@ -139,6 +139,7 @@ import {
   type CompanyId,
   type LeaseId,
   type MicroUsd,
+  type OpcErrorCode,
   type PrincipalId,
   type RunId,
   type StepId,
@@ -1893,6 +1894,7 @@ export function createKernelRuntimePort(deps: {
         latestApprovalStatus: r.latestApprovalStatus ?? null,
         attempts: r.attempts.map((a) => ({
           dispatchAttemptId: a.dispatchAttemptId,
+          attemptNo: a.attemptNo,
           status: a.status,
           leaseId: a.leaseId,
           approvalId: a.approvalId,
@@ -1913,6 +1915,7 @@ export function createKernelRuntimePort(deps: {
       return {
         actionIntentId: res.result.actionIntentId,
         dispatchAttemptId: res.result.dispatchAttemptId,
+        attemptNo: res.result.attemptNo,
         approvalStatus: res.result.approvalStatus,
         intentStatus: res.result.intentStatus,
         replayed: res.replayed,
@@ -2208,6 +2211,7 @@ function compareIntraCompanyScanOrder(
 
 type ReadyStepDispatchOutcome =
   | 'executed'
+  | 'setup_parked'
   | 'preflight_rejected'
   | 'conflict_cas'
   | 'already_active';
@@ -3478,6 +3482,11 @@ export class OpcServerBackgroundRuntime {
         }
         try {
           const wakeRes = await wakeDueWaits(this.#pool, toCompanyId(row.company_id));
+          for (const wokenWait of wakeRes.woken) {
+            this.#preflightDeferredUntilMs.delete(wokenWait.stepId);
+            this.#scanCycleDeferredStepIds.delete(wokenWait.stepId);
+            this.#scanCyclePendingReconsiderStepIds.delete(wokenWait.stepId);
+          }
           wokenWaits += wakeRes.wokenCount;
           expiredWaits += wakeRes.expiredCount;
         } catch (err: unknown) {
@@ -4665,12 +4674,14 @@ export class OpcServerBackgroundRuntime {
                   stepCounters,
                   errors,
                 );
-                if (outcome === 'executed') {
+                if (outcome === 'executed' || outcome === 'setup_parked') {
                   this.#preflightDeferredUntilMs.delete(candidate.step_id);
                   this.#scanCycleDeferredStepIds.delete(candidate.step_id);
                   this.#scanCyclePendingReconsiderStepIds.delete(candidate.step_id);
                   activeScanCycleDeferredStepIds.delete(candidate.step_id);
-                  executedSteps += 1;
+                  if (outcome === 'executed') {
+                    executedSteps += 1;
+                  }
                 } else if (
                   outcome === 'preflight_rejected' &&
                   !this.#activeStepIds.has(candidate.step_id)
@@ -5957,11 +5968,12 @@ export class OpcServerBackgroundRuntime {
     };
 
     let setupClaimParkedOrSuperseded = false;
-    const parkActiveSetupClaimIfNeeded = async (): Promise<boolean> => {
+    const parkActiveSetupClaimIfNeeded = async (setupErr?: unknown): Promise<boolean> => {
       await stopSetupHeartbeat();
       if (executionHandoffCompleted || activeSetupClaim === null) {
         return setupClaimParkedOrSuperseded;
       }
+      const isRetryable = isRetryablePreHandoffSetupError(setupErr);
       const claimToPark = activeSetupClaim;
       activeSetupClaim = null;
       pendingPreClaim = null;
@@ -5975,20 +5987,38 @@ export class OpcServerBackgroundRuntime {
 
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         try {
-          await baseKernelPort.registerWait({
-            companyId: cid,
-            actorPrincipalId: workerPrincipalId,
-            taskId: claimToPark.taskId,
-            stepId: claimToPark.stepId,
-            runId: claimToPark.runId,
-            leaseId: claimToPark.leaseId,
-            fencingEpoch: claimToPark.fencingEpoch,
-            idempotencyKey: parkIdempotencyKey,
-            anchorId: claimToPark.anchorId,
-            anchorSequence: claimToPark.anchorSequence,
-            waitKind: 'TIMER',
-            deadlineAtIso: parkDeadlineIso,
-          });
+          await baseKernelPort.registerWait(
+            isRetryable
+              ? {
+                  companyId: cid,
+                  actorPrincipalId: workerPrincipalId,
+                  taskId: claimToPark.taskId,
+                  stepId: claimToPark.stepId,
+                  runId: claimToPark.runId,
+                  leaseId: claimToPark.leaseId,
+                  fencingEpoch: claimToPark.fencingEpoch,
+                  idempotencyKey: parkIdempotencyKey,
+                  anchorId: claimToPark.anchorId,
+                  anchorSequence: claimToPark.anchorSequence,
+                  waitKind: 'TIMER',
+                  deadlineAtIso: parkDeadlineIso,
+                }
+              : {
+                  companyId: cid,
+                  actorPrincipalId: workerPrincipalId,
+                  taskId: claimToPark.taskId,
+                  stepId: claimToPark.stepId,
+                  runId: claimToPark.runId,
+                  leaseId: claimToPark.leaseId,
+                  fencingEpoch: claimToPark.fencingEpoch,
+                  idempotencyKey: parkIdempotencyKey,
+                  anchorId: claimToPark.anchorId,
+                  anchorSequence: claimToPark.anchorSequence,
+                  waitKind: 'EVENT',
+                  matchEventType: 'task.resumed',
+                  matchCorrelationKey: claimToPark.taskId,
+                },
+          );
           parkedOrSuperseded = true;
           lastParkError = null;
           break;
@@ -6008,8 +6038,8 @@ export class OpcServerBackgroundRuntime {
         }
       }
 
-      let shouldTryExpiredGovernancePark = hitFencingStale;
-      if (!parkedOrSuperseded && !shouldTryExpiredGovernancePark && hitForbidden) {
+      let shouldTryExpiredGovernancePark = isRetryable && hitFencingStale;
+      if (isRetryable && !parkedOrSuperseded && !shouldTryExpiredGovernancePark && hitForbidden) {
         const leaseExpiryRes = await this.#pool
           .query<{ readonly is_expired: boolean }>(
             `SELECT (expires_at <= clock_timestamp()) AS is_expired
@@ -6113,6 +6143,7 @@ export class OpcServerBackgroundRuntime {
     }, setupHeartbeatIntervalMs);
     setupHeartbeatTimer.unref();
 
+    let capturedPreHandoffError: unknown = undefined;
     try {
       // Reserve exact execution allowance ONLY on the single winning claim holder BEFORE running AgentHarness,
       // strictly lease-fenced to preClaimed.leaseId & preClaimed.fencingEpoch so a stalled pre-claim can never hold duplicate budget.
@@ -6215,7 +6246,8 @@ export class OpcServerBackgroundRuntime {
             minQualityScore: 70,
             remainingBudgetMicroUsd: freshReservationMicroUsd,
           });
-        } catch {
+        } catch (profileErr: unknown) {
+          capturedPreHandoffError = profileErr;
           const diagRes = await this.#recordBlockedDiagnostic(
             hasDiagnosticTable,
             hasOrchColumns,
@@ -6232,7 +6264,7 @@ export class OpcServerBackgroundRuntime {
               selectionReason: executorSelection.selectionReason,
               blockedCode: 'NO_FEASIBLE_PROFILE',
               blockedNextAction:
-                '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置。',
+                '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置，修复后可通过暂停再恢复任务（Pause → Resume）重试该步骤。',
               strategy: strategyMeta,
               sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
               postClaimLeaseGuard: {
@@ -6242,6 +6274,10 @@ export class OpcServerBackgroundRuntime {
             },
             stepCounters,
           );
+          const parked = await parkActiveSetupClaimIfNeeded(profileErr);
+          if (parked) {
+            return 'setup_parked';
+          }
           return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
         }
       } else {
@@ -6613,11 +6649,16 @@ export class OpcServerBackgroundRuntime {
           },
         });
       } catch (execErr: unknown) {
+        capturedPreHandoffError = execErr;
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
           return 'conflict_cas';
         }
-        if (!executionHandoffCompleted && activeSetupClaim !== null) {
-          const parkedOrSuperseded = await parkActiveSetupClaimIfNeeded();
+        if (
+          !executionHandoffCompleted &&
+          activeSetupClaim !== null &&
+          isRetryablePreHandoffSetupError(execErr)
+        ) {
+          const parkedOrSuperseded = await parkActiveSetupClaimIfNeeded(execErr);
           if (parkedOrSuperseded) {
             throw execErr;
           }
@@ -6632,7 +6673,12 @@ export class OpcServerBackgroundRuntime {
           }
         }
         const errMessage = execErr instanceof Error ? execErr.message : String(execErr);
-        const errCode = execErr instanceof OpcError ? execErr.code : 'EXECUTION_FAILED';
+        const errCode =
+          execErr instanceof OpcError
+            ? execErr.code === 'VALIDATION_ERROR' && execErr.message === 'NO_FEASIBLE_PROFILE'
+              ? 'NO_FEASIBLE_PROFILE'
+              : execErr.code
+            : 'EXECUTION_FAILED';
         await this.#recordExecutionExperienceBestEffort({
           companyId: cid,
           candidate,
@@ -6658,7 +6704,12 @@ export class OpcServerBackgroundRuntime {
             executorManifestVersionId: selectedWorker.manifest_version_id,
             selectionReason: executorSelection.selectionReason,
             blockedCode: errCode,
-            blockedNextAction: `步骤执行出错（${errCode}）：${errMessage.slice(0, 240)}`,
+            blockedNextAction:
+              !executionHandoffCompleted &&
+              activeSetupClaim !== null &&
+              !isRetryablePreHandoffSetupError(execErr)
+                ? `步骤执行前置检查失败（${errCode}）：${errMessage.slice(0, 200)}（修复配置后可通过暂停再恢复任务 Pause → Resume 重试）`
+                : `步骤执行出错（${errCode}）：${errMessage.slice(0, 240)}`,
             strategy: strategyMeta,
             sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
             limitations: [`执行异常中断：${errMessage.slice(0, 240)}`],
@@ -6688,6 +6739,9 @@ export class OpcServerBackgroundRuntime {
           reason: `step_execution_error:${errCode}`,
           stepCounters,
         });
+        if (!executionHandoffCompleted && activeSetupClaim !== null) {
+          await parkActiveSetupClaimIfNeeded(execErr);
+        }
         throw execErr;
       }
 
@@ -7034,11 +7088,58 @@ export class OpcServerBackgroundRuntime {
       }
 
       return 'executed';
+    } catch (outerErr: unknown) {
+      capturedPreHandoffError = outerErr;
+      if (
+        !executionHandoffCompleted &&
+        activeSetupClaim !== null &&
+        !isRetryablePreHandoffSetupError(outerErr)
+      ) {
+        const errMessage = outerErr instanceof Error ? outerErr.message : String(outerErr);
+        const errCode =
+          outerErr instanceof OpcError
+            ? outerErr.code === 'VALIDATION_ERROR' && outerErr.message === 'NO_FEASIBLE_PROFILE'
+              ? 'NO_FEASIBLE_PROFILE'
+              : outerErr.code
+            : 'EXECUTION_FAILED';
+        await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            runId: claimedRunId,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: errCode,
+            blockedNextAction: `步骤执行前置检查失败（${errCode}）：${errMessage.slice(0, 240)}（修复配置后可通过暂停再恢复任务 Pause → Resume 重试）`,
+            strategy: strategyMeta,
+            sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
+            limitations: [`执行前置阶段异常中断：${errMessage.slice(0, 240)}`],
+            ...(claimedContext !== null
+              ? {
+                  postClaimLeaseGuard: {
+                    leaseId: claimedContext.leaseId,
+                    fencingEpoch: claimedContext.fencingEpoch,
+                  },
+                }
+              : {}),
+          },
+          stepCounters,
+        ).catch(() => undefined);
+      }
+      throw outerErr;
     } finally {
       // Never strand a pre-claimed step in RUNNING if reserveBudget, post-claim setup, or AgentHarness
-      // initialization failed/returned early before onBeforeExecutionHandoff committed:
-      // park cleanly via TIMER wait (or parkExpiredSetupClaim if lease expired) so peer wakes & resumes it.
-      await parkActiveSetupClaimIfNeeded();
+      // initialization failed before onBeforeExecutionHandoff committed:
+      // - Retryable/contention/lease-loss errors park via 5s TIMER wait (or parkExpiredSetupClaim if lease expired)
+      // - Deterministic errors park via non-spinning EVENT wait after recording blocked diagnostic so lease releases cleanly.
+      await parkActiveSetupClaimIfNeeded(capturedPreHandoffError);
       if (
         activeReservationId !== null &&
         remainingHeldOnReservation > 0n &&
@@ -12503,4 +12604,139 @@ export class OpcServerBackgroundRuntime {
 
     return profiles;
   }
+}
+
+const RETRYABLE_PRE_HANDOFF_OPC_ERROR_CODES: ReadonlySet<OpcErrorCode> = new Set<OpcErrorCode>([
+  'CONFLICT_CAS',
+  'RESOURCE_BUSY',
+  'FENCING_EPOCH_STALE',
+  'UNKNOWN_EXTERNAL_EFFECT',
+  'BUDGET_EXCEEDED',
+  'QUOTA_EXCEEDED',
+]);
+
+const DETERMINISTIC_PRE_HANDOFF_STRING_CODES: ReadonlySet<string> = new Set<string>([
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'NOT_FOUND',
+  'NOT_FOUND_OR_FORBIDDEN',
+  'SEPARATION_OF_DUTIES_VIOLATION',
+  'INVALID_STATE_TRANSITION',
+  'IDEMPOTENCY_CONFLICT',
+  'COMPANY_STOPPED',
+  'VALIDATION_ERROR',
+  'NO_FEASIBLE_PROFILE',
+  'POLICY_DENIED',
+  'POLICY_VIOLATION',
+  'CAPABILITY_DENIED',
+  'ERR_INVALID_ARG_TYPE',
+  'ERR_INVALID_URL',
+  '22P02',
+  '23502',
+  '23503',
+  '23505',
+  '23514',
+  '42P01',
+  '42703',
+]);
+
+const DETERMINISTIC_PRE_HANDOFF_ERROR_NAMES: ReadonlySet<string> = new Set<string>([
+  'TypeError',
+  'SyntaxError',
+  'RangeError',
+  'ReferenceError',
+  'URIError',
+  'EvalError',
+  'ZodError',
+]);
+
+const RETRYABLE_INFRA_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  '40001',
+  '40P01',
+  '53300',
+  '55P03',
+  '57014',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08000',
+  '08003',
+  '08006',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+function hasRetryableInfraCode(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const maybeCode = (value as { readonly code?: unknown }).code;
+  return typeof maybeCode === 'string' && RETRYABLE_INFRA_ERROR_CODES.has(maybeCode.trim());
+}
+
+/**
+ * Classifies whether a pre-handoff setup error represents a transient infrastructure,
+ * concurrency, or lease-loss failure eligible for `TIMER` setup-claim parking rather than
+ * a deterministic configuration, policy, budget, or validation error.
+ */
+export function isRetryablePreHandoffSetupError(error: unknown): boolean {
+  if (error === null || error === undefined) {
+    return false;
+  }
+  if (error instanceof OpcError) {
+    return RETRYABLE_PRE_HANDOFF_OPC_ERROR_CODES.has(error.code);
+  }
+  if (error instanceof Error) {
+    if (error.name === 'TypeError') {
+      const cause = (error as { readonly cause?: unknown }).cause;
+      return hasRetryableInfraCode(cause);
+    }
+    if (DETERMINISTIC_PRE_HANDOFF_ERROR_NAMES.has(error.name)) {
+      return false;
+    }
+    const maybeCode = (error as { readonly code?: unknown }).code;
+    if (typeof maybeCode === 'string') {
+      const trimmedCode = maybeCode.trim();
+      if (RETRYABLE_PRE_HANDOFF_OPC_ERROR_CODES.has(trimmedCode as OpcErrorCode)) {
+        return true;
+      }
+      if (RETRYABLE_INFRA_ERROR_CODES.has(trimmedCode)) {
+        return true;
+      }
+      if (DETERMINISTIC_PRE_HANDOFF_STRING_CODES.has(trimmedCode)) {
+        return false;
+      }
+    }
+    if (/\bNO_FEASIBLE_PROFILE\b/.test(error.message)) {
+      return false;
+    }
+    return true;
+  }
+  if (typeof error === 'object') {
+    const maybeCode = (error as { readonly code?: unknown }).code;
+    if (typeof maybeCode === 'string') {
+      const trimmedCode = maybeCode.trim();
+      if (RETRYABLE_PRE_HANDOFF_OPC_ERROR_CODES.has(trimmedCode as OpcErrorCode)) {
+        return true;
+      }
+      if (RETRYABLE_INFRA_ERROR_CODES.has(trimmedCode)) {
+        return true;
+      }
+      if (DETERMINISTIC_PRE_HANDOFF_STRING_CODES.has(trimmedCode)) {
+        return false;
+      }
+    }
+  }
+  return false;
 }

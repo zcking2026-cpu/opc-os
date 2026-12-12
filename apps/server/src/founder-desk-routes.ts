@@ -2883,6 +2883,81 @@ export async function checkPrincipalFounderDeskGrants(
   };
 }
 
+async function authorizeFounderDeskClarificationPreflight(params: {
+  readonly bus: CommandBus;
+  readonly companyId: CompanyId;
+  readonly principalId: PrincipalId;
+  readonly view: string;
+  readonly clarificationId: string;
+  readonly requestId: string;
+  readonly threadId?: string;
+  readonly humanOnlyMessage: string;
+}): Promise<void> {
+  await params.bus.preflightAuthorizeAndCheckReceipt<void>({
+    command: 'QueryAuthorizedView',
+    companyId: params.companyId,
+    actorPrincipalId: params.principalId,
+    skipReceiptCheck: true,
+    deniedAuditTarget: {
+      targetType: 'clarification_request',
+      targetId: params.clarificationId,
+      metadata: {
+        route: 'POST /api/founder-desk/chat',
+        requestId: params.requestId,
+      },
+    },
+    payload: {
+      view: params.view,
+      ...(params.threadId !== undefined ? { threadId: params.threadId } : {}),
+      ...(params.view === 'FounderDeskDirectClarificationAnswer'
+        ? { clarificationId: params.clarificationId }
+        : { answerClarificationId: params.clarificationId }),
+      requestId: params.requestId,
+    },
+    resolveAuthContext: async (tx) => {
+      const clarRow = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.clarification_request WHERE id = $1',
+          [params.clarificationId],
+        )
+      ).rows[0];
+      if (clarRow === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Clarification request not found or access denied',
+        );
+      }
+      return {
+        resource: {
+          companyId: companyId(clarRow.company_id),
+        },
+      };
+    },
+    preflightCheck: async (tx) => {
+      if (tx.actor.kind !== 'human' || !tx.actor.active) {
+        throw new OpcError('FORBIDDEN', params.humanOnlyMessage);
+      }
+      const grants = await checkPrincipalFounderDeskGrants(
+        tx.client,
+        tx.companyId,
+        params.principalId,
+      );
+      if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Founder Desk chat requires active view.query and task.create grants',
+        );
+      }
+      if (!hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs)) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Answering clarification requests requires an active task.transition grant',
+        );
+      }
+    },
+  });
+}
+
 async function checkContinuityBlockedInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
@@ -5845,38 +5920,57 @@ async function filterAndProjectDiagnosticSourcesInTx(
       throw new OpcError('VALIDATION_ERROR', 'Last chat message must have role "user"');
     }
 
-    await bus.execute<{ readonly ok: true }>({
-      command: 'QueryAuthorizedView',
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      payload: {
+    if (body.answerClarificationId !== undefined) {
+      await authorizeFounderDeskClarificationPreflight({
+        bus,
+        companyId: auth.companyId,
+        principalId: auth.principalId,
         view: body.threadId !== undefined ? 'FounderDeskThreadChatAuth' : 'FounderDeskChatAuth',
-        ...(body.threadId !== undefined ? { threadId: body.threadId } : {}),
+        clarificationId: body.answerClarificationId,
         requestId: body.requestId,
-      },
-      handler: async (tx) => {
-        const grants = await checkPrincipalFounderDeskGrants(
-          tx.client,
-          tx.companyId,
-          auth.principalId,
-        );
-        if (!grants.hasViewQuery || !grants.hasTaskCreate) {
-          throw new OpcError(
-            'FORBIDDEN',
-            'Founder Desk chat requires active view.query and task.create grants',
+        ...(body.threadId !== undefined ? { threadId: body.threadId } : {}),
+        humanOnlyMessage: 'Founder Desk chat is restricted to active human principals',
+      });
+    } else {
+      await bus.execute<{ readonly ok: true }>({
+        command: 'QueryAuthorizedView',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        payload: {
+          view: body.threadId !== undefined ? 'FounderDeskThreadChatAuth' : 'FounderDeskChatAuth',
+          ...(body.threadId !== undefined ? { threadId: body.threadId } : {}),
+          requestId: body.requestId,
+        },
+        handler: async (tx) => {
+          if (tx.actor.kind !== 'human' || !tx.actor.active) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Founder Desk chat is restricted to active human principals',
+            );
+          }
+          const grants = await checkPrincipalFounderDeskGrants(
+            tx.client,
+            tx.companyId,
+            auth.principalId,
           );
-        }
-        return {
-          result: { ok: true },
-          targetType: 'company',
-          targetId: tx.companyId,
-          auditSummary:
-            body.threadId !== undefined
-              ? 'Authorized Founder Desk threaded chat grants'
-              : 'Authorized Founder Desk chat grants',
-        };
-      },
-    });
+          if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Founder Desk chat requires active view.query and task.create grants',
+            );
+          }
+          return {
+            result: { ok: true },
+            targetType: 'company',
+            targetId: tx.companyId,
+            auditSummary:
+              body.threadId !== undefined
+                ? 'Authorized Founder Desk threaded chat grants'
+                : 'Authorized Founder Desk chat grants',
+          };
+        },
+      });
+    }
 
     let authorizedThread: AuthorizedThreadRecord | null = null;
     if (body.threadId !== undefined) {
@@ -6810,41 +6904,22 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
     try {
       if (body.answerClarificationId !== undefined) {
-        await bus.execute<{ readonly ok: true }>({
-          command: 'QueryAuthorizedView',
+        const targetClarificationId = body.answerClarificationId;
+        await authorizeFounderDeskClarificationPreflight({
+          bus,
           companyId: auth.companyId,
-          actorPrincipalId: auth.principalId,
-          payload: {
-            view: 'FounderDeskDirectClarificationAnswer',
-            clarificationId: body.answerClarificationId,
-            requestId: body.requestId,
-          },
-          handler: async (tx) => {
-            const grants = await checkPrincipalFounderDeskGrants(
-              tx.client,
-              tx.companyId,
-              auth.principalId,
-            );
-            if (!grants.hasViewQuery || !grants.hasTaskCreate) {
-              throw new OpcError(
-                'FORBIDDEN',
-                'Founder Desk chat requires active view.query and task.create grants',
-              );
-            }
-            return {
-              result: { ok: true },
-              targetType: 'company',
-              targetId: tx.companyId,
-              auditSummary: 'Authorized Founder Desk direct clarification answer',
-            };
-          },
+          principalId: auth.principalId,
+          view: 'FounderDeskDirectClarificationAnswer',
+          clarificationId: targetClarificationId,
+          requestId: body.requestId,
+          humanOnlyMessage: 'Only active human principals can answer clarification requests',
         });
 
         const clarRes = await answerClarificationRequest(bus, {
           companyId: auth.companyId,
           actorPrincipalId: auth.principalId,
           idempotencyKey: `chat-clar:${body.requestId}`,
-          clarificationId: body.answerClarificationId,
+          clarificationId: targetClarificationId,
           answerText: latestInputMessage.content,
           ...(requestedAttachmentIds.length > 0
             ? { answerAttachmentIds: requestedAttachmentIds }

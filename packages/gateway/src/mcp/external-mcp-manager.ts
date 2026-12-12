@@ -6,6 +6,11 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import { z } from 'zod';
 import type { FetchLike } from '../model/http-model-gateway.js';
+import {
+  DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  readBoundedResponseText,
+  validateMaxResponseBytes,
+} from '../http-response-bounds.js';
 import type { McpToolRiskTier } from '../ports/mcp-port.js';
 import { createAbortError, throwIfAborted } from '../testing/abort.js';
 import {
@@ -36,6 +41,7 @@ const MAX_RESULT_TEXT_BYTES = 32 * 1024;
 const MAX_STDERR_LINES = 50;
 const MAX_STDERR_BYTES = 8 * 1024;
 const MAX_ERROR_BODY_CHARS = 512;
+const MAX_ERROR_BODY_BYTES = 4_096;
 const MAX_LIST_TOOLS_PAGES = 20;
 const CLOSE_GRACE_MS = 250;
 const KILL_GRACE_MS = 1_000;
@@ -230,6 +236,7 @@ export interface HttpMcpTransportOptions {
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
   readonly fetchFn?: FetchLike;
 }
 
@@ -237,6 +244,7 @@ export interface ExternalMcpManagerOptions {
   readonly mcpGateway: ManagedMcpGateway;
   readonly browserProfilesBaseDir?: string;
   readonly fetchFn?: FetchLike;
+  readonly httpMaxResponseBytes?: number;
   readonly configStore?: ExternalMcpConfigStorePort;
   readonly onToolImageCapture?: (capture: ExternalMcpImageCapture) => void;
   readonly onToolImageCaptureError?: (diagnostic: ExternalMcpImageCaptureDiagnostic) => void;
@@ -254,6 +262,13 @@ export interface ResolvedExternalMcpReconnectTarget {
   readonly requiresRawStdio: boolean;
 }
 
+export interface ReconnectExternalMcpResupplyOptions {
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly url?: string;
+}
+
 export interface ReconnectExternalMcpServerOptions {
   readonly trustedRawStdioCompanyId?: string;
   readonly enforceRawStdioGuard?: boolean;
@@ -263,7 +278,7 @@ export interface ReconnectExternalMcpServerOptions {
   readonly url?: string;
   readonly authorizeResolvedTarget?: (
     resolved: ResolvedExternalMcpReconnectTarget,
-  ) => Promise<void>;
+  ) => Promise<ReconnectExternalMcpResupplyOptions | void>;
   readonly runActivationUnderFence?: (commitActivation: () => Promise<void>) => Promise<void>;
 }
 
@@ -1382,6 +1397,7 @@ export class HttpMcpTransport implements ExternalMcpTransport {
   readonly #url: string;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #defaultTimeoutMs: number;
+  readonly #maxResponseBytes: number;
   readonly #fetchFn: FetchLike;
   #sessionId: string | undefined;
   #nextRequestId = 1;
@@ -1424,6 +1440,11 @@ export class HttpMcpTransport implements ExternalMcpTransport {
     this.#defaultTimeoutMs =
       validateTimeoutMs(options.timeoutMs, 'HttpMcpTransport timeoutMs') ??
       DEFAULT_CALL_TIMEOUT_MS;
+    this.#maxResponseBytes = validateMaxResponseBytes(
+      options.maxResponseBytes,
+      DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+      'HttpMcpTransport maxResponseBytes',
+    );
     this.#fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   }
 
@@ -1480,6 +1501,7 @@ export class HttpMcpTransport implements ExternalMcpTransport {
           headers,
           body: JSON.stringify(payload),
           signal: controller.signal,
+          redirect: 'error',
         });
       } catch (err: unknown) {
         if (abortedByCaller || options.signal?.aborted) {
@@ -1503,7 +1525,11 @@ export class HttpMcpTransport implements ExternalMcpTransport {
       if (!response.ok) {
         let detail = `HTTP ${response.status}`;
         try {
-          const errText = await response.text();
+          const errText = await readBoundedResponseText(response, {
+            maxBytes: MAX_ERROR_BODY_BYTES,
+            limitErrorMessage: 'MCP HTTP error response exceeded limit',
+            truncateOnLimit: true,
+          });
           if (errText.trim().length > 0) {
             detail = errText.trim().slice(0, MAX_ERROR_BODY_CHARS);
           }
@@ -1519,17 +1545,40 @@ export class HttpMcpTransport implements ExternalMcpTransport {
 
       // Notifications do not expect a JSON-RPC result payload.
       if (expectedId === undefined) {
+        await response.body?.cancel?.().catch(() => undefined);
         return undefined;
       }
 
       if (response.status === 202 || response.status === 204) {
+        await response.body?.cancel?.().catch(() => undefined);
         throw new OpcError(
           'UNKNOWN_EXTERNAL_EFFECT',
           `MCP HTTP server returned HTTP ${response.status} with no JSON-RPC response body`,
         );
       }
 
-      const bodyText = await response.text();
+      let bodyText: string;
+      try {
+        bodyText = await readBoundedResponseText(response, {
+          maxBytes: this.#maxResponseBytes,
+          limitErrorMessage: 'MCP HTTP response exceeded maximum size limit',
+        });
+      } catch (err: unknown) {
+        if (abortedByCaller || options.signal?.aborted) {
+          throw createAbortError(options.signal);
+        }
+        if (timedOut) {
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            `MCP HTTP request timed out after ${timeoutMs}ms`,
+          );
+        }
+        if (err instanceof OpcError) {
+          throw err;
+        }
+        const detail = err instanceof Error ? err.message : 'Response stream read failed';
+        throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', `MCP HTTP request failed: ${detail}`);
+      }
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
 
       let rpcMessage: Record<string, unknown>;
@@ -1845,6 +1894,7 @@ export class ExternalMcpManager {
   readonly #mcpGateway: ManagedMcpGateway;
   readonly #browserProfilesBaseDir: string;
   readonly #fetchFn: FetchLike | undefined;
+  readonly #httpMaxResponseBytes: number | undefined;
   readonly #configStore: ExternalMcpConfigStorePort | undefined;
   readonly #onToolImageCapture: ((capture: ExternalMcpImageCapture) => void) | undefined;
   readonly #onToolImageCaptureError:
@@ -1860,6 +1910,14 @@ export class ExternalMcpManager {
       options.browserProfilesBaseDir ?? resolve(process.cwd(), '.opc-browser-profiles'),
     );
     this.#fetchFn = options.fetchFn;
+    this.#httpMaxResponseBytes =
+      options.httpMaxResponseBytes !== undefined
+        ? validateMaxResponseBytes(
+            options.httpMaxResponseBytes,
+            DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+            'ExternalMcpManager httpMaxResponseBytes',
+          )
+        : undefined;
     this.#configStore = options.configStore;
     this.#onToolImageCapture = options.onToolImageCapture;
     this.#onToolImageCaptureError = options.onToolImageCaptureError;
@@ -2256,6 +2314,9 @@ export class ExternalMcpManager {
           url: normalizedUrl!,
           ...(config.headers !== undefined ? { headers: config.headers } : {}),
           timeoutMs: callTimeoutMs,
+          ...(this.#httpMaxResponseBytes !== undefined
+            ? { maxResponseBytes: this.#httpMaxResponseBytes }
+            : {}),
           ...(this.#fetchFn !== undefined ? { fetchFn: this.#fetchFn } : {}),
         });
       }
@@ -2746,14 +2807,23 @@ export class ExternalMcpManager {
       const resolvedRequiresRawStdio =
         exists && resolvedTransport === 'stdio' && resolvedPreset !== 'playwright-browser';
 
+      let resupplyOverrides: ReconnectExternalMcpResupplyOptions | undefined;
       if (options.authorizeResolvedTarget !== undefined) {
-        await options.authorizeResolvedTarget({
+        const authResupply = await options.authorizeResolvedTarget({
           exists,
           ...(resolvedTransport !== undefined ? { transport: resolvedTransport } : {}),
           ...(resolvedPreset !== undefined ? { preset: resolvedPreset } : {}),
           requiresRawStdio: resolvedRequiresRawStdio,
         });
+        if (authResupply !== undefined) {
+          resupplyOverrides = authResupply;
+        }
       }
+
+      const effectiveArgs = resupplyOverrides?.args ?? options.args;
+      const effectiveEnv = resupplyOverrides?.env ?? options.env;
+      const effectiveHeaders = resupplyOverrides?.headers ?? options.headers;
+      const effectiveUrl = resupplyOverrides?.url ?? options.url;
 
       if (liveEntry === undefined && persistedRecord === undefined) {
         throw new OpcError(
@@ -2819,7 +2889,7 @@ export class ExternalMcpManager {
       let targetConfig: ExternalMcpServerConfig = baseConfig;
 
       if (baseConfig.transport === 'stdio') {
-        if (options.headers !== undefined || options.url !== undefined) {
+        if (effectiveHeaders !== undefined || effectiveUrl !== undefined) {
           throw new OpcError(
             'VALIDATION_ERROR',
             `HTTP credential overrides are not valid when reconnecting stdio server "${validServerId}"`,
@@ -2831,14 +2901,14 @@ export class ExternalMcpManager {
         let mergedArgs: readonly string[] | undefined = baseConfig.args;
         let mergedEnv: Readonly<Record<string, string>> | undefined = baseConfig.env;
 
-        if (options.args !== undefined) {
-          if (!Array.isArray(options.args)) {
+        if (effectiveArgs !== undefined) {
+          if (!Array.isArray(effectiveArgs)) {
             throw new OpcError(
               'VALIDATION_ERROR',
               'Reconnect stdio args override must be an array of strings',
             );
           }
-          const validatedOverrideArgs = options.args.map((arg, idx) =>
+          const validatedOverrideArgs = effectiveArgs.map((arg, idx) =>
             validateSpawnArg(arg, `MCP reconnect args[${idx}]`),
           );
           if (
@@ -2862,21 +2932,21 @@ export class ExternalMcpManager {
         }
 
         if (persistedRedactedArgsCount > 0) {
-          if (options.args === undefined || options.args.length === 0) {
+          if (effectiveArgs === undefined || effectiveArgs.length === 0) {
             missingKeys.push('args');
           }
         }
 
-        if (options.env !== undefined) {
+        if (effectiveEnv !== undefined) {
           const validatedOverrideEnv: Record<string, string> = {};
-          for (const key of Object.getOwnPropertyNames(options.env)) {
+          for (const key of Object.getOwnPropertyNames(effectiveEnv)) {
             if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
               throw new OpcError(
                 'VALIDATION_ERROR',
                 `Forbidden reserved key "${key}" in reconnect stdio env`,
               );
             }
-            const val = options.env[key];
+            const val = effectiveEnv[key];
             if (typeof val !== 'string') {
               throw new OpcError(
                 'VALIDATION_ERROR',
@@ -2893,8 +2963,8 @@ export class ExternalMcpManager {
 
         for (const reqEnvKey of persistedRedactedEnvKeys) {
           if (
-            options.env === undefined ||
-            !Object.prototype.hasOwnProperty.call(options.env, reqEnvKey)
+            effectiveEnv === undefined ||
+            !Object.prototype.hasOwnProperty.call(effectiveEnv, reqEnvKey)
           ) {
             missingKeys.push(reqEnvKey);
           }
@@ -2903,8 +2973,8 @@ export class ExternalMcpManager {
         if (
           missingKeys.length > 0 ||
           ((persistedRecord?.requiresCredentials === true || redactedKeys.length > 0) &&
-            options.args === undefined &&
-            options.env === undefined)
+            effectiveArgs === undefined &&
+            effectiveEnv === undefined)
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
@@ -2925,7 +2995,7 @@ export class ExternalMcpManager {
           ...(mergedEnv !== undefined ? { env: { ...mergedEnv } } : {}),
         };
       } else {
-        if (options.args !== undefined || options.env !== undefined) {
+        if (effectiveArgs !== undefined || effectiveEnv !== undefined) {
           throw new OpcError(
             'VALIDATION_ERROR',
             `Stdio credential overrides are not valid when reconnecting HTTP server "${validServerId}"`,
@@ -2945,8 +3015,8 @@ export class ExternalMcpManager {
           (k) => k !== 'url:userinfo' && k !== 'url:query' && k !== 'url:fragment',
         );
 
-        if (options.url !== undefined) {
-          const parsedOverrideUrl = parseHttpUrlPartsForReconnect(options.url);
+        if (effectiveUrl !== undefined) {
+          const parsedOverrideUrl = parseHttpUrlPartsForReconnect(effectiveUrl);
           const parsedBaseUrl = parseHttpUrlPartsForReconnect(baseConfig.url);
           if (parsedOverrideUrl.canonicalBaseUrl !== parsedBaseUrl.canonicalBaseUrl) {
             throw new OpcError(
@@ -2964,22 +3034,22 @@ export class ExternalMcpManager {
           if (requiredUrlMarkers.includes('url:fragment') && !parsedOverrideUrl.hadFragment) {
             missingKeys.push('url:fragment');
           }
-          mergedUrl = options.url.trim();
+          mergedUrl = effectiveUrl.trim();
         } else if (requiredUrlMarkers.length > 0) {
           missingKeys.push(...requiredUrlMarkers);
         }
 
         const suppliedHeaderLowerKeys = new Set<string>();
-        if (options.headers !== undefined) {
+        if (effectiveHeaders !== undefined) {
           const nextHeaders: Record<string, string> = mergedHeaders ?? {};
-          for (const key of Object.getOwnPropertyNames(options.headers)) {
+          for (const key of Object.getOwnPropertyNames(effectiveHeaders)) {
             if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
               throw new OpcError(
                 'VALIDATION_ERROR',
                 `Forbidden reserved key "${key}" in reconnect HTTP headers`,
               );
             }
-            const val = options.headers[key];
+            const val = effectiveHeaders[key];
             if (typeof val !== 'string') {
               throw new OpcError(
                 'VALIDATION_ERROR',
@@ -3007,8 +3077,8 @@ export class ExternalMcpManager {
         if (
           missingKeys.length > 0 ||
           ((persistedRecord?.requiresCredentials === true || redactedKeys.length > 0) &&
-            options.headers === undefined &&
-            options.url === undefined)
+            effectiveHeaders === undefined &&
+            effectiveUrl === undefined)
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
@@ -3039,10 +3109,10 @@ export class ExternalMcpManager {
       }
 
       const hasReconnectOverrides =
-        options.args !== undefined ||
-        options.env !== undefined ||
-        options.headers !== undefined ||
-        options.url !== undefined;
+        effectiveArgs !== undefined ||
+        effectiveEnv !== undefined ||
+        effectiveHeaders !== undefined ||
+        effectiveUrl !== undefined;
 
       return await this.#connectServerUnlocked(
         targetConfig,

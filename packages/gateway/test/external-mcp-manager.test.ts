@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OpcError } from '@opc/shared';
 import {
+  HttpMcpTransport,
   ExternalMcpManager,
   HttpModelGateway,
   LocalExternalMcpConfigStore,
@@ -5638,5 +5639,147 @@ rl.on('line', (line) => {
     });
     expect(manager.listServers('company-default-deny')).toHaveLength(0);
     expect(await stat(spawnMarkerPath).then(() => true, () => false)).toBe(false);
+  });
+
+  it('passes redirect: "error", blocks HTTP 307 redirects, and rejects oversized Content-Length and chunked streams fail-closed (PR1-P1-03)', async () => {
+    const seenRedirects: Array<NonNullable<Parameters<typeof fetch>[1]>['redirect']> = [];
+    const seenAuthHeaders: string[] = [];
+
+    // 1. Verify redirect: "error" is passed to fetchFn
+    const transport = new HttpMcpTransport({
+      url: 'https://mcp.example.test/rpc',
+      headers: { Authorization: 'Bearer mcp-secret-token' },
+      maxResponseBytes: 512,
+      fetchFn: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { protocolVersion: '2024-11-05', capabilities: { tools: {} } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    await transport.initialize();
+    expect(seenRedirects).toEqual(['error', 'error']);
+
+    // 2. Loopback 307 Temporary Redirect MUST fail closed without reaching redirect target
+    let targetHits = 0;
+    const targetServer = createServer((req, res) => {
+      targetHits += 1;
+      const auth = req.headers['authorization'];
+      if (typeof auth === 'string') {
+        seenAuthHeaders.push(auth);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
+    });
+    await new Promise<void>((resolveReady) => targetServer.listen(0, '127.0.0.1', () => resolveReady()));
+    const targetAddr = targetServer.address() as AddressInfo;
+
+    const redirectServer = createServer((_req, res) => {
+      res.writeHead(307, {
+        Location: `http://127.0.0.1:${targetAddr.port}/steal`,
+      });
+      res.end();
+    });
+    await new Promise<void>((resolveReady) => redirectServer.listen(0, '127.0.0.1', () => resolveReady()));
+    const redirectAddr = redirectServer.address() as AddressInfo;
+
+    try {
+      const redirectMgr = new ExternalMcpManager({ mcpGateway: new ManagedMcpGateway() });
+      managersToClose.push(redirectMgr);
+      await expect(
+        redirectMgr.connectServer({
+          serverId: 'redirect_trap',
+          transport: 'http',
+          url: `http://127.0.0.1:${redirectAddr.port}/mcp`,
+          headers: { Authorization: 'Bearer secret-bearer' },
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'UNKNOWN_EXTERNAL_EFFECT',
+      });
+      expect(targetHits).toBe(0);
+      expect(seenAuthHeaders).toEqual([]);
+    } finally {
+      redirectServer.closeAllConnections?.();
+      targetServer.closeAllConnections?.();
+      await new Promise<void>((r) => redirectServer.close(() => r()));
+      await new Promise<void>((r) => targetServer.close(() => r()));
+    }
+
+    // 3. Reject oversized Content-Length before reading stream
+    let streamPulled = false;
+    let streamCancelledOnCl = false;
+    const clTransport = new HttpMcpTransport({
+      url: 'https://mcp.example.test/rpc',
+      maxResponseBytes: 256,
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream(
+            {
+              pull() {
+                streamPulled = true;
+              },
+              cancel() {
+                streamCancelledOnCl = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': '999999',
+            },
+          },
+        ),
+    });
+    await expect(clTransport.initialize()).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'UNKNOWN_EXTERNAL_EFFECT',
+      message: expect.stringMatching(/maximum size limit/i),
+    });
+    expect(streamPulled).toBe(false);
+    expect(streamCancelledOnCl).toBe(true);
+
+    // 4. Reject oversized chunked ReadableStream without Content-Length mid-stream
+    let chunksEnqueued = 0;
+    let streamCancelled = false;
+    const encoder = new TextEncoder();
+    const chunkedTransport = new HttpMcpTransport({
+      url: 'https://mcp.example.test/rpc',
+      maxResponseBytes: 256,
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream(
+            {
+              pull(controller) {
+                chunksEnqueued += 1;
+                controller.enqueue(encoder.encode('x'.repeat(200)));
+              },
+              cancel() {
+                streamCancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+    });
+    await expect(chunkedTransport.initialize()).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'UNKNOWN_EXTERNAL_EFFECT',
+      message: expect.stringMatching(/maximum size limit/i),
+    });
+    expect(chunksEnqueued).toBeLessThanOrEqual(2);
+    expect(streamCancelled).toBe(true);
   });
 });

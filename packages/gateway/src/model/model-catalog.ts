@@ -1,4 +1,12 @@
 import { OpcError, nonNegativeMicroUsd, type MicroUsd } from '@opc/shared';
+import {
+  DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  MAX_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  MIN_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  readBoundedResponseText,
+  validateMaxResponseBytes,
+  type ReadBoundedResponseTextOptions,
+} from '../http-response-bounds.js';
 import type { ModelCapabilities } from '../ports/model-port.js';
 import type { FetchLike, ModelPricing } from './http-model-gateway.js';
 
@@ -31,6 +39,15 @@ export type ModelCatalogPresetName = 'magpie-codex';
 
 const DEFAULT_CATALOG_TIMEOUT_MS = 10_000;
 const USD_PER_TOKEN_TO_MICRO_USD_PER_MILLION_EXPONENT = 12;
+
+export {
+  DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  MAX_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  MIN_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  readBoundedResponseText,
+  validateMaxResponseBytes,
+  type ReadBoundedResponseTextOptions,
+};
 
 /**
  * All 10 Codex models exposed by the local Magpie gateway (`http://127.0.0.1:3425/v1`),
@@ -617,6 +634,7 @@ export interface FetchOpenAiModelsCatalogOptions extends ParseOpenAiModelsCatalo
   readonly baseUrl: string;
   readonly apiKey?: string;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
   readonly fetchFn?: FetchLike;
 }
 
@@ -629,6 +647,11 @@ export async function fetchOpenAiModelsCatalog(
 ): Promise<readonly ModelCatalogEntry[]> {
   const endpointUrl = normalizeModelsEndpointUrl(options.baseUrl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS;
+  const maxResponseBytes = validateMaxResponseBytes(
+    options.maxResponseBytes,
+    DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+    'fetchOpenAiModelsCatalog maxResponseBytes',
+  );
   const fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
 
   const headers: Record<string, string> = {
@@ -647,6 +670,7 @@ export async function fetchOpenAiModelsCatalog(
         method: 'GET',
         headers,
         signal: controller.signal,
+        redirect: 'error',
       });
     } catch (err: unknown) {
       const detail =
@@ -658,6 +682,7 @@ export async function fetchOpenAiModelsCatalog(
     }
 
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => undefined);
       throw new OpcError(
         'UNKNOWN_EXTERNAL_EFFECT',
         `Model catalog endpoint returned HTTP ${response.status}`,
@@ -665,9 +690,22 @@ export async function fetchOpenAiModelsCatalog(
       );
     }
 
+    let rawBody: string;
+    try {
+      rawBody = await readBoundedResponseText(response, {
+        maxBytes: maxResponseBytes,
+        limitErrorMessage: 'Model catalog response exceeded maximum size limit',
+      });
+    } catch (err: unknown) {
+      if (err instanceof OpcError) {
+        throw err;
+      }
+      throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', 'Model catalog endpoint returned invalid JSON');
+    }
+
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = JSON.parse(rawBody);
     } catch {
       throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', 'Model catalog endpoint returned invalid JSON');
     }

@@ -816,4 +816,184 @@ describe('HttpModelGateway', () => {
       ),
     ).toThrow(/supportsReasoningEffort/);
   });
+
+  it('passes redirect: "error", blocks HTTP 307 redirects without leaking Authorization, and rejects oversized Content-Length and chunked SSE streams (PR1-P1-03)', async () => {
+    const seenRedirects: Array<NonNullable<Parameters<typeof fetch>[1]>['redirect']> = [];
+    const encoder = new TextEncoder();
+
+    // 1. Verify redirect: "error" is forwarded to fetchFn
+    const spyGateway = new HttpModelGateway({
+      baseUrl: 'https://models.example.test/v1',
+      apiKey: 'sk-spy-secret',
+      defaultModel: 'test-model',
+      pricingByModel: {
+        'test-model': {
+          inputMicroUsdPerMillion: 1_000_000n,
+          outputMicroUsdPerMillion: 1_000_000n,
+        },
+      },
+      fetchFn: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        const sse =
+          'data: {"id":"1","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    });
+    for await (const _ev of spyGateway.invokeStream({
+      requestId: 'req-redirect-flag',
+      messages: [{ role: 'user', content: 'hi' }],
+    })) {
+      // consume
+    }
+    expect(seenRedirects).toEqual(['error']);
+
+    // 2. Real loopback 307 redirect MUST fail closed without forwarding request or Authorization to target
+    const targetServer = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: [DONE]\n\n');
+    });
+    const redirectServer = await startLoopbackServer((_req, res) => {
+      res.writeHead(307, { Location: `${targetServer.baseUrl}/chat/completions` });
+      res.end();
+    });
+    try {
+      const redirectGateway = new HttpModelGateway({
+        baseUrl: redirectServer.baseUrl,
+        apiKey: 'sk-must-not-leak-redirect',
+        defaultModel: 'test-model',
+        pricingByModel: {
+          'test-model': {
+            inputMicroUsdPerMillion: 1_000_000n,
+            outputMicroUsdPerMillion: 1_000_000n,
+          },
+        },
+      });
+      let redirectErr: unknown;
+      try {
+        for await (const _ev of redirectGateway.invokeStream({
+          requestId: 'req-307',
+          messages: [{ role: 'user', content: 'hello' }],
+        })) {
+          // consume
+        }
+      } catch (err: unknown) {
+        redirectErr = err;
+      }
+      expect(redirectErr).toBeInstanceOf(OpcError);
+      expect((redirectErr as OpcError).code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+      expect(targetServer.requests).toHaveLength(0);
+    } finally {
+      await redirectServer.close();
+      await targetServer.close();
+    }
+
+    // 3. Reject oversized Content-Length before reading SSE stream
+    let clPulled = false;
+    let clCancelled = false;
+    const clGateway = new HttpModelGateway({
+      baseUrl: 'https://models.example.test/v1',
+      defaultModel: 'test-model',
+      maxResponseBytes: 256,
+      pricingByModel: {
+        'test-model': {
+          inputMicroUsdPerMillion: 1_000_000n,
+          outputMicroUsdPerMillion: 1_000_000n,
+        },
+      },
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream(
+            {
+              pull() {
+                clPulled = true;
+              },
+              cancel() {
+                clCancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'Content-Length': '65536',
+            },
+          },
+        ),
+    });
+    let clErr: unknown;
+    try {
+      for await (const _ev of clGateway.invokeStream({
+        requestId: 'req-cl-cap',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        // consume
+      }
+    } catch (err: unknown) {
+      clErr = err;
+    }
+    expect(clErr).toBeInstanceOf(OpcError);
+    expect((clErr as OpcError).code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+    expect((clErr as OpcError).message).toMatch(/maximum size limit/i);
+    expect(clPulled).toBe(false);
+    expect(clCancelled).toBe(true);
+
+    // 4. Reject oversized chunked SSE stream without Content-Length mid-stream
+    let sseChunks = 0;
+    let sseCancelled = false;
+    const chunkedGateway = new HttpModelGateway({
+      baseUrl: 'https://models.example.test/v1',
+      defaultModel: 'test-model',
+      maxResponseBytes: 256,
+      pricingByModel: {
+        'test-model': {
+          inputMicroUsdPerMillion: 1_000_000n,
+          outputMicroUsdPerMillion: 1_000_000n,
+        },
+      },
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream(
+            {
+              pull(controller) {
+                sseChunks += 1;
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ choices: [{ delta: { content: 'a'.repeat(180) } }] })}\n\n`,
+                  ),
+                );
+              },
+              cancel() {
+                sseCancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          },
+        ),
+    });
+    let streamErr: unknown;
+    try {
+      for await (const _ev of chunkedGateway.invokeStream({
+        requestId: 'req-sse-cap',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        // consume
+      }
+    } catch (err: unknown) {
+      streamErr = err;
+    }
+    expect(streamErr).toBeInstanceOf(OpcError);
+    expect((streamErr as OpcError).code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+    expect((streamErr as OpcError).message).toMatch(/maximum size limit/i);
+    expect(sseChunks).toBeLessThanOrEqual(2);
+    expect(sseCancelled).toBe(true);
+  });
 });

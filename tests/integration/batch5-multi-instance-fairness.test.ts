@@ -24,7 +24,9 @@ import {
   createTask,
   openEnvelope,
   parkExpiredSetupClaim,
+  pauseTask,
   reserveBudget,
+  resumeTask,
   stopCompany,
   submitStepOutcome,
   transitionTask,
@@ -7025,4 +7027,267 @@ describe('Batch 5E: Multi-Instance Runtime Safety & Multi-Tenant Fair Scheduling
       }
     });
   }, 120_000);
+
+  it('35) parks deterministic post-claim NO_FEASIBLE_PROFILE setup failures on EVENT wait task.resumed (zero 5s spin) and wakes once to VERIFYING on Pause -> Resume (A1:F-001 & A3:F-002)', async () => {
+    await withMultiInstanceDb(async ({ adminPool, poolA, busA }) => {
+      const artifactDir = join(tempRoot, `det-setup-park-${randomUUID()}`);
+      const storeA = new LocalArtifactStore(artifactDir);
+
+      const tenant = await seedTenant(adminPool, busA, {
+        tag: 'det-park',
+        companyName: 'Deterministic Setup Wait Recovery Co',
+      });
+
+      const task = await createReadyT1Task(busA, {
+        tenant,
+        tag: 'det-no-feasible-profile',
+        maxRetries: 0,
+      });
+
+      let postClaimNoFeasibleMode = false;
+      let modelInvokeCount = 0;
+      const gateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-batch5',
+          modelId: 'mock-batch5-model',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: !postClaimNoFeasibleMode,
+          maxContextTokens: 64_000,
+          maxOutputTokens: 4_096,
+        }),
+        listModels: () => [
+          {
+            providerId: 'mock-batch5',
+            modelId: 'mock-batch5-model',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: !postClaimNoFeasibleMode,
+            maxContextTokens: 64_000,
+            maxOutputTokens: 4_096,
+          },
+        ],
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          modelInvokeCount += 1;
+          const text = JSON.stringify({
+            type: 'complete',
+            summary: 'Recovered after Pause -> Resume',
+            outputText: 'Deterministic setup wait recovery succeeded',
+          });
+          yield { type: 'chunk', delta: text, index: 0 };
+          yield {
+            type: 'done',
+            fullText: text,
+            finishReason: 'stop',
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(1_000n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const origBusAExecute = busA.execute.bind(busA);
+      let triggerPostClaimFailureOnNextReserve = true;
+      const busASpy = vi.spyOn(busA, 'execute').mockImplementation(async (cmd) => {
+        const res = await origBusAExecute(cmd);
+        if (
+          triggerPostClaimFailureOnNextReserve &&
+          cmd.command === 'RouteOrgRequest' &&
+          typeof cmd.payload === 'object' &&
+          cmd.payload !== null &&
+          (cmd.payload as { action?: unknown }).action === 'reserve_budget'
+        ) {
+          // Claim has already succeeded; flip live gateway capabilities so post-claim
+          // selectStaticExecutionProfile fails deterministically with NO_FEASIBLE_PROFILE.
+          triggerPostClaimFailureOnNextReserve = false;
+          postClaimNoFeasibleMode = true;
+        }
+        return res;
+      });
+
+      const runtime = new OpcServerBackgroundRuntime({
+        pool: poolA,
+        bus: busA,
+        artifactStore: storeA,
+        modelGateway: gateway,
+        options: {
+          enabled: true,
+          autoStart: false,
+          maxStepsPerTick: 1,
+          maxConcurrentSteps: 1,
+        },
+      });
+
+      try {
+        // 1. Pre-claim passes -> claimStep succeeds -> reserveBudget succeeds -> post-claim NO_FEASIBLE_PROFILE triggers
+        const tick1 = await runtime.tickSteps();
+        expect(tick1.errors).toEqual([]);
+        expect(tick1.executedSteps).toBe(0);
+        expect(modelInvokeCount).toBe(0);
+
+        // 2. Verify diagnostic, released lease, WAITING step, and EVENT wait on task.resumed (NO deadline)
+        const diag1 = (
+          await adminPool.query<{
+            readonly blocked_code: string | null;
+            readonly blocked_next_action: string | null;
+          }>(
+            `SELECT blocked_code, blocked_next_action
+             FROM opc.step_execution_diagnostic
+             WHERE company_id = $1 AND step_id = $2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [tenant.companyId, task.stepId],
+          )
+        ).rows[0]!;
+        expect(diag1.blocked_code).toBe('NO_FEASIBLE_PROFILE');
+        expect(diag1.blocked_next_action).toMatch(/Pause.*Resume|暂停.*恢复/);
+
+        const activeLeases1 = await adminPool.query<{ readonly cnt: string }>(
+          'SELECT COUNT(*)::text AS cnt FROM opc.lease WHERE company_id = $1 AND step_id = $2 AND active = true',
+          [tenant.companyId, task.stepId],
+        );
+        expect(Number(activeLeases1.rows[0]!.cnt)).toBe(0);
+
+        const stepRow1 = (
+          await adminPool.query<{
+            readonly status: string;
+            readonly retry_count: number;
+            readonly blocked_reason: string | null;
+          }>(
+            'SELECT status, retry_count, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, task.stepId],
+          )
+        ).rows[0]!;
+        expect(stepRow1.status).toBe('WAITING');
+        expect(stepRow1.retry_count).toBe(0);
+        expect(stepRow1.blocked_reason).toContain('NO_FEASIBLE_PROFILE');
+
+        const waitRows1 = (
+          await adminPool.query<{
+            readonly id: string;
+            readonly state: string;
+            readonly wait_kind: string;
+            readonly match_event_type: string | null;
+            readonly match_correlation_key: string | null;
+            readonly deadline_at: Date | null;
+          }>(
+            `SELECT id, state, wait_kind, match_event_type, match_correlation_key, deadline_at
+             FROM opc.wait_registration
+             WHERE company_id = $1 AND step_id = $2`,
+            [tenant.companyId, task.stepId],
+          )
+        ).rows;
+        expect(waitRows1).toHaveLength(1);
+        expect(waitRows1[0]!.state).toBe('PENDING');
+        expect(waitRows1[0]!.wait_kind).toBe('EVENT');
+        expect(waitRows1[0]!.match_event_type).toBe('task.resumed');
+        expect(waitRows1[0]!.match_correlation_key).toBe(task.taskId);
+        expect(waitRows1[0]!.deadline_at).toBeNull();
+
+        // 3. Even after advancing >5s, housekeeping + step ticks keep the step ASLEEP in WAITING (zero 5s spin)
+        await adminPool.query(
+          `UPDATE opc.wait_registration
+           SET created_at = clock_timestamp() - interval '15 seconds'
+           WHERE company_id = $1 AND id = $2`,
+          [tenant.companyId, waitRows1[0]!.id],
+        );
+        const hkAsleep = await runtime.tickHousekeeping();
+        expect(hkAsleep.errors).toEqual([]);
+        expect(hkAsleep.wokenWaits).toBe(0);
+        expect(hkAsleep.expiredWaits).toBe(0);
+
+        const tickAsleep = await runtime.tickSteps();
+        expect(tickAsleep.errors).toEqual([]);
+        expect(tickAsleep.executedSteps).toBe(0);
+        expect(modelInvokeCount).toBe(0);
+
+        const waitStillPending = (
+          await adminPool.query<{ readonly state: string }>(
+            'SELECT state FROM opc.wait_registration WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, waitRows1[0]!.id],
+          )
+        ).rows[0]!;
+        expect(waitStillPending.state).toBe('PENDING');
+
+        // 4. Restore feasible profile configuration, then run authorized Pause -> Resume -> housekeeping -> tickSteps
+        postClaimNoFeasibleMode = false;
+        const taskVerRow = (
+          await adminPool.query<{ readonly version: string | number }>(
+            'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, task.taskId],
+          )
+        ).rows[0]!;
+
+        const pausedRes = await pauseTask(busA, {
+          companyId: tenant.companyId,
+          actorPrincipalId: tenant.founderPrincipalId,
+          taskId: task.taskId,
+          expectedVersion: Number(taskVerRow.version),
+          reason: 'Pause while fixing model profile configuration',
+          idempotencyKey: `det-park-pause:${randomUUID()}`,
+        });
+        expect(pausedRes.result.paused).toBe(true);
+
+        // Pausing preserves WAITING step & PENDING wait_registration
+        const waitAfterPause = (
+          await adminPool.query<{ readonly state: string }>(
+            'SELECT state FROM opc.wait_registration WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, waitRows1[0]!.id],
+          )
+        ).rows[0]!;
+        expect(waitAfterPause.state).toBe('PENDING');
+
+        const resumedRes = await resumeTask(busA, {
+          companyId: tenant.companyId,
+          actorPrincipalId: tenant.founderPrincipalId,
+          taskId: task.taskId,
+          expectedVersion: pausedRes.result.version,
+          reason: 'Model profile configuration restored',
+          idempotencyKey: `det-park-resume:${randomUUID()}`,
+        });
+        expect(resumedRes.result.paused).toBe(false);
+
+        const hkWake = await runtime.tickHousekeeping();
+        expect(hkWake.errors).toEqual([]);
+        expect(hkWake.wokenWaits).toBeGreaterThanOrEqual(1);
+
+        const waitAfterWake = (
+          await adminPool.query<{
+            readonly state: string;
+            readonly matched_event_id: string | null;
+          }>(
+            'SELECT state, matched_event_id FROM opc.wait_registration WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, waitRows1[0]!.id],
+          )
+        ).rows[0]!;
+        expect(waitAfterWake.state).toBe('CONSUMED');
+        expect(waitAfterWake.matched_event_id).toBeTruthy();
+
+        const tickRecover = await runtime.tickSteps();
+        expect(tickRecover.errors).toEqual([]);
+        expect(tickRecover.executedSteps).toBe(1);
+        expect(modelInvokeCount).toBe(1);
+
+        const finalStepRow = (
+          await adminPool.query<{
+            readonly status: string;
+            readonly epoch: string | number;
+            readonly blocked_reason: string | null;
+          }>(
+            'SELECT status, epoch, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+            [tenant.companyId, task.stepId],
+          )
+        ).rows[0]!;
+        expect(finalStepRow.status).toBe('VERIFYING');
+        expect(Number(finalStepRow.epoch)).toBe(2);
+        expect(finalStepRow.blocked_reason).toBeNull();
+      } finally {
+        busASpy.mockRestore();
+        await runtime.stop();
+      }
+    });
+  }, 60_000);
 });

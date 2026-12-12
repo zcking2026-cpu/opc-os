@@ -1070,33 +1070,27 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
 
     const params = parsedParams.data;
     const qaPolicy = resolveQaPolicy();
-    assertNotReservedQaServerId(qaPolicy, params.id, 'reconnect');
     const rawReconnectBody =
       request.body === undefined || request.body === null ? {} : request.body;
-    const parsedBody = RECONNECT_EXTERNAL_MCP_BODY_SCHEMA.safeParse(rawReconnectBody);
-    if (parsedBody.success && parsedBody.data.url !== undefined) {
-      assertAllowedQaHttpOrigin(qaPolicy, parsedBody.data.url, params.id);
-    }
-    const resupplyOptions = parsedBody.success
-      ? {
-          ...(parsedBody.data.args !== undefined ? { args: parsedBody.data.args } : {}),
-          ...(parsedBody.data.env !== undefined ? { env: parsedBody.data.env } : {}),
-          ...(parsedBody.data.headers !== undefined ? { headers: parsedBody.data.headers } : {}),
-          ...(parsedBody.data.url !== undefined ? { url: parsedBody.data.url } : {}),
-        }
-      : {};
     let authEpochs: AuthorizedMcpAdminGuardEpochs | undefined;
+    let validatedArgsProvided = false;
 
-    // Resolve the actual live/persisted target, authorize raw stdio policy, validate any optional
-    // operator resupply body, reconcile promoted tools, and run activation all under the single
-    // per-server reconnect lifecycle lock.
+    // Resolve the actual live/persisted target under the single per-server reconnect lifecycle lock,
+    // authorize the human admin strictly BEFORE any QA policy or body schema assertions (so unauthorized
+    // callers always produce durable DENY audits and never probe raw-stdio/QA policy or schema state), then
+    // enforce QA isolation, validate any optional resupply body, reconcile promoted tools, and activate.
     let server: ExternalMcpServerView;
     try {
       server = await externalMcpManager.reconnectServer(params.id, auth.companyId, {
         enforceRawStdioGuard: true,
         ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
-        ...resupplyOptions,
         authorizeResolvedTarget: async (resolved) => {
+          authEpochs = await authorizeMcpAdminHuman(bus, auth, request, 'reconnect', {
+            serverId: params.id,
+            requiresTrustedRawStdio: resolved.requiresRawStdio,
+            ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
+          });
+
           assertNotReservedQaServerId(qaPolicy, params.id, 'reconnect');
           if (qaPolicy?.denyRawStdio === true && resolved.requiresRawStdio) {
             throw new OpcError(
@@ -1105,18 +1099,15 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
               { serverId: params.id },
             );
           }
-          authEpochs = await authorizeMcpAdminHuman(bus, auth, request, 'reconnect', {
-            serverId: params.id,
-            requiresTrustedRawStdio: resolved.requiresRawStdio,
-            ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
-          });
 
-          if (!parsedBody.success) {
-            parseWithZod(
-              RECONNECT_EXTERNAL_MCP_BODY_SCHEMA,
-              rawReconnectBody,
-              'external MCP server reconnect body',
-            );
+          const validatedBody = parseWithZod(
+            RECONNECT_EXTERNAL_MCP_BODY_SCHEMA,
+            rawReconnectBody,
+            'external MCP server reconnect body',
+          );
+          validatedArgsProvided = validatedBody.args !== undefined;
+          if (validatedBody.url !== undefined) {
+            assertAllowedQaHttpOrigin(qaPolicy, validatedBody.url, params.id);
           }
 
           if (resolved.exists) {
@@ -1130,6 +1121,13 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
               ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
             });
           }
+
+          return {
+            ...(validatedBody.args !== undefined ? { args: validatedBody.args } : {}),
+            ...(validatedBody.env !== undefined ? { env: validatedBody.env } : {}),
+            ...(validatedBody.headers !== undefined ? { headers: validatedBody.headers } : {}),
+            ...(validatedBody.url !== undefined ? { url: validatedBody.url } : {}),
+          };
         },
         runActivationUnderFence: async (commitActivation) => {
           if (authEpochs === undefined) {
@@ -1185,7 +1183,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
 
     const response: ReconnectMcpServerResponse = {
       server: sanitizeExternalMcpServerViewForHttpResponse(server, {
-        omitArgs: parsedBody.success && parsedBody.data.args !== undefined,
+        omitArgs: validatedArgsProvided,
       }),
     };
     return await reply.code(200).send(response);

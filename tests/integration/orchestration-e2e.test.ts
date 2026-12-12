@@ -11412,4 +11412,275 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       expect(diagRow.blocked_next_action).toContain('no longer valid');
     });
   }, 60_000);
+
+  it('A1:F-003: cross-tenant and missing clarification access via HTTP and direct Kernel writes strictly +1 caller-tenant DENY audit targeting clarification_request', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(
+        join(tempRoot, `clar-tenant-deny-${randomUUID()}`),
+      );
+
+      const victimCo = await bootstrapCompany(pool, {
+        companyName: 'Clarification Victim Alpha',
+        founderName: 'Victim Founder',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `clar-victim-boot:${randomUUID()}`,
+      });
+      const callerCo = await bootstrapCompany(pool, {
+        companyName: 'Clarification Caller Beta',
+        founderName: 'Caller Founder',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `clar-caller-boot:${randomUUID()}`,
+      });
+
+      const victimWorker = await createPrincipal(bus, {
+        companyId: victimCo.companyId,
+        actorPrincipalId: victimCo.founderPrincipalId,
+        idempotencyKey: `clar-victim-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Victim Worker',
+        permissions: ['step.claim', 'step.result.submit'],
+      });
+      const callerHuman = await createPrincipal(bus, {
+        companyId: callerCo.companyId,
+        actorPrincipalId: callerCo.founderPrincipalId,
+        idempotencyKey: `clar-caller-human:${randomUUID()}`,
+        kind: 'human',
+        name: 'Foreign Active Human',
+        permissions: ['view.query', 'task.create', 'task.transition'],
+        issueApiToken: true,
+      });
+
+      const victimTask = await createTask(bus, {
+        companyId: victimCo.companyId,
+        actorPrincipalId: victimCo.founderPrincipalId,
+        idempotencyKey: `clar-victim-task:${randomUUID()}`,
+        title: 'Victim Clarification Task',
+        steps: [{ stepKey: 's1', title: 'Ask victim clarification', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: victimCo.companyId,
+        actorPrincipalId: victimCo.founderPrincipalId,
+        taskId: victimTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `clar-victim-ready:${randomUUID()}`,
+      });
+      const victimClaim = await claimStep(bus, {
+        companyId: victimCo.companyId,
+        actorPrincipalId: victimWorker.result.principalId,
+        stepId: victimTask.result.steps[0]!.stepId,
+        idempotencyKey: `clar-victim-claim:${randomUUID()}`,
+      });
+      const clarSubmit = await submitStepOutcome(bus, {
+        kind: 'request_clarification',
+        companyId: victimCo.companyId,
+        actorPrincipalId: victimWorker.result.principalId,
+        taskId: victimTask.result.taskId,
+        stepId: victimTask.result.steps[0]!.stepId,
+        runId: victimClaim.result.runId,
+        leaseId: victimClaim.result.leaseId,
+        fencingEpoch: victimClaim.result.fencingEpoch,
+        anchorId: victimClaim.result.anchorId,
+        anchorSequence: victimClaim.result.anchorSequence,
+        question: 'Victim confidential clarification question?',
+        rationale: 'Verify cross-tenant DENY audit coverage',
+        options: ['A', 'B'],
+        resumeHint: 'Resume after answer',
+        idempotencyKey: `clar-victim-submit:${randomUUID()}`,
+      });
+      if (clarSubmit.result.kind !== 'request_clarification') {
+        throw new Error(`Expected request_clarification, got ${clarSubmit.result.kind}`);
+      }
+      const victimClarId = clarSubmit.result.clarificationId;
+      const missingClarId = randomUUID();
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        artifactStore,
+        mcpGateway: new ManagedMcpGateway(),
+        modelGateway: {
+          describe: () => ({
+            providerId: 'mock-clar-deny',
+            modelId: 'codex/gpt-6-luna',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
+          }),
+          async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+            throw new Error('Model gateway must never run on rejected clarification chat');
+          },
+        },
+      });
+      await app.ready();
+
+      try {
+        const callerThreadRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/threads',
+          headers: { authorization: `Bearer ${callerHuman.result.apiToken!}` },
+          payload: { kind: 'inbox', title: 'Caller Foreign Inbox Thread' },
+        });
+        expect(callerThreadRes.statusCode).toBe(201);
+        const callerThreadId = (callerThreadRes.json() as { thread: { threadId: string } }).thread
+          .threadId;
+
+        const countClarDenies = async (cid: string, targetId: string): Promise<number> => {
+          const res = await pool.query<{ readonly cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM opc.audit_log
+             WHERE company_id = $1
+               AND principal_id = $2
+               AND decision = 'DENY'
+               AND target_type = 'clarification_request'
+               AND target_id = $3`,
+            [cid, callerHuman.result.principalId, targetId],
+          );
+          return Number(res.rows[0]!.cnt);
+        };
+        const countVictimDenies = async (targetId: string): Promise<number> => {
+          const res = await pool.query<{ readonly cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM opc.audit_log
+             WHERE company_id = $1
+               AND decision = 'DENY'
+               AND target_id = $2`,
+            [victimCo.companyId, targetId],
+          );
+          return Number(res.rows[0]!.cnt);
+        };
+
+        let expectedCallerVictimDenies = await countClarDenies(callerCo.companyId, victimClarId);
+        let expectedCallerMissingDenies = await countClarDenies(callerCo.companyId, missingClarId);
+        expect(await countVictimDenies(victimClarId)).toBe(0);
+
+        // 1. HTTP POST /api/founder-desk/clarifications/:id/answer (cross-tenant -> 404, strictly +1 DENY)
+        const httpDirectRes = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/clarifications/${victimClarId}/answer`,
+          headers: { authorization: `Bearer ${callerHuman.result.apiToken!}` },
+          payload: {
+            answerText: 'Foreign tenant hijack attempt via direct endpoint',
+            idempotencyKey: `clar-http-direct:${randomUUID()}`,
+          },
+        });
+        expect(httpDirectRes.statusCode).toBe(404);
+        expect((httpDirectRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expectedCallerVictimDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, victimClarId)).toBe(
+          expectedCallerVictimDenies,
+        );
+
+        // 2. HTTP POST /api/founder-desk/chat without threadId + answerClarificationId (cross-tenant -> 404, strictly +1 DENY)
+        const httpChatDirectRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${callerHuman.result.apiToken!}` },
+          payload: {
+            requestId: randomUUID(),
+            answerClarificationId: victimClarId,
+            messages: [{ role: 'user', content: 'Foreign tenant hijack via chat' }],
+          },
+        });
+        expect(httpChatDirectRes.statusCode).toBe(404);
+        expect((httpChatDirectRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expectedCallerVictimDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, victimClarId)).toBe(
+          expectedCallerVictimDenies,
+        );
+
+        // 3. HTTP POST /api/founder-desk/chat with caller's threadId + answerClarificationId (cross-tenant -> 404, strictly +1 DENY)
+        const httpChatThreadedRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${callerHuman.result.apiToken!}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: callerThreadId,
+            answerClarificationId: victimClarId,
+            messages: [{ role: 'user', content: 'Foreign tenant hijack via threaded chat' }],
+          },
+        });
+        expect(httpChatThreadedRes.statusCode).toBe(404);
+        expect((httpChatThreadedRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expectedCallerVictimDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, victimClarId)).toBe(
+          expectedCallerVictimDenies,
+        );
+
+        // 4. Direct Kernel answerClarificationRequest from foreign active human -> NOT_FOUND_OR_FORBIDDEN + strictly +1 DENY
+        await expect(
+          answerClarificationRequest(bus, {
+            companyId: callerCo.companyId,
+            actorPrincipalId: callerHuman.result.principalId,
+            idempotencyKey: `clar-kernel-direct:${randomUUID()}`,
+            clarificationId: victimClarId,
+            answerText: 'Foreign tenant hijack via direct Kernel call',
+          }),
+        ).rejects.toMatchObject({ code: 'NOT_FOUND_OR_FORBIDDEN' });
+        expectedCallerVictimDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, victimClarId)).toBe(
+          expectedCallerVictimDenies,
+        );
+
+        // 5. Missing clarification UUID via HTTP and direct Kernel also writes strictly +1 caller-tenant DENY each
+        const httpMissingRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${callerHuman.result.apiToken!}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: callerThreadId,
+            answerClarificationId: missingClarId,
+            messages: [{ role: 'user', content: 'Probe nonexistent clarification' }],
+          },
+        });
+        expect(httpMissingRes.statusCode).toBe(404);
+        expect((httpMissingRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+        expectedCallerMissingDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, missingClarId)).toBe(
+          expectedCallerMissingDenies,
+        );
+
+        await expect(
+          answerClarificationRequest(bus, {
+            companyId: callerCo.companyId,
+            actorPrincipalId: callerHuman.result.principalId,
+            idempotencyKey: `clar-kernel-missing:${randomUUID()}`,
+            clarificationId: missingClarId,
+            answerText: 'Probe nonexistent clarification via Kernel',
+          }),
+        ).rejects.toMatchObject({ code: 'NOT_FOUND_OR_FORBIDDEN' });
+        expectedCallerMissingDenies += 1;
+        expect(await countClarDenies(callerCo.companyId, missingClarId)).toBe(
+          expectedCallerMissingDenies,
+        );
+
+        // Victim company receives zero audit entries and clarification remains OPEN
+        expect(await countVictimDenies(victimClarId)).toBe(0);
+        const clarStatusRow = (
+          await pool.query<{ readonly status: string }>(
+            'SELECT status FROM opc.clarification_request WHERE company_id = $1 AND id = $2',
+            [victimCo.companyId, victimClarId],
+          )
+        ).rows[0]!;
+        expect(clarStatusRow.status).toBe('OPEN');
+      } finally {
+        await app.close();
+      }
+    });
+  }, 60_000);
 });

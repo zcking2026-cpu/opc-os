@@ -3902,4 +3902,352 @@ rl.on('line', (line) => {
       }
     });
   });
+
+  it('14) PR1-P1-04: enforces human RBAC strictly before QA MCP isolation policy on reconnect & open-login with durable DENY audits, zero raw-stdio oracle, and cross-tenant 404 on open-login', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'opc-batch5c-pr1-p1-04-'));
+      const storePath = join(tempDir, 'external-mcp-servers.json');
+      const configStore = new LocalExternalMcpConfigStore(storePath);
+      const mockBrowserMcp = await startMockHttpMcpServer('browser_navigate');
+      const bus = new CommandBus(pool);
+      const mcpGateway = new ManagedMcpGateway();
+      const externalMcpManager = new ExternalMcpManager({
+        mcpGateway,
+        configStore,
+      });
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        mcpGateway,
+        externalMcpManager,
+        qaMcpIsolationPolicy: {
+          reservedServerIds: ['qa_browser'],
+          denyRawStdio: true,
+          allowedHttpOrigins: [mockBrowserMcp.url],
+        },
+      });
+
+      try {
+        await app.ready();
+
+        const companyA = await bootstrapCompany(pool, {
+          companyName: 'Batch5C PR1-P1-04 Alpha',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b5c-pr1-p1-04-boot-a',
+        });
+        const companyB = await bootstrapCompany(pool, {
+          companyName: 'Batch5C PR1-P1-04 Beta',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b5c-pr1-p1-04-boot-b',
+        });
+
+        const viewerHumanA = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b5c-pr1-p1-04-viewer-human',
+          kind: 'human',
+          name: 'Viewer Human Without Publish',
+          orgId: companyA.rootOrgId,
+          permissions: ['view.query'],
+          issueApiToken: true,
+        });
+        const agentPrincipalA = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'b5c-pr1-p1-04-agent',
+          kind: 'agent',
+          agentLifecycle: 'ACTIVE',
+          name: 'Agent With Publish Grant',
+          orgId: companyA.rootOrgId,
+          permissions: ['capability.publish', 'view.query'],
+          issueApiToken: true,
+        });
+
+        // Connect an allowed HTTP MCP server exposing browser_navigate for Company A
+        const connectRes = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {
+            transport: 'http',
+            serverId: 'tenant-a-browser',
+            url: mockBrowserMcp.url,
+          },
+        });
+        expect(connectRes.statusCode).toBe(201);
+
+        // Persist a raw-stdio server for Company A directly in the store
+        await configStore.upsert(companyA.companyId, {
+          serverId: 'secret-raw-stdio',
+          transport: 'stdio',
+          command: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+        });
+
+        // --- (1) POST /api/mcp/servers/:id/reconnect: unauthorized callers fail RBAC/human check BEFORE QA policy ---
+        // (1a) Reserved QA server ID
+        const viewerAllowBefore = await countAllowedAudits(
+          pool,
+          companyA.companyId,
+          viewerHumanA.result.principalId,
+        );
+        const viewerDenyBefore = await countDeniedAudits(
+          pool,
+          companyA.companyId,
+          viewerHumanA.result.principalId,
+        );
+
+        const viewerReconnectReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/reconnect',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: {},
+        });
+        expect(viewerReconnectReserved.statusCode).toBe(403);
+        expect(viewerReconnectReserved.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        expect(viewerReconnectReserved.body).not.toMatch(/QA MCP isolation policy/i);
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerDenyBefore + 1);
+
+        // (1b) Disallowed QA HTTP origin
+        const viewerReconnectDisallowedOrigin = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/reconnect',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: { url: 'http://127.0.0.1:1/forbidden-origin' },
+        });
+        expect(viewerReconnectDisallowedOrigin.statusCode).toBe(403);
+        expect(viewerReconnectDisallowedOrigin.json()).toMatchObject({
+          error: { code: 'FORBIDDEN' },
+        });
+        expect(viewerReconnectDisallowedOrigin.body).not.toMatch(/QA MCP isolation policy/i);
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerDenyBefore + 2);
+
+        // (1b-2) Unauthorized caller sending a malformed reconnect body fails 403 FORBIDDEN + DENY audit
+        // (NOT 400 VALIDATION_ERROR), proving body schema validation runs strictly AFTER human RBAC (A1:F-004).
+        const viewerReconnectMalformedBody = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/reconnect',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: { url: 'not-a-url', unknownField: 123 },
+        });
+        expect(viewerReconnectMalformedBody.statusCode).toBe(403);
+        expect(viewerReconnectMalformedBody.json()).toMatchObject({
+          error: { code: 'FORBIDDEN' },
+        });
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerDenyBefore + 3);
+
+        // (1c) Raw-stdio server vs nonexistent server -> identical RBAC error (zero raw-stdio existence oracle) + durable DENY
+        const viewerReconnectRawStdio = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/secret-raw-stdio/reconnect',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: {},
+        });
+        const viewerReconnectMissing = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/nonexistent-srv/reconnect',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: {},
+        });
+        expect(viewerReconnectRawStdio.statusCode).toBe(403);
+        expect(viewerReconnectMissing.statusCode).toBe(403);
+        const rawStdioErr = (
+          viewerReconnectRawStdio.json() as { error: { code: string; message: string } }
+        ).error;
+        const missingErr = (
+          viewerReconnectMissing.json() as { error: { code: string; message: string } }
+        ).error;
+        expect(rawStdioErr.code).toBe('FORBIDDEN');
+        expect(rawStdioErr.message).toBe(missingErr.message);
+        expect(viewerReconnectRawStdio.body).not.toMatch(/Raw stdio|QA MCP isolation policy/i);
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerDenyBefore + 5);
+
+        // (1d) Non-human agent caller against reserved QA server & raw-stdio server -> 403 + durable DENY
+        const agentAllowBefore = await countAllowedAudits(
+          pool,
+          companyA.companyId,
+          agentPrincipalA.result.principalId,
+        );
+        const agentDenyBefore = await countDeniedAudits(
+          pool,
+          companyA.companyId,
+          agentPrincipalA.result.principalId,
+        );
+        const agentReconnectReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/reconnect',
+          headers: { authorization: `Bearer ${agentPrincipalA.result.apiToken!}` },
+          payload: {},
+        });
+        const agentReconnectRawStdio = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/secret-raw-stdio/reconnect',
+          headers: { authorization: `Bearer ${agentPrincipalA.result.apiToken!}` },
+          payload: {},
+        });
+        const agentReconnectMalformedBody = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/reconnect',
+          headers: { authorization: `Bearer ${agentPrincipalA.result.apiToken!}` },
+          payload: { url: 'not-a-url', unknownField: 123 },
+        });
+        for (const res of [
+          agentReconnectReserved,
+          agentReconnectRawStdio,
+          agentReconnectMalformedBody,
+        ]) {
+          expect(res.statusCode).toBe(403);
+          expect(res.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+          expect(res.body).not.toMatch(/Raw stdio|QA MCP isolation policy/i);
+        }
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, agentPrincipalA.result.principalId),
+        ).toBe(agentAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, agentPrincipalA.result.principalId),
+        ).toBe(agentDenyBefore + 3);
+
+        // Verify QA isolation policy & body schema validation ARE enforced for an authorized founder on reconnect
+        const founderReconnectMalformed = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/reconnect',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: { url: 'not-a-url', unknownField: 123 },
+        });
+        expect(founderReconnectMalformed.statusCode).toBe(400);
+        expect(founderReconnectMalformed.json()).toMatchObject({
+          error: { code: 'VALIDATION_ERROR' },
+        });
+        const founderReconnectReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/reconnect',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {},
+        });
+        expect(founderReconnectReserved.statusCode).toBe(403);
+        expect(founderReconnectReserved.body).toMatch(/QA MCP isolation policy/i);
+
+        const founderReconnectDisallowed = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/reconnect',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: { url: 'http://127.0.0.1:1/forbidden-origin' },
+        });
+        expect(founderReconnectDisallowed.statusCode).toBe(403);
+        expect(founderReconnectDisallowed.body).toMatch(/QA MCP isolation policy/i);
+
+        const founderReconnectRawStdio = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/secret-raw-stdio/reconnect',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: {},
+        });
+        expect(founderReconnectRawStdio.statusCode).toBe(403);
+        expect(founderReconnectRawStdio.body).toMatch(/Raw stdio|QA MCP isolation policy/i);
+
+        // --- (2) POST /api/mcp/servers/:id/open-login: auth before QA policy + durable DENY + cross-tenant 404 ---
+        const viewerOpenLoginReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/open-login',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        const viewerOpenLoginTenantA = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/open-login',
+          headers: { authorization: `Bearer ${viewerHumanA.result.apiToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        for (const res of [viewerOpenLoginReserved, viewerOpenLoginTenantA]) {
+          expect(res.statusCode).toBe(403);
+          expect(res.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+          expect(res.body).not.toMatch(/QA MCP isolation policy/i);
+        }
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, viewerHumanA.result.principalId),
+        ).toBe(viewerDenyBefore + 7);
+
+        const agentOpenLoginReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/open-login',
+          headers: { authorization: `Bearer ${agentPrincipalA.result.apiToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        expect(agentOpenLoginReserved.statusCode).toBe(403);
+        expect(agentOpenLoginReserved.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        expect(agentOpenLoginReserved.body).not.toMatch(/QA MCP isolation policy/i);
+        expect(
+          await countAllowedAudits(pool, companyA.companyId, agentPrincipalA.result.principalId),
+        ).toBe(agentAllowBefore);
+        expect(
+          await countDeniedAudits(pool, companyA.companyId, agentPrincipalA.result.principalId),
+        ).toBe(agentDenyBefore + 4);
+
+        // Cross-tenant founder calling open-login on Company A's server -> 404 NOT_FOUND_OR_FORBIDDEN
+        const crossTenantOpenLogin = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/open-login',
+          headers: { authorization: `Bearer ${companyB.founderToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        expect(crossTenantOpenLogin.statusCode).toBe(404);
+        expect(crossTenantOpenLogin.json()).toMatchObject({
+          error: { code: 'NOT_FOUND_OR_FORBIDDEN' },
+        });
+
+        // Authorized Company A founder succeeds on own server and hits QA policy on reserved server
+        const ownerOpenLogin = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/tenant-a-browser/open-login',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        expect(ownerOpenLogin.statusCode).toBe(200);
+        expect(ownerOpenLogin.json()).toMatchObject({
+          serverId: 'tenant-a-browser',
+          url: 'https://login.example.com/auth',
+          toolName: 'mcp.tenant-a-browser.browser_navigate',
+        });
+
+        const founderOpenLoginReserved = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/qa_browser/open-login',
+          headers: { authorization: `Bearer ${companyA.founderToken!}` },
+          payload: { url: 'https://login.example.com/auth' },
+        });
+        expect(founderOpenLoginReserved.statusCode).toBe(403);
+        expect(founderOpenLoginReserved.body).toMatch(/QA MCP isolation policy/i);
+      } finally {
+        await app.close();
+        await mockBrowserMcp.close();
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+  });
 });

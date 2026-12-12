@@ -135,6 +135,7 @@ export interface CommandExecutionRequest<TResult> {
   readonly payload: unknown;
   readonly isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ' | undefined;
   readonly deniedAuditTarget?: CommandDeniedAuditTarget | undefined;
+  readonly recordTenantDenyAudit?: boolean | undefined;
   readonly resolveAuthContext?: (tx: LockedCommandTx) => Promise<PartialAuthContextOverrides>;
   readonly handler: CommandHandler<TResult>;
 }
@@ -963,6 +964,7 @@ export class CommandBus {
     pendingDeniedAudit: { entry: DeniedAuditEntry | null },
     options?: {
       readonly recordPreflightAuthDenyAudit?: boolean;
+      readonly recordTenantDenyAudit?: boolean;
       readonly skipReceiptCheck?: boolean;
     },
   ): Promise<AuthorizedOrReplayedInTx<TResult>> {
@@ -1018,7 +1020,8 @@ export class CommandBus {
           pendingDeniedAudit.entry === null &&
           (error.code === 'FORBIDDEN' ||
             error.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
-            (options?.recordPreflightAuthDenyAudit === true &&
+            ((options?.recordPreflightAuthDenyAudit === true ||
+              options?.recordTenantDenyAudit === true) &&
               error.code === 'NOT_FOUND_OR_FORBIDDEN'))
         ) {
           pendingDeniedAudit.entry = {
@@ -1228,7 +1231,8 @@ export class CommandBus {
         pendingDeniedAudit.entry === null &&
         (decision.code === 'FORBIDDEN' ||
           decision.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
-          (options?.recordPreflightAuthDenyAudit === true &&
+          ((options?.recordPreflightAuthDenyAudit === true ||
+            options?.recordTenantDenyAudit === true) &&
             decision.code === 'NOT_FOUND_OR_FORBIDDEN'))
       ) {
         pendingDeniedAudit.entry = {
@@ -1241,6 +1245,7 @@ export class CommandBus {
           metadata: {
             ...deniedTargetMetadata,
             ...(options?.recordPreflightAuthDenyAudit === true ? { preflight: true } : {}),
+            ...(options?.recordTenantDenyAudit === true ? { tenantDenyAudit: true } : {}),
             code: decision.code,
             actorKind: actor.kind,
             actorActive: actor.active,
@@ -1353,6 +1358,7 @@ export class CommandBus {
       readonly deniedTargetType: string;
       readonly deniedTargetId: string | null;
       readonly deniedTargetMetadata: Record<string, unknown>;
+      readonly recordTenantDenyAudit?: boolean;
     },
     ownedState: CommandOwnedExternalAuditState | undefined,
     childNestedCarrier: NestedPrimitivePropagation,
@@ -1445,7 +1451,9 @@ export class CommandBus {
     if (
       resolvedEntry === null &&
       error instanceof OpcError &&
-      (error.code === 'FORBIDDEN' || error.code === 'SEPARATION_OF_DUTIES_VIOLATION')
+      (error.code === 'FORBIDDEN' ||
+        error.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
+        (context.recordTenantDenyAudit === true && error.code === 'NOT_FOUND_OR_FORBIDDEN'))
     ) {
       resolvedEntry = {
         companyId: context.validCompanyId,
@@ -1480,6 +1488,7 @@ export class CommandBus {
       readonly deniedTargetType: string;
       readonly deniedTargetId: string | null;
       readonly deniedTargetMetadata: Record<string, unknown>;
+      readonly recordTenantDenyAudit?: boolean;
     },
     runTx: (pendingDeniedAudit: { entry: DeniedAuditEntry | null }) => Promise<T>,
   ): Promise<T> {
@@ -1528,6 +1537,7 @@ export class CommandBus {
             deniedTargetType: context.deniedTargetType,
             deniedTargetId: context.deniedTargetId,
             deniedTargetMetadata: context.deniedTargetMetadata,
+            ...(context.recordTenantDenyAudit === true ? { recordTenantDenyAudit: true } : {}),
           },
           ownedState,
           childNestedCarrier,
@@ -1631,6 +1641,7 @@ export class CommandBus {
         deniedTargetType,
         deniedTargetId,
         deniedTargetMetadata,
+        ...(req.recordTenantDenyAudit === true ? { recordTenantDenyAudit: true } : {}),
       },
       async (pendingDeniedAudit) =>
         await withTransaction(
@@ -1641,6 +1652,7 @@ export class CommandBus {
               prepared,
               req,
               pendingDeniedAudit,
+              req.recordTenantDenyAudit === true ? { recordTenantDenyAudit: true } : undefined,
             );
             if (authStep.replayed) {
               return authStep.result;

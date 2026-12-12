@@ -390,6 +390,7 @@ export interface KernelActionIntentView {
   readonly latestApprovalStatus: ApprovalStatus | null;
   readonly attempts: readonly {
     readonly dispatchAttemptId: string;
+    readonly attemptNo?: number;
     readonly status: string;
     readonly leaseId?: LeaseId | null;
     readonly approvalId?: ApprovalId | null;
@@ -409,6 +410,7 @@ export interface KernelCommitActionInput {
 export interface KernelCommitActionResult {
   readonly actionIntentId: ActionId;
   readonly dispatchAttemptId: string;
+  readonly attemptNo?: number;
   readonly approvalStatus: ApprovalStatus | null;
   readonly intentStatus: ActionIntentStatus;
   readonly replayed: boolean;
@@ -2095,7 +2097,10 @@ export class AgentHarness {
     liveIntent: KernelActionIntentView,
     effectiveRequiresApproval: boolean,
   ): Promise<HarnessExecutionResult> {
-    const resolvedApprovalId = recorded.approvalId ?? liveIntent.latestApprovalId;
+    const resolvedApprovalId =
+      liveIntent.status === 'RETRY_READY'
+        ? liveIntent.latestApprovalId
+        : (liveIntent.latestApprovalId ?? recorded.approvalId);
     ctx.completedActionKeys[actionLookupKey] = {
       ...recorded,
       approvalId: resolvedApprovalId,
@@ -2167,12 +2172,18 @@ export class AgentHarness {
         },
       );
     }
+    const attemptIndex = intent.attempts.findIndex(
+      (a) => a.dispatchAttemptId === attempt.dispatchAttemptId,
+    );
+    const isFirstAttempt =
+      attempt.attemptNo !== undefined ? attempt.attemptNo === 1 : attemptIndex === 0;
     await this.#handoffDispatchAndRecordOutcome(
       ctx,
       actionLookupKey,
       recorded,
       intent,
       attempt.dispatchAttemptId,
+      isFirstAttempt,
       actionAdapter,
       getActionIntent,
       markAttemptHandoff,
@@ -2186,13 +2197,18 @@ export class AgentHarness {
     recorded: RecordedCheckpointAction,
     liveIntent: KernelActionIntentView,
     dispatchAttemptId: string,
+    isFirstAttempt: boolean,
     actionAdapter: ExternalActionAdapterPort,
     getActionIntent: NonNullable<RuntimeKernelPort['getActionIntent']>,
     markAttemptHandoff: NonNullable<RuntimeKernelPort['markAttemptHandoff']>,
     recordAttemptOutcome: NonNullable<RuntimeKernelPort['recordAttemptOutcome']>,
   ): Promise<void> {
-    const handoffKey = `action-handoff:${recorded.actionIntentId}`;
-    const outcomeKey = `action-outcome:${recorded.actionIntentId}`;
+    const handoffKey = isFirstAttempt
+      ? `action-handoff:${recorded.actionIntentId}`
+      : `action-handoff:${recorded.actionIntentId}:${dispatchAttemptId}`;
+    const outcomeKey = isFirstAttempt
+      ? `action-outcome:${recorded.actionIntentId}`
+      : `action-outcome:${recorded.actionIntentId}:${dispatchAttemptId}`;
 
     const handoffRes = await markAttemptHandoff({
       companyId: ctx.input.companyId,
@@ -2386,6 +2402,20 @@ export class AgentHarness {
       const effectiveRequiresApproval =
         liveIntent.requiresApproval || !this.#isUnattendedActionAllowed(liveIntent.capabilityRef);
       const apprStatus = liveIntent.latestApprovalStatus;
+      const effectiveApprovalId =
+        liveIntent.status === 'RETRY_READY'
+          ? liveIntent.latestApprovalId
+          : (liveIntent.latestApprovalId ?? recorded.approvalId);
+      const currentRecorded: RecordedCheckpointAction =
+        effectiveApprovalId !== recorded.approvalId
+          ? {
+              ...recorded,
+              approvalId: effectiveApprovalId,
+            }
+          : recorded;
+      if (effectiveApprovalId !== recorded.approvalId) {
+        ctx.completedActionKeys[actionLookupKey] = currentRecorded;
+      }
 
       if (!canDispatch) {
         if (
@@ -2396,7 +2426,7 @@ export class AgentHarness {
           return await this.#reestablishApprovalWait(
             ctx,
             actionLookupKey,
-            recorded,
+            currentRecorded,
             liveIntent,
             effectiveRequiresApproval,
           );
@@ -2405,12 +2435,12 @@ export class AgentHarness {
           throw new OpcError(
             'VALIDATION_ERROR',
             'External action adapter is not configured; cannot dispatch approved outbound action',
-            { actionIntentId: recorded.actionIntentId },
+            { actionIntentId: currentRecorded.actionIntentId },
           );
         }
         ctx.completedActionKeys[actionLookupKey] = {
-          ...recorded,
-          approvalId: recorded.approvalId ?? liveIntent.latestApprovalId,
+          ...currentRecorded,
+          approvalId: effectiveApprovalId,
           status: liveIntent.status,
           requiresApproval: effectiveRequiresApproval,
         };
@@ -2422,7 +2452,7 @@ export class AgentHarness {
         await this.#dispatchAuthorizedAttempt(
           ctx,
           actionLookupKey,
-          recorded,
+          currentRecorded,
           liveIntent,
           existingAuthorized,
           actionAdapter,
@@ -2441,14 +2471,14 @@ export class AgentHarness {
           return await this.#reestablishApprovalWait(
             ctx,
             actionLookupKey,
-            recorded,
+            currentRecorded,
             liveIntent,
             effectiveRequiresApproval,
           );
         }
         if (apprStatus !== 'ACTIVE') {
           ctx.completedActionKeys[actionLookupKey] = {
-            ...recorded,
+            ...currentRecorded,
             status: liveIntent.status,
           };
           await this.#persistLoopCheckpoint(ctx);
@@ -2457,7 +2487,7 @@ export class AgentHarness {
               'FORBIDDEN',
               `Action "${actionLookupKey}" requires policy approval before outbound dispatch`,
               {
-                actionIntentId: recorded.actionIntentId,
+                actionIntentId: currentRecorded.actionIntentId,
                 capabilityRef: liveIntent.capabilityRef,
               },
             );
@@ -2466,7 +2496,7 @@ export class AgentHarness {
             'CONFLICT_CAS',
             `Action "${actionLookupKey}" approval is ${apprStatus} without an authorized attempt; reconciliation or re-approval is required`,
             {
-              actionIntentId: recorded.actionIntentId,
+              actionIntentId: currentRecorded.actionIntentId,
               capabilityRef: liveIntent.capabilityRef,
               approvalStatus: apprStatus,
             },
@@ -2474,8 +2504,14 @@ export class AgentHarness {
         }
       }
 
-      const commitKey = `action-commit:${recorded.actionIntentId}`;
-      const effectiveApprovalId = recorded.approvalId ?? liveIntent.latestApprovalId;
+      const isRetryCommit =
+        liveIntent.status === 'RETRY_READY' || liveIntent.attempts.length > 0;
+      const nextAttemptOrdinal = liveIntent.attempts.length + 1;
+      const commitKey = !isRetryCommit
+        ? `action-commit:${currentRecorded.actionIntentId}`
+        : effectiveApprovalId !== null
+          ? `action-commit:${currentRecorded.actionIntentId}:attempt:${nextAttemptOrdinal}:approval:${effectiveApprovalId}`
+          : `action-commit:${currentRecorded.actionIntentId}:attempt:${nextAttemptOrdinal}`;
 
       let commitRes: KernelCommitActionResult;
       try {
@@ -2483,7 +2519,7 @@ export class AgentHarness {
           companyId: ctx.input.companyId,
           actorPrincipalId: ctx.input.actorPrincipalId,
           idempotencyKey: commitKey,
-          actionIntentId: recorded.actionIntentId,
+          actionIntentId: currentRecorded.actionIntentId,
           leaseId: ctx.claim.leaseId,
           fencingEpoch: ctx.claim.fencingEpoch,
           approvalId: effectiveApprovalId,
@@ -2493,13 +2529,13 @@ export class AgentHarness {
           const recheck = await getActionIntent({
             companyId: ctx.input.companyId,
             actorPrincipalId: ctx.input.actorPrincipalId,
-            actionIntentId: recorded.actionIntentId,
+            actionIntentId: currentRecorded.actionIntentId,
           });
           if (
             await this.#handlePreDispatchIntentTerminalOrAmbiguous(
               ctx,
               actionLookupKey,
-              recorded,
+              currentRecorded,
               recheck,
             )
           ) {
@@ -2510,7 +2546,7 @@ export class AgentHarness {
             await this.#dispatchAuthorizedAttempt(
               ctx,
               actionLookupKey,
-              recorded,
+              currentRecorded,
               recheck,
               recheckAuthorized,
               actionAdapter,
@@ -2527,13 +2563,13 @@ export class AgentHarness {
       const postCommitIntent = await getActionIntent({
         companyId: ctx.input.companyId,
         actorPrincipalId: ctx.input.actorPrincipalId,
-        actionIntentId: recorded.actionIntentId,
+        actionIntentId: currentRecorded.actionIntentId,
       });
       if (
         await this.#handlePreDispatchIntentTerminalOrAmbiguous(
           ctx,
           actionLookupKey,
-          recorded,
+          currentRecorded,
           postCommitIntent,
         )
       ) {
@@ -2544,7 +2580,7 @@ export class AgentHarness {
       );
       if (postAttempt !== undefined && postAttempt.status !== 'AUTHORIZED') {
         ctx.completedActionKeys[actionLookupKey] = {
-          ...recorded,
+          ...currentRecorded,
           status: postCommitIntent.status,
         };
         await this.#persistLoopCheckpoint(ctx);
@@ -2552,7 +2588,7 @@ export class AgentHarness {
           'CONFLICT_CAS',
           `Action "${actionLookupKey}" commit attempt ${commitRes.dispatchAttemptId} is in non-dispatchable status ${postAttempt.status}`,
           {
-            actionIntentId: recorded.actionIntentId,
+            actionIntentId: currentRecorded.actionIntentId,
             dispatchAttemptId: commitRes.dispatchAttemptId,
             attemptStatus: postAttempt.status,
             intentStatus: postCommitIntent.status,
@@ -2564,14 +2600,14 @@ export class AgentHarness {
           await this.#assertAttemptSatisfiesApprovalPolicy(
             ctx,
             actionLookupKey,
-            recorded,
+            currentRecorded,
             postCommitIntent,
             postAttempt,
           );
         }
         if (postAttempt?.leaseId !== ctx.claim.leaseId) {
           ctx.completedActionKeys[actionLookupKey] = {
-            ...recorded,
+            ...currentRecorded,
             status: postCommitIntent.status,
           };
           await this.#persistLoopCheckpoint(ctx);
@@ -2579,19 +2615,32 @@ export class AgentHarness {
             'CONFLICT_CAS',
             `Pre-handoff authorized action attempt ${commitRes.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
             {
-              actionIntentId: recorded.actionIntentId,
+              actionIntentId: currentRecorded.actionIntentId,
               dispatchAttemptId: commitRes.dispatchAttemptId,
             },
           );
         }
       }
 
+      const postAttemptIndex = postCommitIntent.attempts.findIndex(
+        (a) => a.dispatchAttemptId === commitRes.dispatchAttemptId,
+      );
+      const isFirstAttempt =
+        commitRes.attemptNo !== undefined
+          ? commitRes.attemptNo === 1
+          : postAttempt?.attemptNo !== undefined
+            ? postAttempt.attemptNo === 1
+            : postAttemptIndex >= 0
+              ? postAttemptIndex === 0
+              : !isRetryCommit;
+
       await this.#handoffDispatchAndRecordOutcome(
         ctx,
         actionLookupKey,
-        recorded,
+        currentRecorded,
         postCommitIntent,
         commitRes.dispatchAttemptId,
+        isFirstAttempt,
         actionAdapter,
         getActionIntent,
         markAttemptHandoff,

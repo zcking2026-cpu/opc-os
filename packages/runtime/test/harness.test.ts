@@ -4891,4 +4891,702 @@ describe('AgentHarness', () => {
     expect(modelGateway.getCalls()).toHaveLength(0);
     expect(base.state.submittedResults).toHaveLength(0);
   });
+
+  it('refreshes stale approvalId and scopes commitKey/handoffKey/outcomeKey when retrying a RETRY_READY action (PR1-P1-01)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-retry-ready-'));
+    tempDirs.push(dir);
+
+    // Part A: Approval-required action fails on attempt 1 -> transitions to RETRY_READY with new approvalId2 -> retries cleanly
+    const baseA = createInMemoryKernel({ executionTier: 'T2' });
+    const actorIdA = principalId(randomUUID());
+    const aidA = actionId(randomUUID());
+    const approvalId1 = approvalId(randomUUID());
+    const approvalId2 = approvalId(randomUUID());
+    const attemptId1 = `att-1-${randomUUID()}`;
+    const attemptId2 = `att-2-${randomUUID()}`;
+
+    let currentIntentStatus: KernelActionIntentView['status'] = 'PREPARED';
+    let currentApprovalId: ApprovalId | null = approvalId1;
+    let currentApprovalStatus: KernelActionIntentView['latestApprovalStatus'] = 'PENDING';
+    const attemptViews: Array<{
+      dispatchAttemptId: string;
+      status: string;
+      leaseId?: LeaseId | null;
+      approvalId?: ApprovalId | null;
+    }> = [];
+
+    const commitReceiptCache = new Map<string, KernelCommitActionResult>();
+    const handoffReceiptCache = new Map<string, KernelMarkAttemptHandoffResult>();
+    const outcomeReceiptCache = new Map<string, KernelRecordAttemptOutcomeResult>();
+
+    const commitCalls: KernelCommitActionInput[] = [];
+    const handoffCalls: KernelMarkAttemptHandoffInput[] = [];
+    const outcomeCalls: KernelRecordAttemptOutcomeInput[] = [];
+    const dispatchedAttempts: string[] = [];
+
+    const kernelA: RuntimeKernelPort = {
+      ...baseA.kernel,
+      async prepareAction(input) {
+        baseA.state.preparedActions.push(input);
+        const paramsHash = createHash('sha256')
+          .update(canonicalizeJson(input.params), 'utf8')
+          .digest('hex');
+        return {
+          actionIntentId: aidA,
+          status: 'PREPARED',
+          paramsHash,
+          requiresApproval: true,
+          approvalId: approvalId1,
+          approvalExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        };
+      },
+      async getActionIntent() {
+        return {
+          actionIntentId: aidA,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-retry-approval-1',
+          params: { target: 'https://hooks.example.test/retry' },
+          status: currentIntentStatus,
+          requiresApproval: true,
+          latestApprovalId: currentApprovalId,
+          latestApprovalStatus: currentApprovalStatus,
+          attempts: attemptViews.map((a) => ({ ...a })),
+        };
+      },
+      async commitAction(input) {
+        commitCalls.push(input);
+        const existingReceipt = commitReceiptCache.get(input.idempotencyKey);
+        if (existingReceipt !== undefined) {
+          // Simulate attempt 1's cached receipt (CONFLICT_CAS / non-dispatchable if replayed!)
+          return { ...existingReceipt, replayed: true };
+        }
+        if (input.approvalId !== currentApprovalId || currentApprovalStatus !== 'ACTIVE') {
+          throw new OpcError('INVALID_STATE_TRANSITION', 'Approval is exhausted or stale', {
+            approvalId: input.approvalId,
+            expectedApprovalId: currentApprovalId,
+            approvalStatus: currentApprovalStatus,
+          });
+        }
+        const dispatchAttemptId = attemptViews.length === 0 ? attemptId1 : attemptId2;
+        currentApprovalStatus = 'EXHAUSTED';
+        currentIntentStatus = 'DISPATCH_INTENT';
+        attemptViews.push({
+          dispatchAttemptId,
+          status: 'AUTHORIZED',
+          leaseId: input.leaseId,
+          approvalId: input.approvalId ?? null,
+        });
+        const res: KernelCommitActionResult = {
+          actionIntentId: aidA,
+          dispatchAttemptId,
+          approvalStatus: 'EXHAUSTED',
+          intentStatus: 'DISPATCH_INTENT',
+          replayed: false,
+        };
+        commitReceiptCache.set(input.idempotencyKey, res);
+        return res;
+      },
+      async markAttemptHandoff(input) {
+        handoffCalls.push(input);
+        const existing = handoffReceiptCache.get(input.idempotencyKey);
+        if (existing !== undefined) {
+          return { ...existing, replayed: true };
+        }
+        const att = attemptViews.find((a) => a.dispatchAttemptId === input.dispatchAttemptId);
+        if (att !== undefined) {
+          att.status = 'HANDOFF_MARKED';
+        }
+        currentIntentStatus = 'DISPATCHED';
+        const res: KernelMarkAttemptHandoffResult = {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: false,
+        };
+        handoffReceiptCache.set(input.idempotencyKey, res);
+        return res;
+      },
+      async recordAttemptOutcome(input) {
+        outcomeCalls.push(input);
+        const existing = outcomeReceiptCache.get(input.idempotencyKey);
+        if (existing !== undefined) {
+          return { ...existing, replayed: true };
+        }
+        const att = attemptViews.find((a) => a.dispatchAttemptId === input.dispatchAttemptId);
+        if (att !== undefined) {
+          att.status = input.outcome;
+        }
+        currentIntentStatus = input.outcome === 'EFFECT_CONFIRMED' ? 'SUCCEEDED' : 'UNKNOWN';
+        const res: KernelRecordAttemptOutcomeResult = {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: input.outcome,
+          intentStatus: currentIntentStatus,
+          replayed: false,
+        };
+        outcomeReceiptCache.set(input.idempotencyKey, res);
+        return res;
+      },
+    };
+
+    let failFirstDispatch = true;
+    const actionAdapterA: ExternalActionAdapterPort = {
+      async dispatch(req) {
+        dispatchedAttempts.push(req.dispatchAttemptId);
+        if (failFirstDispatch) {
+          failFirstDispatch = false;
+          throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', 'Upstream 503 transient failure');
+        }
+        return { providerAccount: 'webhook-acct', receiptKey: `rcpt:${req.dispatchAttemptId}` };
+      },
+    };
+
+    const runStepA = async (responses: readonly string[]) =>
+      await new AgentHarness({
+        kernel: kernelA,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: responses.map((r) => ({ chunks: [r] })),
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        actionAdapter: actionAdapterA,
+      }).executeStep({
+        companyId: baseA.state.companyId,
+        actorPrincipalId: actorIdA,
+        stepId: baseA.state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+
+    // 1. Prepare action -> parks WAITING_APPROVAL with approvalId1
+    const res1 = await runStepA([
+      JSON.stringify({
+        type: 'prepare_action',
+        capabilityRef: 'webhook.dispatch',
+        businessKey: 'bk-retry-approval-1',
+        params: { target: 'https://hooks.example.test/retry' },
+      }),
+    ]);
+    expect(res1.status).toBe('WAITING_APPROVAL');
+    if (res1.status === 'WAITING_APPROVAL') {
+      expect(res1.approvalId).toBe(approvalId1);
+    }
+
+    // 2. Approve attempt 1 -> resume -> dispatch fails -> attempt 1 marked UNKNOWN
+    currentIntentStatus = 'AUTHORIZED';
+    currentApprovalStatus = 'ACTIVE';
+    await expect(runStepA([])).rejects.toThrow('Upstream 503 transient failure');
+    expect(commitCalls).toHaveLength(1);
+    expect(commitCalls[0]?.approvalId).toBe(approvalId1);
+    expect(commitCalls[0]?.idempotencyKey).toBe(`action-commit:${aidA}`);
+    expect(handoffCalls).toHaveLength(1);
+    expect(handoffCalls[0]?.idempotencyKey).toBe(`action-handoff:${aidA}`);
+    expect(outcomeCalls).toHaveLength(1);
+    expect(outcomeCalls[0]?.idempotencyKey).toBe(`action-outcome:${aidA}`);
+
+    // 3. Reconcile attempt 1 to NO_EFFECT -> intent becomes RETRY_READY, and operator issues fresh approvalId2
+    attemptViews[0]!.status = 'NO_EFFECT';
+    currentIntentStatus = 'RETRY_READY';
+    currentApprovalId = approvalId2;
+    currentApprovalStatus = 'ACTIVE';
+
+    // 4. Resume step -> MUST refresh approvalId to approvalId2, skip stale attempt-1 receipts, and complete!
+    const res2 = await runStepA([
+      JSON.stringify({
+        type: 'complete',
+        outputText: 'Retry succeeded with fresh approval',
+        summary: 'Completed on retry',
+      }),
+    ]);
+    expect(res2.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(commitCalls).toHaveLength(2);
+    expect(commitCalls[1]?.approvalId).toBe(approvalId2);
+    expect(commitCalls[1]?.idempotencyKey).not.toBe(commitCalls[0]?.idempotencyKey);
+    expect(commitCalls[1]?.idempotencyKey).toBe(
+      `action-commit:${aidA}:attempt:2:approval:${approvalId2}`,
+    );
+    expect(handoffCalls).toHaveLength(2);
+    expect(handoffCalls[1]?.dispatchAttemptId).toBe(attemptId2);
+    expect(handoffCalls[1]?.idempotencyKey).toBe(`action-handoff:${aidA}:${attemptId2}`);
+    expect(outcomeCalls).toHaveLength(2);
+    expect(outcomeCalls[1]?.dispatchAttemptId).toBe(attemptId2);
+    expect(outcomeCalls[1]?.idempotencyKey).toBe(`action-outcome:${aidA}:${attemptId2}`);
+    expect(dispatchedAttempts).toEqual([attemptId1, attemptId2]);
+
+    const finalSavedActions = baseA.state.checkpoints.at(-1)?.payload[
+      'completedActionKeys'
+    ] as Record<string, { approvalId: ApprovalId | null; status: string }>;
+    expect(finalSavedActions['webhook.dispatch:bk-retry-approval-1']).toMatchObject({
+      approvalId: approvalId2,
+      status: 'SUCCEEDED',
+    });
+
+    // Part B: Unattended RETRY_READY retry (approvalId: null) also uses distinct attempt-scoped keys
+    const baseB = createInMemoryKernel({ executionTier: 'T2' });
+    const aidB = actionId(randomUUID());
+    const attemptB1 = `att-b1-${randomUUID()}`;
+    const attemptB2 = `att-b2-${randomUUID()}`;
+    const commitKeysB: string[] = [];
+    const handoffKeysB: string[] = [];
+    const outcomeKeysB: string[] = [];
+
+    baseB.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseB.state.taskId,
+      stepId: baseB.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseB.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'webhook.dispatch:bk-retry-unattended': {
+            actionIntentId: aidB,
+            approvalId: null,
+            status: 'DISPATCH_INTENT',
+            requiresApproval: false,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    let bIntentStatus: KernelActionIntentView['status'] = 'RETRY_READY';
+    const bAttempts: Array<{
+      dispatchAttemptId: string;
+      status: string;
+      leaseId?: LeaseId | null;
+      approvalId?: ApprovalId | null;
+    }> = [{ dispatchAttemptId: attemptB1, status: 'NOT_SENT', approvalId: null }];
+
+    const kernelB: RuntimeKernelPort = {
+      ...baseB.kernel,
+      async getActionIntent() {
+        return {
+          actionIntentId: aidB,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-retry-unattended',
+          params: {},
+          status: bIntentStatus,
+          requiresApproval: false,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: bAttempts.map((a) => ({ ...a })),
+        };
+      },
+      async commitAction(input) {
+        commitKeysB.push(input.idempotencyKey);
+        if (input.idempotencyKey === `action-commit:${aidB}`) {
+          throw new Error('Attempt 1 key must not be reused on RETRY_READY');
+        }
+        bIntentStatus = 'DISPATCH_INTENT';
+        bAttempts.push({
+          dispatchAttemptId: attemptB2,
+          status: 'AUTHORIZED',
+          leaseId: input.leaseId,
+          approvalId: null,
+        });
+        return {
+          actionIntentId: aidB,
+          dispatchAttemptId: attemptB2,
+          approvalStatus: null,
+          intentStatus: 'DISPATCH_INTENT',
+          replayed: false,
+        };
+      },
+      async markAttemptHandoff(input) {
+        handoffKeysB.push(input.idempotencyKey);
+        bAttempts[1]!.status = 'HANDOFF_MARKED';
+        bIntentStatus = 'DISPATCHED';
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: false,
+        };
+      },
+      async recordAttemptOutcome(input) {
+        outcomeKeysB.push(input.idempotencyKey);
+        bAttempts[1]!.status = input.outcome;
+        bIntentStatus = 'SUCCEEDED';
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: input.outcome,
+          intentStatus: 'SUCCEEDED',
+          replayed: false,
+        };
+      },
+    };
+
+    const resB = await new AgentHarness({
+      kernel: kernelB,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'Unattended retry succeeded',
+                summary: 'Done.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      actionAdapter: {
+        async dispatch(req) {
+          return { providerAccount: 'mock', receiptKey: `rcpt:${req.dispatchAttemptId}` };
+        },
+      },
+      unattendedActionCapabilities: ['webhook.dispatch'],
+    }).executeStep({
+      companyId: baseB.state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: baseB.state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resB.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(commitKeysB).toEqual([`action-commit:${aidB}:attempt:2`]);
+    expect(handoffKeysB).toEqual([`action-handoff:${aidB}:${attemptB2}`]);
+    expect(outcomeKeysB).toEqual([`action-outcome:${aidB}:${attemptB2}`]);
+  });
+
+  it('replays attempt-1 handoff and outcome receipts stored under legacy action-handoff:<id> / action-outcome:<id> keys without re-entering dispatch (A1:F-002)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-legacy-receipt-'));
+    tempDirs.push(dir);
+
+    // Part A: Replay against pre-existing legacy handoff receipt (`action-handoff:<id>`) skips external dispatch cleanly
+    const baseA = createInMemoryKernel({ executionTier: 'T2' });
+    const aidA = actionId(randomUUID());
+    const attemptA1 = `att-legacy-1-${randomUUID()}`;
+
+    baseA.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseA.state.taskId,
+      stepId: baseA.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseA.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'webhook.dispatch:bk-legacy-handoff': {
+            actionIntentId: aidA,
+            approvalId: null,
+            status: 'AUTHORIZED',
+            requiresApproval: false,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    const handoffKeysA: string[] = [];
+    const outcomeKeysA: string[] = [];
+    let dispatchedA = 0;
+    let getIntentCallsA = 0;
+    const legacyHandoffKeyA = `action-handoff:${aidA}`;
+    const legacyHandoffReceipts = new Map<string, KernelMarkAttemptHandoffResult>([
+      [
+        legacyHandoffKeyA,
+        {
+          dispatchAttemptId: attemptA1,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: true,
+        },
+      ],
+    ]);
+
+    const kernelA: RuntimeKernelPort = {
+      ...baseA.kernel,
+      async getActionIntent() {
+        getIntentCallsA += 1;
+        return {
+          actionIntentId: aidA,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-legacy-handoff',
+          params: {},
+          status: getIntentCallsA === 1 ? 'DISPATCH_INTENT' : 'SUCCEEDED',
+          requiresApproval: false,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: [
+            {
+              dispatchAttemptId: attemptA1,
+              attemptNo: 1,
+              status: getIntentCallsA === 1 ? 'AUTHORIZED' : 'EFFECT_CONFIRMED',
+              leaseId: baseA.state.currentLeaseId,
+              approvalId: null,
+            },
+          ],
+        };
+      },
+      async commitAction(input) {
+        return {
+          actionIntentId: input.actionIntentId,
+          dispatchAttemptId: attemptA1,
+          attemptNo: 1,
+          approvalStatus: null,
+          intentStatus: 'DISPATCH_INTENT',
+          replayed: true,
+        };
+      },
+      async markAttemptHandoff(input) {
+        handoffKeysA.push(input.idempotencyKey);
+        const existing = legacyHandoffReceipts.get(input.idempotencyKey);
+        if (existing !== undefined) {
+          return { ...existing, replayed: true };
+        }
+        throw new Error(`Expected legacy handoff key ${legacyHandoffKeyA}, got ${input.idempotencyKey}`);
+      },
+      async recordAttemptOutcome(input) {
+        outcomeKeysA.push(input.idempotencyKey);
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: input.outcome,
+          intentStatus: 'SUCCEEDED',
+          replayed: false,
+        };
+      },
+    };
+
+    const resA = await new AgentHarness({
+      kernel: kernelA,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'Replayed legacy handoff receipt cleanly',
+                summary: 'Done.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      actionAdapter: {
+        async dispatch() {
+          dispatchedA += 1;
+          return { providerAccount: 'mock', receiptKey: 'must-not-dispatch' };
+        },
+      },
+      unattendedActionCapabilities: ['webhook.dispatch'],
+    }).executeStep({
+      companyId: baseA.state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: baseA.state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resA.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(handoffKeysA).toEqual([`action-handoff:${aidA}`]);
+    expect(outcomeKeysA).toEqual([]);
+    expect(dispatchedA).toBe(0);
+
+    // Part B: Attempt 1 sends exact legacy handoff & outcome keys (`action-handoff:<id>` / `action-outcome:<id>`)
+    // and replays cleanly against an already-recorded legacy outcome receipt (`action-outcome:<id>`).
+    const baseB = createInMemoryKernel({ executionTier: 'T2' });
+    const aidB = actionId(randomUUID());
+    const attemptB1 = `att-legacy-b1-${randomUUID()}`;
+    const commitKeysB: string[] = [];
+    const handoffKeysB: string[] = [];
+    const outcomeKeysB: string[] = [];
+    let bIntentStatus: KernelActionIntentView['status'] = 'AUTHORIZED';
+    const bAttempts: Array<{
+      dispatchAttemptId: string;
+      attemptNo?: number;
+      status: string;
+      leaseId?: LeaseId | null;
+      approvalId?: ApprovalId | null;
+    }> = [];
+    const legacyOutcomeKeyB = `action-outcome:${aidB}`;
+    const legacyOutcomeReceipts = new Map<string, KernelRecordAttemptOutcomeResult>([
+      [
+        legacyOutcomeKeyB,
+        {
+          dispatchAttemptId: attemptB1,
+          attemptStatus: 'EFFECT_CONFIRMED',
+          intentStatus: 'SUCCEEDED',
+          replayed: true,
+        },
+      ],
+    ]);
+
+    const kernelB: RuntimeKernelPort = {
+      ...baseB.kernel,
+      async prepareAction(input) {
+        baseB.state.preparedActions.push(input);
+        const paramsHash = createHash('sha256')
+          .update(canonicalizeJson(input.params), 'utf8')
+          .digest('hex');
+        return {
+          actionIntentId: aidB,
+          status: 'AUTHORIZED',
+          paramsHash,
+          requiresApproval: false,
+          approvalId: null,
+          approvalExpiresAt: null,
+        };
+      },
+      async getActionIntent() {
+        return {
+          actionIntentId: aidB,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-legacy-outcome',
+          params: { target: 'https://hooks.example.test/legacy' },
+          status: bIntentStatus,
+          requiresApproval: false,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: bAttempts.map((a) => ({ ...a })),
+        };
+      },
+      async commitAction(input) {
+        commitKeysB.push(input.idempotencyKey);
+        bIntentStatus = 'DISPATCH_INTENT';
+        bAttempts.push({
+          dispatchAttemptId: attemptB1,
+          attemptNo: 1,
+          status: 'AUTHORIZED',
+          leaseId: input.leaseId,
+          approvalId: null,
+        });
+        return {
+          actionIntentId: aidB,
+          dispatchAttemptId: attemptB1,
+          attemptNo: 1,
+          approvalStatus: null,
+          intentStatus: 'DISPATCH_INTENT',
+          replayed: false,
+        };
+      },
+      async markAttemptHandoff(input) {
+        handoffKeysB.push(input.idempotencyKey);
+        bAttempts[0]!.status = 'HANDOFF_MARKED';
+        bIntentStatus = 'DISPATCHED';
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: false,
+        };
+      },
+      async recordAttemptOutcome(input) {
+        outcomeKeysB.push(input.idempotencyKey);
+        const existing = legacyOutcomeReceipts.get(input.idempotencyKey);
+        bAttempts[0]!.status = input.outcome;
+        bIntentStatus = 'SUCCEEDED';
+        if (existing !== undefined) {
+          return { ...existing, replayed: true };
+        }
+        throw new Error(`Expected legacy outcome key ${legacyOutcomeKeyB}, got ${input.idempotencyKey}`);
+      },
+    };
+
+    const resB = await new AgentHarness({
+      kernel: kernelB,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'prepare_action',
+                capabilityRef: 'webhook.dispatch',
+                businessKey: 'bk-legacy-outcome',
+                params: { target: 'https://hooks.example.test/legacy' },
+              }),
+            ],
+          },
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'Attempt 1 legacy keys and outcome replay verified',
+                summary: 'Completed.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      actionAdapter: {
+        async dispatch(req) {
+          return { providerAccount: 'mock', receiptKey: `rcpt:${req.dispatchAttemptId}` };
+        },
+      },
+      unattendedActionCapabilities: ['webhook.dispatch'],
+    }).executeStep({
+      companyId: baseB.state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: baseB.state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resB.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(commitKeysB).toEqual([`action-commit:${aidB}`]);
+    expect(handoffKeysB).toEqual([`action-handoff:${aidB}`]);
+    expect(outcomeKeysB).toEqual([`action-outcome:${aidB}`]);
+  });
 });

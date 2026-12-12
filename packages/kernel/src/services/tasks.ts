@@ -4746,6 +4746,11 @@ export async function answerClarificationRequest(
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     idempotencyKey: input.idempotencyKey,
+    recordTenantDenyAudit: true,
+    deniedAuditTarget: {
+      targetType: 'clarification_request',
+      targetId: validClarificationId,
+    },
     payload: {
       action: 'answer_clarification_request',
       clarificationId: validClarificationId,
@@ -4794,21 +4799,46 @@ export async function answerClarificationRequest(
     },
     handler: async (tx) => {
       if (tx.actor.kind !== 'human' || !tx.actor.active) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Only active human principals can answer clarification requests',
-          { principalId: tx.actor.principalId, kind: tx.actor.kind, active: tx.actor.active },
-        );
+        const denyReason = 'Only active human principals can answer clarification requests';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'TransitionTask',
+          targetType: 'clarification_request',
+          targetId: validClarificationId,
+          reason: denyReason,
+          metadata: {
+            action: 'answer_clarification_request',
+            code: 'FORBIDDEN',
+            actorKind: tx.actor.kind,
+            actorActive: tx.actor.active,
+          },
+        });
+        throw new OpcError('FORBIDDEN', denyReason, {
+          principalId: tx.actor.principalId,
+          kind: tx.actor.kind,
+          active: tx.actor.active,
+        });
       }
-      const hasAnswerGrant =
-        hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs) ||
-        hasActiveGrant(tx.actor.grants, 'view.query', tx.nowMs);
-      if (!hasAnswerGrant) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Actor lacks active task.transition or view.query grant to answer clarification requests',
-          { principalId: tx.actor.principalId },
-        );
+      if (!hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs)) {
+        const denyReason =
+          'Actor lacks active task.transition grant to answer clarification requests';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'TransitionTask',
+          targetType: 'clarification_request',
+          targetId: validClarificationId,
+          reason: denyReason,
+          metadata: {
+            action: 'answer_clarification_request',
+            code: 'FORBIDDEN',
+            requiredPermission: 'task.transition',
+          },
+        });
+        throw new OpcError('FORBIDDEN', denyReason, {
+          principalId: tx.actor.principalId,
+        });
       }
 
       const preLookup = (
@@ -4946,7 +4976,7 @@ export async function answerClarificationRequest(
                AND principal_id = $2
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > clock_timestamp())
-               AND permission IN ('task.transition', 'view.query', 'clarification.answer', 'task.clarification.answer')
+               AND permission IN ('task.transition', 'clarification.answer', 'task.clarification.answer')
                AND scope_ref IN ($3, $4)
              LIMIT 1`,
             [
@@ -4961,11 +4991,25 @@ export async function answerClarificationRequest(
       }
 
       if (!isTaskCreatorOrOwner && !isOrgOwner && !hasExplicitTaskDelegation) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Actor is not authorized to answer clarifications for this task',
-          { taskId: clarRow.task_id, clarificationId: clarRow.id },
-        );
+        const denyReason = 'Actor is not authorized to answer clarifications for this task';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'TransitionTask',
+          targetType: 'clarification_request',
+          targetId: clarRow.id,
+          reason: denyReason,
+          metadata: {
+            action: 'answer_clarification_request',
+            taskId: clarRow.task_id,
+            clarificationId: clarRow.id,
+            code: 'NOT_FOUND_OR_FORBIDDEN',
+          },
+        });
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', denyReason, {
+          taskId: clarRow.task_id,
+          clarificationId: clarRow.id,
+        });
       }
 
       interface ClarificationThreadAuthRow {

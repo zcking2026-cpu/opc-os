@@ -9,6 +9,11 @@ import type {
 } from '../ports/model-port.js';
 import { createAbortError, throwIfAborted } from '../testing/abort.js';
 import {
+  DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+  readBoundedResponseText,
+  validateMaxResponseBytes,
+} from '../http-response-bounds.js';
+import {
   catalogEntryToCapabilities,
   type ModelCatalogEntry,
 } from './model-catalog.js';
@@ -16,6 +21,7 @@ import {
 const TOKENS_PER_MILLION = 1_000_000n;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ERROR_BODY_CHARS = 512;
+const MAX_ERROR_BODY_BYTES = 4_096;
 
 /**
  * Per-million-token pricing rates in integer micro-USD (`1 USD = 1_000_000n`).
@@ -48,6 +54,7 @@ export interface HttpModelGatewayOptions {
   readonly supportsReasoningEffort?: boolean;
   readonly maxImageInputTokensEstimate?: number;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
   readonly fetchFn?: FetchLike;
 }
 
@@ -188,6 +195,7 @@ export class HttpModelGateway implements ModelGatewayPort {
   readonly #supportsReasoningEffort: boolean;
   readonly #capabilities: ModelCapabilities;
   readonly #timeoutMs: number;
+  readonly #maxResponseBytes: number;
   readonly #fetchFn: FetchLike;
 
   constructor(options: HttpModelGatewayOptions) {
@@ -200,6 +208,12 @@ export class HttpModelGateway implements ModelGatewayPort {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new OpcError('VALIDATION_ERROR', 'HttpModelGateway timeoutMs must be positive');
     }
+
+    const maxResponseBytes = validateMaxResponseBytes(
+      options.maxResponseBytes,
+      DEFAULT_HTTP_GATEWAY_MAX_RESPONSE_BYTES,
+      'HttpModelGateway maxResponseBytes',
+    );
 
     const mergedPricing: Record<string, ModelPricing> = {};
     const catalogById = new Map<string, ModelCatalogEntry>();
@@ -289,6 +303,7 @@ export class HttpModelGateway implements ModelGatewayPort {
     this.#catalog = [...catalogById.values()];
     this.#supportsReasoningEffort = fallbackSupportsReasoningEffort;
     this.#timeoutMs = timeoutMs;
+    this.#maxResponseBytes = maxResponseBytes;
     this.#fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.#capabilities = {
       providerId: options.providerId ?? defaultEntry?.providerId ?? 'http-openai',
@@ -451,6 +466,7 @@ export class HttpModelGateway implements ModelGatewayPort {
           headers,
           body: JSON.stringify(requestBody),
           signal: requestController.signal,
+          redirect: 'error',
         });
       } catch (err: unknown) {
         if (abortedByCaller || signal?.aborted) {
@@ -474,7 +490,11 @@ export class HttpModelGateway implements ModelGatewayPort {
       if (!response.ok) {
         let errorDetail = `HTTP ${response.status}`;
         try {
-          const text = await response.text();
+          const text = await readBoundedResponseText(response, {
+            maxBytes: MAX_ERROR_BODY_BYTES,
+            limitErrorMessage: 'Model error response exceeded limit',
+            truncateOnLimit: true,
+          });
           if (text.length > 0) {
             const clipped = text.slice(0, MAX_ERROR_BODY_CHARS);
             try {
@@ -503,6 +523,23 @@ export class HttpModelGateway implements ModelGatewayPort {
         );
       }
 
+      const rawContentLength = response.headers?.get?.('content-length')?.trim();
+      if (rawContentLength !== undefined && /^\d+$/.test(rawContentLength)) {
+        const declaredLength = Number(rawContentLength);
+        if (!Number.isSafeInteger(declaredLength) || declaredLength > this.#maxResponseBytes) {
+          await response.body?.cancel?.().catch(() => undefined);
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            'Model provider response exceeded maximum size limit',
+            {
+              requestId: req.requestId,
+              model,
+              maxResponseBytes: this.#maxResponseBytes,
+            },
+          );
+        }
+      }
+
       if (response.body === null) {
         throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', 'Model response did not include a body stream', {
           requestId: req.requestId,
@@ -515,6 +552,7 @@ export class HttpModelGateway implements ModelGatewayPort {
 
       let lineBuffer = '';
       let fullText = '';
+      let totalBytes = 0;
       let chunkIndex = 0;
       let finishReason: ModelFinishReason | undefined;
       let latestUsage: ModelTokenUsage | undefined;
@@ -638,6 +676,22 @@ export class HttpModelGateway implements ModelGatewayPort {
             }
           }
           break;
+        }
+
+        if (readResult.value !== undefined) {
+          totalBytes += readResult.value.byteLength;
+          if (totalBytes > this.#maxResponseBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new OpcError(
+              'UNKNOWN_EXTERNAL_EFFECT',
+              'Model provider response exceeded maximum size limit',
+              {
+                requestId: req.requestId,
+                model,
+                maxResponseBytes: this.#maxResponseBytes,
+              },
+            );
+          }
         }
 
         lineBuffer += decoder.decode(readResult.value, { stream: true });

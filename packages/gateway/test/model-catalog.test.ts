@@ -1,4 +1,7 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
+import { OpcError } from '@opc/shared';
 import {
   HttpModelGateway,
   MAGPIE_CODEX_MODELS,
@@ -208,5 +211,132 @@ describe('model-catalog & multi-model HttpModelGateway', () => {
     // 1000 * 8_000_000 / 1_000_000 = 8_000n; 500 * 40_000_000 / 1_000_000 = 20_000n => 28_000n
     expect(astraCost).toBe(28_000n);
     expect(seenModels).toEqual(['codex/gpt-6-luna', 'codex/gpt-6.2-astra']);
+  });
+
+  it('passes redirect: "error", blocks HTTP 307 redirects, and rejects oversized Content-Length and chunked catalog streams (PR1-P1-03)', async () => {
+    const seenRedirects: Array<NonNullable<Parameters<typeof fetch>[1]>['redirect']> = [];
+
+    // 1. Verify redirect: "error" is passed to fetchFn
+    await fetchOpenAiModelsCatalog({
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      fetchFn: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    expect(seenRedirects).toEqual(['error']);
+
+    // 2. Real loopback 307 redirect MUST fail closed without hitting target
+    let targetHits = 0;
+    const targetServer = createServer((_req, res) => {
+      targetHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+    });
+    await new Promise<void>((resolveReady) => targetServer.listen(0, '127.0.0.1', () => resolveReady()));
+    const targetAddr = targetServer.address() as AddressInfo;
+
+    const redirectServer = createServer((_req, res) => {
+      res.writeHead(307, {
+        Location: `http://127.0.0.1:${targetAddr.port}/v1/models`,
+      });
+      res.end();
+    });
+    await new Promise<void>((resolveReady) => redirectServer.listen(0, '127.0.0.1', () => resolveReady()));
+    const redirectAddr = redirectServer.address() as AddressInfo;
+
+    try {
+      await expect(
+        fetchOpenAiModelsCatalog({
+          baseUrl: `http://127.0.0.1:${redirectAddr.port}/v1`,
+          apiKey: 'sk-catalog-secret',
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'UNKNOWN_EXTERNAL_EFFECT',
+      });
+      expect(targetHits).toBe(0);
+    } finally {
+      redirectServer.closeAllConnections?.();
+      targetServer.closeAllConnections?.();
+      await new Promise<void>((r) => redirectServer.close(() => r()));
+      await new Promise<void>((r) => targetServer.close(() => r()));
+    }
+
+    // 3. Reject oversized Content-Length before reading stream
+    let clPulled = false;
+    let clCancelled = false;
+    await expect(
+      fetchOpenAiModelsCatalog({
+        baseUrl: 'https://models.example.test/v1',
+        maxResponseBytes: 256,
+        fetchFn: async () =>
+          new Response(
+            new ReadableStream(
+              {
+                pull() {
+                  clPulled = true;
+                },
+                cancel() {
+                  clCancelled = true;
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': '1048576',
+              },
+            },
+          ),
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'UNKNOWN_EXTERNAL_EFFECT',
+      message: expect.stringMatching(/maximum size limit/i),
+    });
+    expect(clPulled).toBe(false);
+    expect(clCancelled).toBe(true);
+
+    // 4. Reject oversized chunked catalog stream without Content-Length mid-stream
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const encoder = new TextEncoder();
+    await expect(
+      fetchOpenAiModelsCatalog({
+        baseUrl: 'https://models.example.test/v1',
+        maxResponseBytes: 256,
+        fetchFn: async () =>
+          new Response(
+            new ReadableStream(
+              {
+                pull(controller) {
+                  chunksPulled += 1;
+                  controller.enqueue(encoder.encode('{"data":[' + '"x",'.repeat(60)));
+                },
+                cancel() {
+                  streamCancelled = true;
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          ),
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'UNKNOWN_EXTERNAL_EFFECT',
+      message: expect.stringMatching(/maximum size limit/i),
+    });
+    expect(chunksPulled).toBeLessThanOrEqual(2);
+    expect(streamCancelled).toBe(true);
   });
 });
